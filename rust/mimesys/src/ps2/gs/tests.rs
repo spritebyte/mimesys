@@ -127,6 +127,9 @@ fn signal_and_finish_raise_csr_flags() {
     let mut gs = Gs::new();
     gs.write_reg(SIGNAL, 0x1234 | 0xFFFF << 32);
     gs.write_reg(FINISH, 0);
+    assert_eq!(gs.csr & 3, 1, "FINISH shows once the GS would be done drawing");
+    assert!(!gs.finish_tick(FINISH_DELAY - 1));
+    assert!(gs.finish_tick(1));
     assert_eq!(gs.csr & 3, 3);
     assert_eq!(gs.siglblid & 0xFFFF, 0x1234);
     assert!(!gs.irq(), "masked by default (IMR 7F00)");
@@ -290,7 +293,7 @@ fn gs_frame_replay() {
     let t = std::time::Instant::now();
     let mut gs = super::replay(&file).expect("a GSF1 file");
     gs.flush();
-    println!("replayed in {:?} ({} batches, {} waits, {} prims, {} pixels)", t.elapsed(), gs.flushes, gs.syncs, gs.prims, gs.pixels);
+    println!("replayed in {:?} ({} batches, {} waits, {} prims, {} pixels, {} snapshot prims)", t.elapsed(), gs.flushes, gs.syncs, gs.prims, gs.pixels, gs.snaps);
     // PS2_VRAM_OUT=file: all of VRAM after the replay (to compare drawing changes)
     if let Ok(p) = std::env::var("PS2_VRAM_OUT") { std::fs::write(p, &gs.vram).unwrap(); }
     let mut out = Vec::new();

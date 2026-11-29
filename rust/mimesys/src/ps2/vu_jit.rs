@@ -37,12 +37,82 @@ pub struct Ctx {
     /// a branch back inside a block leaves it once the cycle is past this (as `Vu::run`'s
     /// cycle limit)
     pub limit: u64,
+    /// `h_fmac`: the operands (fs, ft, ACC) in, the result and its U / O flags out
+    pub fm: [[u32; 4]; 5],
 }
 
 impl Ctx {
     pub fn new(vu: *mut Vu, data: &mut [u8], path1: *mut Vec<u128>) -> Self {
-        Ctx { vu, data: data.as_mut_ptr(), data_len: data.len(), path1, ktab: KT.0.as_ptr() as *const u8, limit: u64::MAX }
+        Ctx { vu, data: data.as_mut_ptr(), data_len: data.len(), path1, ktab: KT.0.as_ptr() as *const u8, limit: u64::MAX, fm: [[0; 4]; 5] }
     }
+}
+
+/// Translated code runs with the host rounding toward zero (MXCSR RC = 11), as the VU
+/// does: a host f32 add / multiply then gives the VU's result whenever `fmac_rz`'s
+/// checks pass (VU_JIT_RZ=0: f64 and truncation instead). Helpers go back to the
+/// default rounding (`Rn`) while they run.
+pub fn rz_on() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VU_JIT_RZ").map_or(true, |v| v != "0"))
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    { false }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn csr_get() -> u32 {
+    let mut v: u32 = 0;
+    // SAFETY: stores MXCSR into a local
+    unsafe { std::arch::asm!("stmxcsr [{}]", in(reg) &mut v, options(nostack, preserves_flags)) };
+    v
+}
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub fn csr_set(v: u32) {
+    // SAFETY: loads MXCSR from a local (only the rounding bits ever change)
+    unsafe { std::arch::asm!("ldmxcsr [{}]", in(reg) &v, options(nostack, readonly, preserves_flags)) };
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn csr_get() -> u32 { 0 }
+#[cfg(not(target_arch = "x86_64"))]
+pub fn csr_set(_: u32) {}
+
+/// MXCSR's rounding control: toward zero
+pub const RC_RZ: u32 = 0x6000;
+
+/// Run a translated block (rounding toward zero while it runs, `rz_on`)
+///
+/// # Safety
+/// `ctx` must point at the VU, data memory and path1 the block was translated for
+#[inline(always)]
+pub unsafe fn call_block(f: unsafe extern "C" fn(*mut Ctx), ctx: &mut Ctx) {
+    if rz_on() {
+        let o = csr_get();
+        csr_set(o | RC_RZ);
+        unsafe { f(ctx) };
+        csr_set(o);
+    } else {
+        unsafe { f(ctx) };
+    }
+}
+
+/// The default rounding while a helper runs (back to what it was after)
+struct Rn(u32);
+impl Rn {
+    #[inline(always)]
+    fn enter() -> Self {
+        if !rz_on() { return Rn(u32::MAX); }
+        let o = csr_get();
+        csr_set(o & !RC_RZ);
+        Rn(o)
+    }
+}
+impl Drop for Rn {
+    #[inline(always)]
+    fn drop(&mut self) { if self.0 != u32::MAX { csr_set(self.0); } }
 }
 
 type BlockFn = unsafe extern "C" fn(*mut Ctx);
@@ -133,34 +203,57 @@ unsafe fn parts<'a>(c: *mut Ctx) -> (&'a mut Vu, &'a mut [u8], &'a mut Vec<u128>
 }
 
 unsafe extern "C" fn h_land(c: *mut Ctx) {
+    let _rn = Rn::enter();
     let (vu, _, _) = unsafe { parts(c) };
     vu.jit_land();
 }
 unsafe extern "C" fn h_kick(c: *mut Ctx) {
+    let _rn = Rn::enter();
     let (vu, data, path1) = unsafe { parts(c) };
     vu.jit_kick(data, path1);
 }
 unsafe extern "C" fn h_upper(c: *mut Ctx, hi: u32, f: usize) {
+    let _rn = Rn::enter();
     let (vu, _, _) = unsafe { parts(c) };
     let f: fn(&mut Vu, u32) -> Option<(Dst, [u32; 4], bool)> = unsafe { std::mem::transmute(f) };
     vu.jit_upper(hi, f);
 }
 unsafe extern "C" fn h_lower(c: *mut Ctx, lo: u32, f: usize, vit: u32) {
+    let _rn = Rn::enter();
     let (vu, data, path1) = unsafe { parts(c) };
     let f: fn(&mut Vu, u32, &mut [u8], &mut Vec<u128>) = unsafe { std::mem::transmute(f) };
     vu.jit_lower(lo, f, vit, data, path1);
 }
 unsafe extern "C" fn h_bvi(c: *mut Ctx, r: u32) -> u32 {
+    let _rn = Rn::enter();
     let (vu, _, _) = unsafe { parts(c) };
     vu.jit_bvi(r as usize)
 }
 unsafe extern "C" fn h_wait_q(c: *mut Ctx) {
+    let _rn = Rn::enter();
     let (vu, _, _) = unsafe { parts(c) };
     vu.jit_wait_q();
 }
 unsafe extern "C" fn h_commit(c: *mut Ctx) {
+    let _rn = Rn::enter();
     let (vu, _, _) = unsafe { parts(c) };
     vu.jit_commit();
+}
+/// `fmac_rz`'s cold path: the FMAC as the interpreter does it (operands in `Ctx::fm`)
+unsafe extern "C" fn h_fmac(c: *mut Ctx, k: u32) {
+    use super::vu_simd::fmac4;
+    let _rn = Rn::enter();
+    let c = unsafe { &mut *c };
+    let [a, b, acc] = [c.fm[0], c.fm[1], c.fm[2]];
+    let (v, f) = match k as u8 {
+        ADD => fmac4::<ADD>(a, b, acc),
+        SUB => fmac4::<SUB>(a, b, acc),
+        MUL => fmac4::<MUL>(a, b, acc),
+        MADD => fmac4::<MADD>(a, b, acc),
+        _ => fmac4::<MSUB>(a, b, acc),
+    };
+    c.fm[3] = v;
+    c.fm[4] = f;
 }
 
 /// Translated code does the common instructions itself (VU_JIT_INLINE=0: everything
@@ -519,8 +612,11 @@ struct Em<'a, 'b> {
 
 /// Vector constants, loaded where used (shared values would stay live across the block
 /// and spill)
-const K32: [u32; 18] = [0, 0x7F80_0000, 0x7F00_0000, 0x7FF, 0x7FFF_FFFF, 0x7F_FFFF, 0x8000_0000, 1, 2, 255, 896, 897, 254, u32::MAX,
-    0x3F80_0000, 0x4180_0000, 0x4580_0000, 0x4700_0000];       // (f32 1, 16, 4096, 32768)
+/// Lanes reversed (x into the top lane: MAC's x is bit 3 of each group)
+const REV4: [u8; 16] = [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3];
+const K32: [u32; 21] = [0, 0x7F80_0000, 0x7F00_0000, 0x7FF, 0x7FFF_FFFF, 0x7F_FFFF, 0x8000_0000, 1, 2, 255, 896, 897, 254, u32::MAX,
+    0x3F80_0000, 0x4180_0000, 0x4580_0000, 0x4700_0000,        // (f32 1, 16, 4096, 32768)
+    0x7F7F_FFFF, 52 << 23, 104 << 23];                         // (f32 max; `add_bad`)
 const K64: [u64; 8] = [0xFFFF_FFFF_E000_0000, 896 << 52, 0x4330_0000_0000_0000, 0x4330_0000_8000_0000,
     0x3FF0_0000_0000_0000, 0x3FB0_0000_0000_0000, 0x3F30_0000_0000_0000, 0x3F00_0000_0000_0000];  // (f64 2^52+2^31, 1, 1/16, 1/4096, 1/32768)
 #[repr(C, align(16))]
@@ -1029,6 +1125,136 @@ impl Em<'_, '_> {
         (p[0], p[1])
     }
 
+    /// `sane`, and the exponent fields (in place)
+    fn sane_e(&mut self, x: Value) -> (Value, Value, Value) {
+        let em = self.sp32(0x7F80_0000);
+        let e = self.b.ins().band(x, em);
+        let zero = self.sp32(0);
+        let ez = self.b.ins().icmp(IntCC::Equal, e, zero);
+        let big = self.b.ins().icmp(IntCC::Equal, e, em);
+        let mm = self.sp32(0x7FFF_FFFF);
+        let clr = self.b.ins().band(ez, mm);
+        (self.b.ins().band_not(x, clr), big, e)
+    }
+    /// A host product (rounded toward zero) that isn't the VU's: past f32's top (toward
+    /// zero gives the largest finite), or below its normal range from nonzero operands
+    fn mul_bad(&mut self, m: Value, ea: Value, eb: Value) -> Value {
+        let mm = self.sp32(0x7FFF_FFFF);
+        let a = self.b.ins().band(m, mm);
+        let top = self.sp32(0x7F7F_FFFF);
+        let ovf = self.b.ins().icmp(IntCC::Equal, a, top);
+        let em = self.sp32(0x7F80_0000);
+        let e = self.b.ins().band(m, em);
+        let zero = self.sp32(0);
+        let ez = self.b.ins().icmp(IntCC::Equal, e, zero);
+        let na = self.b.ins().icmp(IntCC::NotEqual, ea, zero);
+        let nb = self.b.ins().icmp(IntCC::NotEqual, eb, zero);
+        let both = self.b.ins().band(na, nb);
+        let und = self.b.ins().band(ez, both);
+        self.b.ins().bor(ovf, und)
+    }
+    /// A host sum (rounded toward zero) that isn't the VU's: past f32's top, below its
+    /// normal range (nonzero), or nonzero operands more than 52 binades apart (the VU's
+    /// f64 sum rounds there before truncating)
+    fn add_bad(&mut self, r: Value, ea: Value, eb: Value) -> Value {
+        let mm = self.sp32(0x7FFF_FFFF);
+        let a = self.b.ins().band(r, mm);
+        let top = self.sp32(0x7F7F_FFFF);
+        let ovf = self.b.ins().icmp(IntCC::Equal, a, top);
+        let em = self.sp32(0x7F80_0000);
+        let e = self.b.ins().band(r, em);
+        let zero = self.sp32(0);
+        let ez = self.b.ins().icmp(IntCC::Equal, e, zero);
+        let nz = self.b.ins().icmp(IntCC::NotEqual, a, zero);
+        let den = self.b.ins().band(ez, nz);
+        let d = self.b.ins().isub(ea, eb);
+        let t = self.sp32(52 << 23);
+        let d = self.b.ins().iadd(d, t);
+        let t2 = self.sp32(104 << 23);
+        let far = self.b.ins().icmp(IntCC::UnsignedGreaterThan, d, t2);
+        let na = self.b.ins().icmp(IntCC::NotEqual, ea, zero);
+        let nb = self.b.ins().icmp(IntCC::NotEqual, eb, zero);
+        let both = self.b.ins().band(na, nb);
+        let far = self.b.ins().band(far, both);
+        let x = self.b.ins().bor(ovf, den);
+        self.b.ins().bor(x, far)
+    }
+    /// MAC's U / O groups (x in bit 3 of each) from per-field U=1 / O=2
+    fn uo_bits(&mut self, fl: Value) -> Value {
+        let rf = self.shuf(fl, fl, REV4);
+        let u = self.b.ins().ishl_imm_u(rf, 31);
+        let u = self.b.ins().vhigh_bits(types::I32, u);
+        let ov = self.b.ins().ishl_imm_u(rf, 30);
+        let ov = self.b.ins().vhigh_bits(types::I32, ov);
+        let u = self.b.ins().ishl_imm_u(u, 8);
+        let ov = self.b.ins().ishl_imm_u(ov, 12);
+        self.b.ins().bor(u, ov)
+    }
+
+    /// The FMAC on host floats rounding toward zero (`rz_on`); `h_fmac` when a check fails.
+    /// The result and MAC's U / O groups (`uo_bits`)
+    fn fmac_rz(&mut self, k: u8, s: Value, bv: Value, av: Option<Value>) -> (Value, Value) {
+        let (slow, join) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        self.b.append_block_param(join, types::I32X4);
+        self.b.append_block_param(join, types::I32);
+        let (sa, b1, ea) = self.sane_e(s);
+        let (sb, b2, eb) = self.sane_e(bv);
+        let mut bad = self.b.ins().bor(b1, b2);
+        let fa = self.cast(types::F32X4, sa);
+        let fb = self.cast(types::F32X4, sb);
+        let r = match k {
+            ADD | SUB => {
+                let r = if k == ADD { self.b.ins().fadd(fa, fb) } else { self.b.ins().fsub(fa, fb) };
+                let ri = self.cast(types::I32X4, r);
+                let x = self.add_bad(ri, ea, eb);
+                bad = self.b.ins().bor(bad, x);
+                ri
+            }
+            MUL => {
+                let r = self.b.ins().fmul(fa, fb);
+                let ri = self.cast(types::I32X4, r);
+                let x = self.mul_bad(ri, ea, eb);
+                bad = self.b.ins().bor(bad, x);
+                ri
+            }
+            _ => {
+                let (sc, b3, ec) = self.sane_e(av.unwrap());
+                bad = self.b.ins().bor(bad, b3);
+                let m = self.b.ins().fmul(fa, fb);
+                let mi = self.cast(types::I32X4, m);
+                let x = self.mul_bad(mi, ea, eb);
+                bad = self.b.ins().bor(bad, x);
+                let em = self.sp32(0x7F80_0000);
+                let emm = self.b.ins().band(mi, em);
+                let fc = self.cast(types::F32X4, sc);
+                let r = if k == MADD { self.b.ins().fadd(fc, m) } else { self.b.ins().fsub(fc, m) };
+                let ri = self.cast(types::I32X4, r);
+                let x = self.add_bad(ri, ec, emm);
+                bad = self.b.ins().bor(bad, x);
+                ri
+            }
+        };
+        let any = self.b.ins().vany_true(bad);
+        let z = self.c32(0);
+        self.b.ins().brif(any, slow, &[], join, &[ir::BlockArg::Value(r), ir::BlockArg::Value(z)]);
+        self.b.switch_to_block(slow);
+        let off = std::mem::offset_of!(Ctx, fm) as i32;
+        let fl = vfl();
+        self.b.ins().store(fl, s, self.ctx, off);
+        self.b.ins().store(fl, bv, self.ctx, off + 16);
+        if let Some(a) = av { self.b.ins().store(fl, a, self.ctx, off + 32); }
+        let kv = self.c32(k as u32);
+        self.call(h_fmac as *const () as usize, &[kv], false);
+        let v = self.b.ins().load(types::I32X4, fl, self.ctx, off + 48);
+        let f = self.b.ins().load(types::I32X4, fl, self.ctx, off + 64);
+        let uo = self.uo_bits(f);
+        self.b.ins().jump(join, &[ir::BlockArg::Value(v), ir::BlockArg::Value(uo)]);
+        self.b.switch_to_block(join);
+        let p = self.b.block_params(join);
+        (p[0], p[1])
+    }
+
     fn op2(&mut self, k: u8, a: (Value, Value), b: (Value, Value)) -> (Value, Value) {
         match k {
             ADD => (self.b.ins().fadd(a.0, b.0), self.b.ins().fadd(a.1, b.1)),
@@ -1052,29 +1278,26 @@ impl Em<'_, '_> {
             _ => self.ldv(o.vf + ft * 16),
         };
         let av = if matches!(k, MADD | MSUB) { Some(self.ldv(o.acc)) } else { None };
-        let (res, fl) = if fast_on() { self.fmac_fast(k, s, bv, av) } else { self.fmac_exact(k, s, bv, av) };
+        // (MAC's U / O groups: 0 on `fmac_rz`'s fast path)
+        let (res, uo) = if rz_on() {
+            self.fmac_rz(k, s, bv, av)
+        } else {
+            let (res, fl) = if fast_on() { self.fmac_fast(k, s, bv, av) } else { self.fmac_exact(k, s, bv, av) };
+            (res, self.uo_bits(fl))
+        };
         let _ = MSUB;
         // MAC: Z S U O groups, x in bit 3 of each
         self.cat(7);
-        const REV: [u8; 16] = [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3];
-        let rv = self.shuf(res, res, REV);
-        let rf = self.shuf(fl, fl, REV);
+        let rv = self.shuf(res, res, REV4);
         let c = self.sp32(0x7FFF_FFFF);
         let a = self.b.ins().band(rv, c);
         let z0 = self.sp32(0);
         let zm = self.b.ins().icmp(IntCC::Equal, a, z0);
         let z = self.b.ins().vhigh_bits(types::I32, zm);
         let sg = self.b.ins().vhigh_bits(types::I32, rv);
-        let u = self.b.ins().ishl_imm_u(rf, 31);
-        let u = self.b.ins().vhigh_bits(types::I32, u);
-        let ov = self.b.ins().ishl_imm_u(rf, 30);
-        let ov = self.b.ins().vhigh_bits(types::I32, ov);
         let sg = self.b.ins().ishl_imm_u(sg, 4);
-        let u = self.b.ins().ishl_imm_u(u, 8);
-        let ov = self.b.ins().ishl_imm_u(ov, 12);
         let mac = self.b.ins().bor(z, sg);
-        let mac = self.b.ins().bor(mac, u);
-        let mac = self.b.ins().bor(mac, ov);
+        let mac = self.b.ins().bor(mac, uo);
         let m4 = dest & 15;
         let mac = self.b.ins().band_imm_u(mac, (m4 | m4 << 4 | m4 << 8 | m4 << 12) as i64);
         // status: whether each group has a bit (bits 0 / 4 / 8 / 12 gathered by a multiply)
@@ -1612,11 +1835,15 @@ mod tests {
             let r = self.next();
             const SPECIAL: [u32; 14] = [0, 0x8000_0000, 0x7FFF_FFFF, 0xFFFF_FFFF, 1, 0x0080_0000, 0x3F80_0000, 0xBF80_0000,
                 0x7F80_0000, 0x0040_0000, 0x7F7F_FFFF, 0x0100_0000, 0x3F7F_FFFF, 0x7F00_0001];
-            match r % 6 {
+            match r % 8 {
                 0 => SPECIAL[(r >> 8) as usize % SPECIAL.len()],
                 1 => r & 0x8FFF_FFFF | 0x3000_0000,          // moderate
                 2 => r & 0x80FF_FFFF | 0x7F00_0000,          // huge
                 3 => r & 0x80FF_FFFF | 0x0000_0000,          // tiny
+                // exponents 100..163: sums with operands ~52 binades apart (`add_bad`)
+                4 => r & 0x807F_FFFF | (100 + (r >> 23 & 63)) << 23,
+                // near f32's top / bottom (products and sums leaving its range)
+                5 => r & 0x807F_FFFF | if r & 0x4000_0000 != 0 { 0x7E80_0000 + (r >> 23 & 1) * 0x80_0000 } else { 0x0080_0000 + (r >> 23 & 3) * 0x80_0000 },
                 _ => r,
             }
         }
@@ -1663,7 +1890,8 @@ mod tests {
     #[test]
     fn jit_matches_the_interpreter() {
         let mut r = Rng(0x2545_F491);
-        for prog in 0..1500 {
+        let progs: usize = std::env::var("VU_JIT_PROGS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
+        for prog in 0..progs {
             let mut code = vec![0u8; 16 * 1024];
             let n = 8 + r.below(40) as usize;
             for k in 0..n + 2 {
@@ -1695,7 +1923,7 @@ mod tests {
             let mut guard = 0;
             while b.running && guard < 500 {
                 match j.get(&code, b.pc, true, 0) {
-                    Some(f) => { let mut ctx = Ctx::new(&mut b, &mut db, &mut pb); unsafe { f(&mut ctx) } }
+                    Some(f) => { let mut ctx = Ctx::new(&mut b, &mut db, &mut pb); unsafe { call_block(f, &mut ctx) } }
                     None => { b.step(&code, &mut db, &mut pb); b.jit_prepare(); }
                 }
                 guard += 1;

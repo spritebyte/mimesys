@@ -31,6 +31,8 @@ pub struct EmuSystem {
     audio_priming: bool,
     /// flicker blend (set_option "frame_blend": 0 off, 1 blend, 2 phosphor)
     blend: crate::common::frame_blend::FrameBlend,
+    /// debugging: video / sound capture, input record / playback (common::capture)
+    capture: Option<crate::common::capture::Capture>,
 }
 
 #[godot_api]
@@ -39,7 +41,7 @@ impl IRefCounted for EmuSystem {
         EmuSystem { system: None, base, playback: None,
              sys_display: Gd::from_object(SystemDisplayInfo::new_gameboy()),
              cached_image: None, cached_texture: None, last_sample: Vector2::ZERO,
-             audio_fifo: VecDeque::new(), audio_cap: 0, audio_priming: true, blend: Default::default(),
+             audio_fifo: VecDeque::new(), audio_cap: 0, audio_priming: true, blend: Default::default(), capture: None,
         }
     }
 }
@@ -82,7 +84,12 @@ impl EmuSystem {
 
     fn finish_load(&mut self, req: LoadRequest) -> bool {
         match load_system(req) {
-            Ok(sys) => { self.system = Some(sys); true }
+            Ok(sys) => {
+                self.capture = None;
+                self.capture = crate::common::capture::Capture::from_env(sys.frame_time_usec(), sys.sample_rate());
+                self.system = Some(sys);
+                true
+            }
             Err(e) => { godot_error!("load failed: {e}"); false }
         }
     }
@@ -90,9 +97,27 @@ impl EmuSystem {
     // TODO: call this run_slice or run_frame?
     #[func]
     pub fn run_slice(&mut self, input: u32) {
-        if let Some(sys) = &mut self.system {
-//            sys.bus.joypad.set_button_state(input_mask as u8, &mut sys.bus.iflags);
+        let Some(sys) = &mut self.system else { return };
+        let Some(c) = &mut self.capture else {
             sys.run_frame(input);
+            return;
+        };
+        // (capturing / recording / playing back input: the frame's input from there, and
+        // its picture and sound to it)
+        c.live.buttons = input;
+        let i = c.input();
+        sys.set_extra_input(i.ext);
+        for (p, a) in i.analog.iter().enumerate() { sys.set_analog(p, *a); }
+        sys.set_pointer(i.pointer.0, i.pointer.1, i.pointer.2);
+        sys.run_frame(i.buttons);
+        if c.capturing() {
+            let audio = sys.drain_audio();
+            let info = sys.display_info();
+            let (pixels, w, h) = rotate_rgba(sys.framebuffer(), info.buffer_width as usize, info.buffer_height as usize, info.rotation);
+            c.frame(&pixels, w, h, &audio);
+            self.audio_fifo.extend(audio);
+        } else {
+            c.frame(&[], 0, 0, &[]);
         }
     }
 
@@ -100,6 +125,7 @@ impl EmuSystem {
     /// (common::input EXT_*).
     #[func]
     pub fn set_extra_input(&mut self, ext: u32) {
+        if let Some(c) = &mut self.capture { c.live.ext = ext; }
         if let Some(sys) = &mut self.system { sys.set_extra_input(ext); }
     }
 
@@ -138,7 +164,8 @@ impl EmuSystem {
 
     #[func]
     pub fn save_state_to_file(&mut self, slot: u8) -> bool {
-        let Some(sys) = &self.system else { return false; };
+        let Some(sys) = &mut self.system else { return false; };
+        sys.prepare_save_state();
         let state_bytes = sys.save_state();
         if state_bytes.is_empty() {
             godot_print!("Save states aren't supported for this system yet");
@@ -206,6 +233,7 @@ impl EmuSystem {
 
     #[func]
     pub fn power_off(&mut self) {
+        self.capture = None;
         let Some(sys) = &mut self.system else { return; };
         sys.power_off();
         self.check_and_save_sram();
@@ -468,10 +496,10 @@ impl EmuSystem {
     /// Controller `port`'s analog sticks: left X / Y, right X / Y, 0-255 (128 centred)
     #[func]
     fn set_analog(&mut self, port: i64, lx: i64, ly: i64, rx: i64, ry: i64) {
-        if let Some(sys) = &mut self.system {
-            let c = |v: i64| v.clamp(0, 255) as u8;
-            sys.set_analog(port as usize, [c(lx), c(ly), c(rx), c(ry)]);
-        }
+        let c = |v: i64| v.clamp(0, 255) as u8;
+        let a = [c(lx), c(ly), c(rx), c(ry)];
+        if let Some(cap) = &mut self.capture { if let Some(p) = cap.live.analog.get_mut(port as usize) { *p = a; } }
+        if let Some(sys) = &mut self.system { sys.set_analog(port as usize, a); }
     }
 
     /// Controller `port`'s rumble: (small motor, large motor), 0-255 each
@@ -484,6 +512,7 @@ impl EmuSystem {
     /// Light gun pointer (framebuffer pixels, -1 = off screen; buttons bit 0 left, bit 1 right)
     #[func]
     fn set_pointer(&mut self, x: i64, y: i64, buttons: i64) {
+        if let Some(c) = &mut self.capture { c.live.pointer = (x as i32, y as i32, buttons as u32); }
         if let Some(sys) = &mut self.system {
             sys.set_pointer(x as i32, y as i32, buttons as u32);
         }

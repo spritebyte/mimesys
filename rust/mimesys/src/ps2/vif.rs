@@ -16,6 +16,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
+use super::mtvu::{Cmd, Unpack};
 use super::vu::Vu;
 
 /// What a VIF writes to and starts
@@ -29,6 +30,31 @@ pub struct VifCtx<'a> {
     /// (GIF_MODE M3R / GIF_CTRL PSE): FLUSHA waits for an unmasked PATH3 to finish
     pub gif_running: bool,
     pub gif_held: bool,
+    /// VU1 on its own thread (mtvu.rs): what would touch VU1 or the GS is queued here
+    /// instead (`code`, `data`, `vu` are then unused stand-ins)
+    pub q: Option<&'a mut Vec<Cmd>>,
+}
+
+impl VifCtx<'_> {
+    /// A quadword for the GS (in order with VU1's XGKICKs)
+    fn gs_push(&mut self, v: u128) {
+        match self.q.as_deref_mut() {
+            Some(q) => match q.last_mut() {
+                Some(Cmd::Gs(2, g)) => g.push(v),
+                _ => q.push(Cmd::Gs(2, vec![v])),
+            },
+            None => self.gs.push(v),
+        }
+    }
+
+    /// Queued: micro code words from byte address `addr`
+    fn code_push(&mut self, addr: u32, w: &[u32]) {
+        let Some(q) = self.q.as_deref_mut() else { return };
+        if let Some(Cmd::Code { addr: a, words }) = q.last_mut() {
+            if *a + 4 * words.len() as u32 == addr { words.extend_from_slice(w); return; }
+        }
+        q.push(Cmd::Code { addr, words: w.to_vec() });
+    }
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -169,12 +195,17 @@ impl Vif {
                 while i < n && !self.buf.is_empty() { self.data(w[i], cx); i += 1; }
                 while i + 4 <= n {
                     let q = w[i] as u128 | (w[i + 1] as u128) << 32 | (w[i + 2] as u128) << 64 | (w[i + 3] as u128) << 96;
-                    cx.gs.push(q);
+                    cx.gs_push(q);
                     self.direct_qw += 1;
                     self.left -= 4;
                     i += 4;
                 }
                 for &x in &w[i..] { self.data(x, cx); }
+            }
+            0x4A if cx.q.is_some() => {
+                cx.code_push(self.addr, w);
+                self.addr += 4 * n as u32;
+                self.left -= n as u32;
             }
             0x4A => {
                 let mask = cx.code.len() - 1;
@@ -287,6 +318,10 @@ impl Vif {
             self.tops = self.base + if self.dbf { self.ofst } else { 0 };
             cx.vu.top = self.top as u16;
         }
+        if let Some(q) = cx.q.as_deref_mut() {
+            q.push(Cmd::Call { pc: addr, top: self.vif1.then_some(self.top as u16), itop: Some(self.itop as u16) });
+            return;
+        }
         cx.vu.itop = self.itop as u16;
         let pc = addr.unwrap_or(cx.vu.tpc);
         cx.vu.start(pc);
@@ -297,8 +332,15 @@ impl Vif {
         self.left -= 1;
         match self.code >> 24 & 0x7F {
             0x20 => self.mask = w,
-            0x30 => self.row[3 - self.left as usize] = w,
+            0x30 => {
+                self.row[3 - self.left as usize] = w;
+                if self.left == 0 { if let Some(q) = cx.q.as_deref_mut() { q.push(Cmd::Row(self.row)); } }
+            }
             0x31 => self.col[3 - self.left as usize] = w,
+            0x4A if cx.q.is_some() => {
+                cx.code_push(self.addr, &[w]);
+                self.addr += 4;
+            }
             0x4A => {
                 let a = self.addr as usize & (cx.code.len() - 1);
                 cx.code[a..a + 4].copy_from_slice(&w.to_le_bytes());
@@ -313,7 +355,7 @@ impl Vif {
                 if self.buf.len() == 4 {
                     let q = self.buf.iter().enumerate().fold(0u128, |a, (k, &x)| a | (x as u128) << (32 * k));
                     self.buf.clear();
-                    cx.gs.push(q);
+                    cx.gs_push(q);
                     self.direct_qw += 1;
                 }
             }
@@ -328,6 +370,30 @@ impl Vif {
     /// Write a whole UNPACK's rows into VU data memory
     fn unpack(&mut self, cx: &mut VifCtx) {
         self.unpacks += 1;
+        if let Some(q) = cx.q.as_deref_mut() {
+            q.push(Cmd::Unpack(Unpack {
+                code: self.code, addr: self.addr, cl: self.cl, wl: self.wl, mode: self.mode, mask: self.mask, col: self.col,
+                buf: std::mem::take(&mut self.buf),
+            }));
+            return;
+        }
+        self.unpack_now(cx);
+    }
+
+    /// The VU1 thread: an UNPACK queued by `unpack` (ROW is this Vif's own)
+    pub(crate) fn run_unpack(&mut self, u: Unpack, cx: &mut VifCtx) {
+        self.code = u.code;
+        self.addr = u.addr;
+        self.cl = u.cl;
+        self.wl = u.wl;
+        self.mode = u.mode;
+        self.mask = u.mask;
+        self.col = u.col;
+        self.buf = u.buf;
+        self.unpack_now(cx);
+    }
+
+    fn unpack_now(&mut self, cx: &mut VifCtx) {
         let c = self.code;
         let cmd = c >> 24 & 0x7F;
         let (vn, vl) = (cmd >> 2 & 3, cmd & 3);

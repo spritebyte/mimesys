@@ -9,6 +9,7 @@
 //! Registers nobody has modelled yet read back what was written (`io` / `iop_io`), and
 //! with the debug log on, the first access to each such address is logged.
 
+use super::mtvu::{Cmd, Mtvu, Ptrs};
 use super::vif::{Vif, VifCtx};
 use super::vu::Vu;
 use serde::{Deserialize, Serialize};
@@ -184,6 +185,13 @@ impl Ohci {
 
 #[derive(Serialize, Deserialize)]
 pub struct Hw {
+    /// VU1's thread (mtvu.rs), started with VIF1's first words. First here: dropped (and
+    /// done with VU1's memory) before the rest
+    #[serde(skip)]
+    pub mt: Option<Box<Mtvu>>,
+    /// the scan line being run (VU1 thread statistics)
+    #[serde(skip)]
+    pub line: u32,
     pub ram: Vec<u8>,
     #[serde(skip)]
     pub bios: Vec<u8>,
@@ -283,6 +291,8 @@ impl Hw {
     pub fn new(bios: Vec<u8>) -> Self {
         let cdvd = Cdvd::with_bios(&bios);
         Self {
+            mt: None,
+            line: 0,
             ram: vec![0; RAM_SIZE],
             bios,
             iop_ram: vec![0; IOP_RAM_SIZE],
@@ -391,9 +401,9 @@ impl Hw {
             0xF440 => self.mch_drd_read(),
             0xF520 => self.dmac.enable,
             0x2000..=0x203F => self.ipu.read(off),
-            0x3020 => self.gif_stat(),
+            0x3020 => { self.vu1_sync_for(super::mtvu::W_STAT); self.gif_stat() }
             0x3800 => self.vif0.stat(),
-            0x3C00 => self.vif1.stat(),
+            0x3C00 => { self.vu1_sync_for(super::mtvu::W_STAT); self.vif1.stat() }
             0x3820 => self.vif0.err,
             0x3C20 => self.vif1.err,
             0x3830 => self.vif0.mark,
@@ -469,6 +479,7 @@ impl Hw {
     }
 
     fn gs_read(&mut self, a: u32) -> u64 {
+        if a & 0x1000 != 0 { self.vu1_sync_for(super::mtvu::W_GS_READ); }
         match a & 0x1FFF {
             o @ 0x0000..=0x00EF => self.gs.pregs[(o >> 4) as usize],
             0x1000 => self.gs.csr_read(),
@@ -480,8 +491,18 @@ impl Hw {
     }
 
     fn gs_write(&mut self, a: u32, v: u64) {
+        // (clearing only CSR's HSINT / VSINT doesn't depend on VU1's GS data: vblank
+        // handlers do it every frame)
+        if a & 0x1000 != 0 && !(a & 0x1FFF == 0x1000 && v & !0xC == 0) { self.vu1_sync_for(super::mtvu::W_GS_WRITE); }
         match a & 0x1FFF {
-            o @ 0x0000..=0x00EF => self.gs.pregs[(o >> 4) as usize] = v,
+            o @ 0x0000..=0x00EF => {
+                let r = &mut self.gs.pregs[(o >> 4) as usize];
+                if *r != v {
+                    // (a flip: the frame's end waits for the drawing queued before it)
+                    if let Some(mt) = self.mt.as_deref_mut() { mt.flip_mark = mt.sent(); }
+                }
+                *r = v;
+            }
             0x1000 => self.gs.csr_write(v),
             0x1010 => { self.gs.imr = v & 0x7F00; self.update_gs_irq(); }
             0x1040 => self.gs.busdir = v,
@@ -599,6 +620,7 @@ impl EeView<'_> {
         match pa {
             0x0000_0000..=0x01FF_FFFF => rd32(&h.ram, pa as usize & (RAM_SIZE - 1)),
             0x1000_0000..=0x1000_FFFF => h.ee_io_read(pa),
+            0x1100_8000..=0x1100_FFFF if h.mt.is_some() => { h.vu1_sync_for(super::mtvu::W_VU_READ); rd32(vu_mem(h, pa), (pa & 0x3FFF) as usize & (vu_mem(h, pa).len() - 1)) }
             0x1100_0000..=0x1100_FFFF => rd32(vu_mem(h, pa), (pa & 0x3FFF) as usize & (vu_mem(h, pa).len() - 1)),
             0x1200_0000..=0x1200_1FFF => (h.gs_read(pa & !7) >> (8 * (pa & 4))) as u32,
             0x1C00_0000..=0x1C1F_FFFF => rd32(&h.iop_ram, (pa & 0x1F_FFFF) as usize),
@@ -619,6 +641,7 @@ impl EeView<'_> {
             0x0000_0000..=0x01FF_FFFF => wr32m(&mut h.ram, pa as usize & (RAM_SIZE - 1), v, mask),
             0x1000_0000..=0x1000_FFFF => h.ee_io_write(pa, v, mask),
             0x1100_0000..=0x1100_FFFF => {
+                if pa & 0x8000 != 0 { h.vu1_sync_for(super::mtvu::W_VU_WRITE); }
                 // micro memory changed: the JIT checks its blocks again
                 match pa & 0xC000 { 0x0000 => h.vu0.code_gen += 1, 0x8000 => h.vu1.code_gen += 1, _ => {} }
                 let m = vu_mem_mut(h, pa);
@@ -628,12 +651,16 @@ impl EeView<'_> {
             0x1200_0000..=0x1200_1FFF => {
                 // 32-bit halves of the 64-bit registers
                 let base = pa & !7;
-                let old = h.gs_read(base);
                 let sh = 8 * (pa & 4);
                 let m64 = (mask as u64) << sh;
-                let new = (old & !m64) | ((v as u64) << sh & m64);
                 // CSR's flag bits clear on 1: pass only what was written
-                if base & 0x1FFF == 0x1000 { h.gs.csr_write((v as u64) << sh & m64); } else { h.gs_write(base, new); }
+                if base & 0x1FFF == 0x1000 {
+                    h.gs_write(base, (v as u64) << sh & m64);
+                } else {
+                    let old = h.gs_read(base);
+                    let new = (old & !m64) | ((v as u64) << sh & m64);
+                    h.gs_write(base, new);
+                }
             }
             0x1C00_0000..=0x1C1F_FFFF => wr32m(&mut h.iop_ram, (pa & 0x1F_FFFF) as usize, v, mask),
             0x1A00_0000..=0x1A00_FFFF => {}
@@ -697,7 +724,7 @@ impl EeBus for EeView<'_> {
         // the IPU's output FIFO
         if (0x1000_7000..0x1000_7010).contains(&pa) { return self.0.ipu.fifo_read(); }
         // VIF1's FIFO read by the CPU: the GS's local -> host data
-        if (0x1000_5000..0x1000_6000).contains(&pa) { return self.0.gs.readback.pop_front().unwrap_or(0); }
+        if (0x1000_5000..0x1000_6000).contains(&pa) { self.0.vu1_sync_all(super::mtvu::W_READBACK); return self.0.gs.readback.pop_front().unwrap_or(0); }
         self.read64(pa) as u128 | (self.read64(pa + 8) as u128) << 64
     }
     fn write8(&mut self, pa: u32, v: u8) {
@@ -721,7 +748,7 @@ impl EeBus for EeView<'_> {
         if pa < RAM_SIZE as u32 { let o = pa as usize; self.0.ram[o..o + 16].copy_from_slice(&v.to_le_bytes()); return; }
         // the FIFOs (1000_4000-1000_7FFF) take whole quadwords: the GIF's (1000_6000) goes
         // to the GS (PATH3); VIF / IPU in later stages
-        if (0x1000_6000..0x1000_7000).contains(&pa) { super::gs::set_feed_path(4); self.0.gs.feed(v); self.0.update_gs_irq(); return; }
+        if (0x1000_6000..0x1000_7000).contains(&pa) { self.0.gs_feed_after_vu1(4, vec![v]); return; }
         if (0x1000_4000..0x1000_6000).contains(&pa) {
             let words: [u32; 4] = std::array::from_fn(|k| (v >> (32 * k)) as u32);
             self.0.vif_feed(pa >= 0x1000_5000, &words);
@@ -750,6 +777,7 @@ impl EeBus for EeView<'_> {
         match rs {
             1 => if rt != 0 { gpr[rt] = h.vu0.get_vf(rd); },
             2 => if rt != 0 {
+                if rd == 29 { h.vu1_sync_for(super::mtvu::W_STAT); }
                 let v = match rd { 27 => h.cmsar0, 28 | 29 | 31 => 0, _ => h.vu0.ctrl_read(rd) };
                 gpr[rt] = v as i32 as i64 as u64 as u128;
             },
@@ -809,6 +837,10 @@ impl Hw {
     }
 
     pub fn vif_feed(&mut self, vif1: bool, words: &[u32]) {
+        if vif1 {
+            if self.mt_use() { self.vif1_feed_mt(words); return; }
+            self.vu1_sync();
+        }
         let mut gs = Vec::new();
         let gif_running = self.dmac.ch[super::dmac::GIF].chcr & 0x100 != 0;
         let gif_held = self.gif_mode & 1 != 0 || self.gif_pause;
@@ -816,10 +848,10 @@ impl Hw {
             if let Some((_, ev)) = &mut self.vif_rec { ev.push(VifEvent::Feed(words.to_vec(), gif_running, gif_held)); }
         }
         let irq = if vif1 {
-            let mut cx = VifCtx { code: &mut self.vu1_code, data: &mut self.vu1_data, vu: &mut self.vu1, gs: &mut gs, gif_running, gif_held };
+            let mut cx = VifCtx { code: &mut self.vu1_code, data: &mut self.vu1_data, vu: &mut self.vu1, gs: &mut gs, gif_running, gif_held, q: None };
             self.vif1.feed(words, &mut cx)
         } else {
-            let mut cx = VifCtx { code: &mut self.vu0_code, data: &mut self.vu0_data, vu: &mut self.vu0, gs: &mut gs, gif_running, gif_held };
+            let mut cx = VifCtx { code: &mut self.vu0_code, data: &mut self.vu0_data, vu: &mut self.vu0, gs: &mut gs, gif_running, gif_held, q: None };
             self.vif0.feed(words, &mut cx)
         };
         if irq { self.intc_stat |= if vif1 { INT_VIF1 } else { INT_VIF0 }; }
@@ -844,6 +876,15 @@ impl Hw {
     }
 
     pub fn run_vu1(&mut self, addr: u32) {
+        if self.mt_use() {
+            let p = self.mt_ptrs();
+            if let Some(mt) = self.mt.as_deref_mut() {
+                mt.batch.push(Cmd::Call { pc: Some(addr), top: None, itop: None });
+                mt.send(p);
+            }
+            return;
+        }
+        self.vu1_sync();
         if let Some((_, ev)) = &mut self.vif_rec { ev.push(VifEvent::Run(addr)); }
         let mut gs = Vec::new();
         self.vu1.start(addr);
@@ -855,6 +896,142 @@ impl Hw {
         let mut none = Vec::new();
         self.vu0.start(addr);
         self.vu0.run(&self.vu0_code, &mut self.vu0_data, &mut none);
+    }
+
+    /// VU1 on its own thread for this (not while recording or debugging VIF1 / VU1);
+    /// starts the thread
+    fn mt_use(&mut self) -> bool {
+        if !super::mtvu::on() || self.vif_rec.is_some() || mt_debug() { return false; }
+        if self.mt.is_none() {
+            let m = Mtvu::new();
+            crate::dlog!("PS2: VU1 runs on its own thread: {} (PS2_MTVU=0 turns it off)", if m.ok() { "yes" } else { "no, the thread didn't start" });
+            self.mt = Some(Box::new(m));
+        }
+        self.mt.as_deref().is_some_and(|m| m.ok())
+    }
+
+    fn mt_ptrs(&mut self) -> Ptrs {
+        Ptrs {
+            vu: &mut self.vu1,
+            code: self.vu1_code.as_mut_ptr(), code_len: self.vu1_code.len(),
+            data: self.vu1_data.as_mut_ptr(), data_len: self.vu1_data.len(),
+        }
+    }
+
+    /// VIF1's words with VU1 on its own thread: what touches VU1 or the GS is queued
+    fn vif1_feed_mt(&mut self, words: &[u32]) {
+        let gif_running = self.dmac.ch[super::dmac::GIF].chcr & 0x100 != 0;
+        let gif_held = self.gif_mode & 1 != 0 || self.gif_pause;
+        let Some(mt) = self.mt.as_deref_mut() else { return };
+        // (idle: the ROW registers are VIF1's; while busy they're the VU1 thread's)
+        if mt.idle { mt.vif.row = self.vif1.row; }
+        let Mtvu { batch, dummy_code, dummy_data, dummy_vu, .. } = mt;
+        let mut gs = Vec::new();
+        let mut cx = VifCtx { code: dummy_code, data: dummy_data, vu: dummy_vu, gs: &mut gs, gif_running, gif_held, q: Some(batch) };
+        let irq = self.vif1.feed(words, &mut cx);
+        if irq { self.intc_stat |= INT_VIF1; }
+        self.update_gif_hold();
+        if self.vif1.p3_packet_wait { self.dmac.gif_one_packet = true; }
+        let p = self.mt_ptrs();
+        let line = self.line;
+        if let Some(mt) = self.mt.as_deref_mut() {
+            let calls = mt.batch.iter().filter(|c| matches!(c, Cmd::Call { .. })).count() as u64;
+            mt.calls_at[(line as usize / 32).min(8)] += calls;
+            mt.send(p);
+        }
+        self.vu1_drain();
+    }
+
+    /// The GS data the VU1 thread has ready (doesn't wait); all done: VU1 is idle
+    pub fn vu1_drain(&mut self) { self.vu1_feed(false); }
+
+    /// The VU1 thread's GS data that's ready. Unless `all`, it stops right after a FINISH /
+    /// SIGNAL the EE is interrupted for, until the EE clears it: with VU1 running behind,
+    /// two display lists' GS data could otherwise come in one go and their FINISHes merge
+    /// into one interrupt (Baldur's Gate: Dark Alliance counts them, and hung)
+    fn vu1_feed(&mut self, all: bool) {
+        const EV: u64 = 3;                          // CSR SIGNAL | FINISH
+        const PATIENCE: u32 = 20_000;               // drains (EE slices): about a frame
+        let Some(mt) = self.mt.as_deref_mut() else { return };
+        if mt.idle { return; }
+        let fin = mt.finished();
+        mt.collect();
+        let gs = &mut self.gs;
+        if mt.barrier != 0 && !all {
+            if gs.events() & mt.barrier != 0 && mt.barrier_ticks < PATIENCE {
+                mt.barrier_ticks += 1;
+                return;
+            }
+            mt.barrier = 0;
+        }
+        let pre = gs.events() & EV;
+        let mut any = false;
+        let t = std::time::Instant::now();
+        'feed: while let Some((path, q)) = mt.ready.pop_front() {
+            super::gs::set_feed_path(path);
+            for (i, &v) in q.iter().enumerate() {
+                gs.feed(v);
+                any = true;
+                let new = gs.events() & EV & !pre & !(gs.imr >> 8);
+                if new != 0 && !all {
+                    if i + 1 < q.len() { mt.ready.push_front((path, q[i + 1..].to_vec())); }
+                    mt.barrier = new;
+                    mt.barrier_ticks = 0;
+                    break 'feed;
+                }
+            }
+        }
+        if any { mt.feed_ns += t.elapsed().as_nanos() as u64; }
+        if fin && mt.ready.is_empty() {
+            self.vif1.row = mt.vif.row;
+            mt.idle = true;
+        }
+        if any { self.update_gs_irq(); }
+    }
+
+    /// Wait for the VU1 thread: VU1's state and memory, and the GS, are then up to date
+    pub fn vu1_sync(&mut self) { self.vu1_sync_for(super::mtvu::W_OTHER); }
+
+    pub fn vu1_sync_for(&mut self, why: usize) {
+        let Some(mt) = self.mt.as_deref_mut() else { return };
+        if mt.idle { return; }
+        mt.wait_for(why);
+        self.vu1_drain();
+    }
+
+    /// The same, and all its GS data in, past FINISH / SIGNAL stops (save states, GS
+    /// readback, recordings)
+    pub fn vu1_sync_all(&mut self, why: usize) {
+        let Some(mt) = self.mt.as_deref_mut() else { return };
+        if mt.idle { return; }
+        mt.wait_for(why);
+        self.vu1_feed(true);
+    }
+
+    /// A frame's end with VU1 running on: wait for what was queued by the last frame's end
+    /// (at most a frame behind), take what's ready
+    pub fn vu1_frame_end(&mut self) {
+        if let Some(mt) = self.mt.as_deref_mut() {
+            if !mt.idle {
+                let n = mt.frame_mark.max(mt.flip_mark);
+                let why = if mt.flip_mark > mt.frame_mark { super::mtvu::W_FLIP } else { super::mtvu::W_FRAME };
+                mt.wait_until(n, why);
+            }
+            mt.frame_mark = mt.sent();
+        }
+        self.vu1_drain();
+    }
+
+    /// PATH3 data (path 3 the GIF channel, 4 its FIFO): after what VU1 still has to send
+    pub fn gs_feed_after_vu1(&mut self, path: u8, q: Vec<u128>) {
+        self.vu1_drain();
+        if let Some(mt) = self.mt.as_deref_mut().filter(|m| !m.idle) {
+            mt.defer(path, q);
+            return;
+        }
+        super::gs::set_feed_path(path);
+        for v in q { self.gs.feed(v); }
+        self.update_gs_irq();
     }
 
     fn to_gs(&mut self, qs: Vec<u128>) {
@@ -978,4 +1155,12 @@ mod ohci_tests {
         o.write(0x1F80_1614, 0x3);
         assert_eq!(o.read(0x1F80_1614), 0x70);
     }
+}
+
+/// Debugging that wants VU1 on the emulation thread (source tracking, VIF logs, the tick
+/// profile's VU times)
+fn mt_debug() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| crate::common::cpu::r5900::src_track() || crate::common::cpu::r5900::vu1_src_cfg().is_some()
+        || std::env::var_os("VIF_LOG").is_some() || std::env::var("PS2_TICK_PROFILE").is_ok_and(|v| v != "0"))
 }

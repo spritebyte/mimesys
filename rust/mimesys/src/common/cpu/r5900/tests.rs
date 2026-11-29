@@ -302,6 +302,38 @@ fn syscall_goes_to_the_common_vector_and_eret_returns() {
 }
 
 #[test]
+fn di_lands_one_instruction_late() {
+    let mfc0 = |rt: u32| r(0x10, 0, rt, 12, 0, 0);
+    let (di, eret) = (r(0x10, 0x10, 0, 0, 0, 0x39), r(0x10, 0x10, 0, 0, 0, 0x18));
+    let go = |code: &[u32], steps: usize| {
+        let mut ram = Ram(vec![0; 0x40_0000]);
+        for (k, w) in code.iter().enumerate() { ram.write32(0x1000 + 4 * k as u32, *w); }
+        let mut c = R5900::new();
+        c.cop0[STATUS] = ST_CU1 | ST_EIE | 1 << 30;
+        c.jump(BASE);
+        for _ in 0..steps { c.step(&mut ram); }
+        c
+    };
+    // the read straight after DI still sees EIE; the next one doesn't
+    let c = go(&[di, mfc0(8), mfc0(9)], 3);
+    assert_ne!(reg(&c, 8) as u32 & ST_EIE, 0);
+    assert_eq!(reg(&c, 9) as u32 & ST_EIE, 0);
+    // ExecPS2's ending: DI, MFC0 / ORI / MTC0 Status puts EIE back
+    let c = go(&[di, mfc0(26), ori(26, 26, 0x13), mtc0(26, 12), NOP], 5);
+    assert_ne!(c.cop0[STATUS] & ST_EIE, 0);
+    // DI right before ERET does nothing
+    let mut c = go(&[di, eret], 0);
+    c.cop0[EPC] = BASE + 0x100;
+    c.cop0[STATUS] |= ST_EXL;
+    let mut ram = Ram(vec![0; 0x40_0000]);
+    ram.write32(0x1000, di);
+    ram.write32(0x1004, eret);
+    for _ in 0..3 { c.step(&mut ram); }
+    assert_ne!(c.cop0[STATUS] & ST_EIE, 0);
+    assert_eq!(c.pc, BASE + 0x104);
+}
+
+#[test]
 fn intc_interrupts_need_ie_eie_and_the_mask() {
     let mut ram = Ram(vec![0; 0x40_0000]);
     ram.write32(0x1000, NOP);

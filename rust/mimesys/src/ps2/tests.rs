@@ -463,7 +463,7 @@ fn vif_unpack_formats_mask_and_skip() {
         0x5000_0001, 0xA, 0xB, 0xC, 0xD,                // DIRECT 1 qw
     ];
     {
-        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false };
+        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
         for &w in ws { vif.word(w, &mut cx); }
     }
     let row = |r: usize| u128::from_le_bytes(data[r * 16..r * 16 + 16].try_into().unwrap());
@@ -489,7 +489,7 @@ fn vif1_mscal_runs_vu1_with_tops() {
     ]);
     let mut vif = super::vif::Vif::new(true);
     {
-        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false };
+        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
         for &w in &[0x0300_0010u32, 0x0200_0020, 0x1400_0000] { vif.word(w, &mut cx); }  // BASE 16, OFFSET 32, MSCAL 0
         assert_eq!(cx.vu.vi[1], 16);
         vif.word(0x1400_0000, &mut cx);
@@ -1096,6 +1096,7 @@ fn vif_i_bit_interrupts_and_stalls() {
     assert_eq!(h.intc_stat & hw::INT_VIF1, 0);
     h.vif_feed(true, &[4]);
     assert_ne!(h.intc_stat & hw::INT_VIF1, 0);
+    h.vu1_sync();
     assert_eq!(&h.vu1_data[0..16], &[1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0]);
 }
 
@@ -1137,6 +1138,31 @@ fn sio2_send_and_receive_lengths_differ() {
     assert!(s.run());
     let p: Vec<u8> = s.fifo_out.iter().copied().collect();
     assert_eq!(p, [0, 0, 0, 0x2B, 0x55]);
+}
+
+/// A VIF1 chain ends a little after its data has gone (64 EE cycles + 1 a quadword), not
+/// in the same step: Digimon World Data Squad's flip thread marks the shown buffer just
+/// after starting VIF1, and the VIF1 end handler frees it
+#[test]
+fn vif1_ends_after_its_data() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let mut spr = vec![0u8; 0x4000];
+    // END tag with 2 quadwords of VIF NOPs after it
+    let tag = 2u128 | 7 << 28;
+    h.ram[0x2000..0x2010].copy_from_slice(&tag.to_le_bytes());
+    h.ee_io_write(0x1000_E000, 1, !0);
+    h.ee_io_write(0x1000_9030, 0x2000, !0);
+    h.ee_io_write(0x1000_9020, 0, !0);
+    h.ee_io_write(0x1000_9000, 0x105, !0);
+    h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    assert_eq!(h.dmac.ch[super::dmac::VIF1].qwc, 0, "the data has gone");
+    assert_ne!(h.dmac.ch[super::dmac::VIF1].chcr & 0x100, 0, "still running");
+    assert_eq!(h.dmac.stat & 2, 0);
+    h.dmac.end_tick(60);
+    assert_ne!(h.dmac.ch[super::dmac::VIF1].chcr & 0x100, 0);
+    h.dmac.end_tick(10);
+    assert_eq!(h.dmac.ch[super::dmac::VIF1].chcr & 0x100, 0, "ended");
+    assert_ne!(h.dmac.stat & 2, 0);
 }
 
 /// Persona 3 FES's title: MSKPATH3 0 then FLUSHA, then the draws that use the textures
@@ -1357,7 +1383,7 @@ fn unpack_v2_and_v3_fill_the_rest_like_hardware() {
     let mut data = vec![0u8; 0x4000];
     let mut gs = Vec::new();
     {
-        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false };
+        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
         // STCYCL 1,1; V2-32 ×2 at 0; V3-32 ×2 at 10h
         for &w in &[0x0100_0101u32, 0x6402_0000, 1, 2, 3, 4, 0x6802_0010, 5, 6, 7, 8, 9, 10] { vif.word(w, &mut cx); }
     }
@@ -1431,12 +1457,12 @@ fn vif1_frame_replay() {
                     // (VIF_WORDS=1: a word at a time)
                     if std::env::var_os("VIF_WORDS").is_some() {
                         for w in words {
-                            let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: r, gif_held: h };
+                            let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: r, gif_held: h, q: None };
                             vif.feed(&[w], &mut cx);
                             if !gs.is_empty() { scan(&mut gs, &vu, &vif, &mut all, &data); }
                         }
                     } else {
-                        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: r, gif_held: h };
+                        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: r, gif_held: h, q: None };
                         vif.feed(&words, &mut cx);
                         if !gs.is_empty() { scan(&mut gs, &vu, &vif, &mut all, &data); }
                     }
@@ -1485,7 +1511,7 @@ fn vif1_frame_replay() {
             match jit.get(code, vj.pc, true, vj.code_gen) {
                 Some(f) => {
                     let mut ctx = super::vu_jit::Ctx::new(&mut vj, &mut dj, &mut oj);
-                    unsafe { f(&mut ctx) };
+                    unsafe { super::vu_jit::call_block(f, &mut ctx) };
                     println!("block from {:04X} (interp step {k})", st.0);
                 }
                 None => { vj.step(code, &mut dj, &mut oj); vj.jit_prepare(); }
@@ -1544,7 +1570,7 @@ fn unpack_wl_0_means_256() {
     let mut data = vec![0u8; 0x4000];
     let mut gs = Vec::new();
     {
-        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false };
+        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
         // STCYCL CL 1 WL 0; UNPACK S-32 x4 at 0: one word of data
         for &w in &[0x0100_0001u32, 0x6004_0000, 7] { vif.word(w, &mut cx); }
     }
@@ -1589,10 +1615,147 @@ fn vu1_src_names_the_source_address() {
     // STCYCL 1,1; UNPACK V4-32, 2 rows to 10C, data read from EE 0044B7C0 (twice: w 4, then 8)
     let words = [0x0100_0101u32, 0x6C02_010C, 1, 2, 3, 4, 5, 6, 7, 8];
     vif.dbg_srcq.extend([u32::MAX, u32::MAX, 0x44B7C0, 0x44B7C4, 0x44B7C8, 0x44B7CC, 0x44B7D0, 0x44B7D4, 0x44B7D8, 0x44B7DC]);
-    let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false };
+    let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
     vif.feed(&words, &mut cx);
     let log = crate::common::cpu::r5900::src_take();
     assert_eq!(log.len(), 1, "{log:?}");
     assert!(log[0].starts_with("00000005 00000006 00000007 00000008 from EE 0044B7D0"), "{}", log[0]);
     assert!(log[0].ends_with("last EE store pc 00123450 ra 00120008"), "{}", log[0]);
+}
+
+/// Debugging: play back a vif1_frame.bin (PS2_VIF_FRAME) with VU1 on its own thread
+/// (mtvu.rs), as the emulator feeds it. VIF_OUT / VIF_DATA_OUT as `vif1_frame_replay`:
+/// the two must match byte for byte
+#[test]
+#[ignore]
+fn vif1_frame_replay_mtvu() {
+    use super::hw::VifEvent;
+    use super::mtvu::{Cmd, Mtvu, Ptrs};
+    let path = std::env::var("PS2_VIF_FRAME").expect("PS2_VIF_FRAME");
+    let file = std::fs::read(path).unwrap();
+    assert_eq!(&file[..4], b"VIF1");
+    let n = u64::from_le_bytes(file[4..12].try_into().unwrap()) as usize;
+    let cfg = bincode::config::standard().with_fixed_int_encoding();
+    let passes: usize = std::env::var("VIF_REPEAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let mut keep = super::vu::JitCell(None);
+    let mut mt = Mtvu::new();
+    assert!(mt.ok());
+    for _pass in 0..passes {
+        let ((mut vif, mut vu, mut code, mut data), _): ((super::vif::Vif, super::vu::Vu, Vec<u8>, Vec<u8>), usize) =
+            bincode::serde::decode_from_slice(&file[12..12 + n], cfg).unwrap();
+        let (ev, _): (Vec<VifEvent>, usize) = bincode::serde::decode_from_slice(&file[12 + n..], cfg).unwrap();
+        vu.jit = std::mem::take(&mut keep);
+        let p0 = vu.programs;
+        let c0 = vu.total_cycles;
+        let mut out: Vec<u8> = Vec::new();
+        let mut paths = [0usize; 5];
+        let t0 = std::time::Instant::now();
+        let p = Ptrs { vu: &mut vu, code: code.as_mut_ptr(), code_len: code.len(), data: data.as_mut_ptr(), data_len: data.len() };
+        mt.vif.row = vif.row;
+        let mut take = |mt: &mut Mtvu, out: &mut Vec<u8>| mt.take(|path, q| {
+            paths[path as usize] += q.len();
+            out.extend(q.iter().flat_map(|v| v.to_le_bytes()));
+        });
+        for e in ev {
+            match e {
+                VifEvent::Feed(words, r, h) => {
+                    let Mtvu { batch, dummy_code, dummy_data, dummy_vu, .. } = &mut mt;
+                    let mut gs = Vec::new();
+                    let mut cx = super::vif::VifCtx { code: dummy_code, data: dummy_data, vu: dummy_vu, gs: &mut gs, gif_running: r, gif_held: h, q: Some(batch) };
+                    vif.feed(&words, &mut cx);
+                    assert!(gs.is_empty());
+                }
+                VifEvent::Run(a) => mt.batch.push(Cmd::Call { pc: Some(a), top: None, itop: None }),
+            }
+            mt.send(p);
+            take(&mut mt, &mut out);
+        }
+        let t1 = t0.elapsed();
+        mt.wait();
+        take(&mut mt, &mut out);
+        let t2 = t0.elapsed();
+        mt.idle = true;
+        vif.row = mt.vif.row;
+        if let Ok(p) = std::env::var("VIF_OUT") { std::fs::write(p, &out).unwrap(); }
+        if let Ok(p) = std::env::var("VIF_DATA_OUT") { std::fs::write(p, &data).unwrap(); }
+        println!("{} GS quadwords (PATH1/2 {}), {} programs, VU1 {} cycles", out.len() / 16, paths[2], vu.programs - p0, vu.total_cycles - c0);
+        println!("time: feeding {:.1} ms, all done {:.1} ms (VU1 thread {:.1} ms)", t1.as_secs_f64() * 1e3, t2.as_secs_f64() * 1e3, 0.0);
+        keep = std::mem::take(&mut vu.jit);
+    }
+}
+
+/// VU1 thread: PATH3 data deferred while VU1 has work reaches the GS after the GS data of
+/// the batches sent before it, and before the ones sent after
+#[test]
+fn mtvu_deferred_path3_keeps_order() {
+    use super::mtvu::{Cmd, Mtvu, Ptrs};
+    let mut mt = Mtvu::new();
+    assert!(mt.ok());
+    let mut vu = super::vu::Vu::new(true);
+    let (mut code, mut data) = (vec![0u8; 0x4000], vec![0u8; 0x4000]);
+    let p = Ptrs { vu: &mut vu, code: code.as_mut_ptr(), code_len: code.len(), data: data.as_mut_ptr(), data_len: data.len() };
+    let mut got = Vec::new();
+    for k in 0..50u128 {
+        mt.batch.push(Cmd::Gs(2, vec![2 * k]));
+        mt.send(p);
+        mt.defer(3, vec![2 * k + 1]);
+        if k % 7 == 0 { mt.take(|_, q| got.extend(q)); }
+    }
+    mt.wait();
+    mt.take(|_, q| got.extend(q));
+    assert_eq!(got, (0..100).collect::<Vec<u128>>());
+}
+
+/// A running channel's CHCR only takes STR = 0: mode, direction and tag stay (libmpeg's
+/// StopDMA / RestartDMA on IPU_TO read the chain mode back); writes keeping STR set are
+/// ignored. A stopped channel takes the whole value.
+#[test]
+fn running_chcr_write_only_stops() {
+    let mut d = Dmac::default();
+    let to = 0xB000 + 0x400;    // IPU_TO, offsets from 1000_8000
+    d.write(to + 0x20, 0x564, !0);
+    d.write(to, 0x0000_0105, !0);   // chain, from memory, start
+    assert_eq!(d.read(to) & 0x10D, 0x105);
+    d.write(to, 0x0000_0181, !0);   // running: ignored
+    assert_eq!(d.read(to) & 0x1FD, 0x105);
+    d.write(to, 0x0000_0001, !0);   // StopDMA: only STR clears
+    assert_eq!(d.read(to) & 0x10D, 0x005);
+    d.write(to, 0x0000_0001, !0);   // stopped: the whole value
+    assert_eq!(d.read(to) & 0x10D, 0x001);
+}
+
+/// VU1 thread: GS data from two display lists with a FINISH each comes one FINISH at a
+/// time: the second waits until the EE clears the first (else they merge into one
+/// interrupt; Baldur's Gate: Dark Alliance counts them)
+#[test]
+fn mtvu_finish_waits_for_the_ee() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    h.gs.imr = 0;   // FINISH interrupts the EE
+    // VIF1 DIRECT 2: GIFtag (NLOOP 1, EOP, PACKED, A+D), FINISH = 0
+    let pkt = [0x5000_0002, 0x0000_8001, 0x1000_0000, 0xE, 0, 0, 0, 0x61, 0];
+    h.vif_feed(true, &pkt);
+    h.vif_feed(true, &pkt);
+    h.vu1_sync();
+    // (FINISH shows a little later: once the GS would be done drawing)
+    assert_eq!(h.gs.csr & 2, 0);
+    assert_ne!(h.gs.events() & 2, 0, "the first FINISH on its way");
+    assert!(!h.mt.as_ref().unwrap().ready.is_empty(), "the second list waits");
+    assert!(h.gs.finish_tick(super::gs::FINISH_DELAY));
+    h.update_gs_irq();
+    assert_ne!(h.gs.csr & 2, 0, "the first FINISH");
+    assert_ne!(h.intc_stat & hw::INT_GS, 0);
+    h.vu1_drain();
+    assert!(!h.mt.as_ref().unwrap().ready.is_empty(), "still, until the EE clears FINISH");
+    // the EE's handler: acknowledge, clear FINISH
+    h.intc_stat = 0;
+    h.gs.csr_write(2);
+    assert_eq!(h.gs.csr & 2, 0);
+    h.vu1_drain();
+    assert_ne!(h.gs.events() & 2, 0, "the second FINISH on its way");
+    assert!(h.gs.finish_tick(super::gs::FINISH_DELAY));
+    h.update_gs_irq();
+    assert_ne!(h.gs.csr & 2, 0, "the second FINISH");
+    assert_ne!(h.intc_stat & hw::INT_GS, 0);
+    assert!(h.mt.as_ref().unwrap().ready.is_empty());
+    assert!(h.mt.as_ref().unwrap().idle);
 }

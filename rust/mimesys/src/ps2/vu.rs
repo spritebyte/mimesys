@@ -377,7 +377,7 @@ impl Vu {
                     // SAFETY: the block only touches the VU, data memory and path1 through ctx
                     Some(f) => {
                         let c0 = self.cycle;
-                        unsafe { j.last = Some(self.pc); ctx.vu = self as *mut Vu; f(&mut ctx) };
+                        unsafe { j.last = Some(self.pc); ctx.vu = self as *mut Vu; super::vu_jit::call_block(f, &mut ctx) };
                         self.jit_cycles += self.cycle - c0;
                         leader = true;
                     }

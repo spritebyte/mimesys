@@ -51,6 +51,9 @@ pub const TRXDIR: usize = 0x53;
 pub const HWREG: usize = 0x54;
 pub const SIGNAL: usize = 0x60;
 pub const FINISH: usize = 0x61;
+
+/// EE cycles from a FINISH write to CSR.FINISH (`Gs::finish_wait`)
+pub const FINISH_DELAY: u32 = 1000;
 pub const LABEL: usize = 0x62;
 
 // privileged registers (1200_0000 + 10h each)
@@ -130,6 +133,8 @@ pub struct Gs {
     pub siglblid: u64,
     /// the field being displayed (CSR.FIELD)
     pub field: bool,
+    /// EE cycles until a FINISH written shows in CSR (`finish_tick`)
+    pub finish_wait: u32,
     pub regs: Vec<u64>,
     pub vram: Vec<u8>,
     /// the vertex queue and how many are in it
@@ -167,6 +172,9 @@ pub struct Gs {
     pub draw_ns: u64,
     /// batches drawn
     pub flushes: u64,
+    /// primitives drawn from a texture snapshot (`draw::SNAP_AREA`)
+    #[serde(skip)]
+    pub snaps: u64,
     /// time the drawing threads spent (speed report)
     #[serde(skip)]
     pub draw_busy_ns: u64,
@@ -238,11 +246,11 @@ pub fn replay(file: &[u8]) -> Option<Gs> {
 impl Gs {
     pub fn new() -> Self {
         Self {
-            pregs: [0; 15], csr: 0, imr: 0x7F00, busdir: 0, siglblid: 0, field: false,
+            pregs: [0; 15], csr: 0, imr: 0x7F00, busdir: 0, siglblid: 0, field: false, finish_wait: 0,
             regs: vec![0; 0x63], vram: vec![0; mem::VRAM_SIZE],
             queue: [Vertex::default(); 3], count: 0, fan_first: None,
             xfer: Transfer::default(), readback: Default::default(), rec: None, trace: false, gif: GifTag::default(),
-            clut: vec![0; 512], cbp: [0; 2], prims: 0, pixels: 0, batch: Default::default(), draw_ns: 0, flushes: 0, draw_busy_ns: 0, syncs: 0, pend: Default::default(), up: Vec::new(), up_start: 0, shown: Default::default(), frame_mark: None,
+            clut: vec![0; 512], cbp: [0; 2], prims: 0, pixels: 0, batch: Default::default(), draw_ns: 0, flushes: 0, snaps: 0, draw_busy_ns: 0, syncs: 0, pend: Default::default(), up: Vec::new(), up_start: 0, shown: Default::default(), frame_mark: None,
         }.with_reset_regs()
     }
 
@@ -265,6 +273,18 @@ impl Gs {
     }
 
     /// An unmasked flag (the GS interrupt line to INTC)
+    /// EE cycles passed: true when a FINISH showed in CSR now
+    pub fn finish_tick(&mut self, ee: u32) -> bool {
+        if self.finish_wait == 0 { return false; }
+        self.finish_wait = self.finish_wait.saturating_sub(ee);
+        if self.finish_wait > 0 { return false; }
+        self.csr |= 2;
+        true
+    }
+
+    /// CSR's SIGNAL / FINISH, with a FINISH on its way counted as there
+    pub fn events(&self) -> u64 { self.csr & 3 | if self.finish_wait > 0 { 2 } else { 0 } }
+
     pub fn irq(&self) -> bool { self.csr & 0x1F & !(self.imr >> 8) != 0 }
 
     // ------------------------------------------------------------------ the GIF
@@ -400,7 +420,10 @@ impl Gs {
                 self.siglblid = (self.siglblid & !0xFFFF_FFFF) | ((old & !mask) | (id & mask)) as u64;
                 self.csr |= 1;
             }
-            FINISH => self.csr |= 2,
+            // FINISH shows once the GS is done drawing what came before: later than the
+            // DMA end interrupt for the data that carried it. Games count on that order
+            // (Baldur's Gate: Dark Alliance counts a FINISH only after the list's DMA end)
+            FINISH => if self.finish_wait == 0 { self.finish_wait = FINISH_DELAY; },
             LABEL => {
                 let (id, mask) = (v as u32, (v >> 32) as u32);
                 let old = (self.siglblid >> 32) as u32;
@@ -631,8 +654,14 @@ impl Gs {
     /// The display readout joins the queue; returns the newest finished picture (a frame
     /// behind). The queue holds at most about one frame: this waits for the last one's
     pub fn display_queued(&mut self, out: &mut Vec<u8>) -> (usize, usize) {
-        self.flush_with(0);
         let pregs = self.pregs;
+        self.display_queued_with(out, pregs)
+    }
+
+    /// The same with these display registers (PS2 VU1 thread: the last frame's, whose
+    /// drawing is done)
+    pub fn display_queued_with(&mut self, out: &mut Vec<u8>, pregs: [u64; 15]) -> (usize, usize) {
+        self.flush_with(0);
         let shown = self.shown.clone();
         self.queue_task(move |vram, _| {
             let mut g = shown.lock().unwrap();

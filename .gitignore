@@ -1,5 +1,7 @@
 /target/
 **/*.rs.bk
+gta3.perf*
+perf_gta*
 .godot/
 godot/*.log
 *.translation

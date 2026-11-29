@@ -44,6 +44,21 @@ pub struct Channel {
     /// MFIFO drain: the data being sent lies in the ring buffer (wraps there)
     #[serde(default)]
     ring_data: bool,
+    /// VIF1 source transfers: quadwords moved since the start, and the end still to come
+    /// (`end_in` EE cycles; see `finish_later`)
+    #[serde(default)]
+    moved: u32,
+    #[serde(default)]
+    end_wait: bool,
+    #[serde(default)]
+    end_in: u32,
+}
+
+/// EE cycles a VIF1 quadword takes to reach its device (`PS2_DMA_END`, 0 = the
+/// transfer ends at once as before)
+fn end_cost() -> u32 {
+    static C: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_DMA_END").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(1))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -189,11 +204,23 @@ impl Dmac {
                 let c = &mut self.ch[n];
                 let merge = |old: u32| (old & !mask) | (v & mask);
                 match off & 0xF0 {
+                    // A running channel's CHCR only takes STR = 0 (it stops; mode, direction,
+                    // tag stay), other writes are ignored (EE manual: "fields other than STR
+                    // can only be written when the DMA is stopped"; PCSX2 does the same).
+                    // libmpeg pauses IPU_TO with CHCR = 1, saves CHCR, and resumes with
+                    // saved | STR: it must read back chain mode, else the resumed transfer
+                    // is normal mode and the rest of the chain is lost (Baldur's Gate:
+                    // Dark Alliance's logo movie stopped mid-picture).
+                    0x00 if c.chcr & STR != 0 => {
+                        if mask & STR != 0 && v & STR == 0 { c.chcr &= !STR; c.end_wait = false; }
+                    }
                     0x00 => {
                         let was = c.chcr & STR;
                         c.chcr = merge(c.chcr);
                         if was == 0 && c.chcr & STR != 0 {
                             crate::common::cpu::r5900::request_slice_break();
+                            c.moved = 0;
+                            c.end_wait = false;
                             // a chain resuming with QWC left: the TAG field's ID decides
                             // (destination chain, SIF0 / SPR_FROM: ID 0 is CNTS, only END ends)
                             let id = c.chcr >> 28 & 7;
@@ -222,6 +249,35 @@ impl Dmac {
 
     /// BC0F / BC0T: every channel picked in D_PCR has finished
     pub fn cpcond0(&self) -> bool { (!self.pcr | self.stat) & 0x3FF == 0x3FF }
+
+    /// A VIF1 transfer has moved its data: it ends (STR off, D_STAT, interrupt)
+    /// `64 + moved * end_cost()` EE cycles later, not at once. Our DMA moves a whole
+    /// transfer in one go, right after the EE starts it; Digimon World Data Squad's flip
+    /// thread starts VIF1, then marks the buffer as shown, and the VIF1 end handler frees
+    /// the shown buffer: ending at once came before the mark, so no buffer was ever freed
+    /// again (black screen).
+    fn finish_later(&mut self, n: usize) {
+        let k = end_cost();
+        // (only VIF1: PATH3's end gates VIF1's FLUSHA / MSKPATH3 waits, left as they were)
+        if k == 0 || n != VIF1 { self.finish(n); return; }
+        let c = &mut self.ch[n];
+        c.end_wait = true;
+        c.end_in = 64u32.saturating_add(c.moved.saturating_mul(k));
+    }
+
+    /// Time passing for transfers waiting to end (`finish_later`)
+    pub fn end_tick(&mut self, ee: u32) {
+        let c = &mut self.ch[VIF1];
+        if !c.end_wait { return; }
+        c.end_in = c.end_in.saturating_sub(ee);
+        if c.end_in == 0 {
+            c.end_wait = false;
+            if c.chcr & STR != 0 { self.finish(VIF1); }
+        }
+    }
+
+    /// A VIF1 transfer that has moved its data but not ended yet
+    pub fn ending(&self, n: usize) -> bool { self.ch[n].end_wait }
 
     fn finish(&mut self, n: usize) {
         self.ch[n].chcr &= !STR;
@@ -252,7 +308,7 @@ impl Dmac {
     pub fn step(&mut self, ram: &mut [u8], spr: &mut [u8], sif: &mut Sif) {
         if self.ctrl & 1 == 0 || self.enable & 0x1_0000 != 0 { return; }
         for n in 0..10 {
-            if self.ch[n].chcr & STR == 0 { continue; }
+            if self.ch[n].chcr & STR == 0 || self.ch[n].end_wait { continue; }
             match n {
                 SIF0 => self.sif0(ram, spr, sif),
                 SPR_FROM => self.spr_from(ram, spr),
@@ -288,6 +344,7 @@ impl Dmac {
                 let c = &mut self.ch[n];
                 c.madr = c.madr.wrapping_add(16);
                 c.qwc -= 1;
+                c.moved = c.moved.wrapping_add(1);
                 if inter {
                     run += 1;
                     if run == tqwc { run = 0; c.madr = c.madr.wrapping_add(sqwc * 16); }
@@ -301,7 +358,7 @@ impl Dmac {
                 }
             }
             self.gif_stop = false;
-            if !chain || self.ch[n].tag_end { self.finish(n); return; }
+            if !chain || self.ch[n].tag_end { self.finish_later(n); return; }
             // the next tag
             let c = &mut self.ch[n];
             let tag = mem_read(ram, spr, c.tadr);

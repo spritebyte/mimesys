@@ -150,14 +150,25 @@ impl Gs {
         // byte in two threads' rows, so that flushes / draws alone
         let fr = Target { bp: c.fbp, bw: c.fbw, psm: c.fpsm, pages: pages_of(c.fbp, c.fbw, ph(c.fpsm), y0, y1) };
         let zr = c.zte.then(|| Target { bp: c.zbp, bw: c.fbw, psm: c.zpsm, pages: pages_of(c.zbp, c.fbw, ph(c.zpsm), y0, y1) });
-        let mut alone = zr.as_ref().is_some_and(|z| z.pages.overlaps(&fr.pages));
+        let zalone = zr.as_ref().is_some_and(|z| z.pages.overlaps(&fr.pages));
+        let mut alone = zalone;
         let clash = |t: &Target, b: &Batch| b.targets.iter().any(|e| (e.bp, e.bw, e.psm) != (t.bp, t.bw, t.psm) && e.pages.overlaps(&t.pages));
         if clash(&fr, &self.batch) || zr.as_ref().is_some_and(|z| clash(z, &self.batch)) { self.flush_with(0); }
         let own = fr.pages | zr.as_ref().map_or(Pages::default(), |z| z.pages);
+        let area = ((x1 - x0 + 1) as u64) * ((y1 - y0 + 1) as u64);
+        let mut snap = None;
         if c.tme {
             let tex = pages_of(c.tbp, c.tbw, ph(c.tpsm), 0, c.th as i32 - 1);
             if tex.overlaps(&self.batch.written) { self.flush_with(0); }
-            alone |= tex.overlaps(&own);
+            let talone = tex.overlaps(&own);
+            if talone && !zalone && area >= SNAP_AREA && snap_on() {
+                // reading pages it draws to, but big: drawn by all threads in a batch of its
+                // own, every texel read from a copy of the texture taken at its turn
+                self.flush_with(0);
+                snap = Some(tex);
+            } else {
+                alone |= talone;
+            }
             self.batch.read = self.batch.read | tex;
         }
         self.batch.written = self.batch.written | own;
@@ -167,9 +178,13 @@ impl Gs {
                 None => self.batch.targets.push(t),
             }
         }
-        self.batch.area += ((x1 - x0 + 1) as u64) * ((y1 - y0 + 1) as u64);
+        self.batch.area += area;
         self.batch.cmds.push(Cmd { c, k, y0, y1 });
-        if alone || self.batch.cmds.len() >= 4096 { self.flush_with(if alone { 1 } else { 0 }); }
+        if let Some(t) = snap {
+            self.batch.snap = Some(t);
+            self.flush_with(0);
+            self.snaps += 1;
+        } else if alone || self.batch.cmds.len() >= 4096 { self.flush_with(if alone { 1 } else { 0 }); }
     }
 
     /// Draw everything queued and wait until it's drawn
@@ -256,7 +271,7 @@ impl Gs {
         let single = n <= 1;
         let job = std::sync::Arc::new(Job {
             cmds: batch.cmds, clut: Default::default(), pclut: self.pend.clut.clone(),
-            vram: VramPtr(self.vram.as_mut_ptr()), lo, nb, single,
+            vram: VramPtr(self.vram.as_mut_ptr()), snap: batch.snap, lo, nb, single,
             threads: if single { 1 } else { n.min(nb) },
             next: Default::default(), total: Default::default(), busy: Default::default(),
         });
@@ -269,6 +284,26 @@ impl Gs {
 }
 
 const BAND: i32 = 16;
+
+/// VRAM page size (512 pages)
+const PAGE: usize = mem::VRAM_SIZE / 512;
+
+/// A primitive at least this big (bounding box) that reads pages it draws to is drawn by
+/// all threads from a texture snapshot instead of alone on one
+const SNAP_AREA: u64 = 16_384;
+
+/// PS2_GS_SNAP=0: such primitives drawn alone on one thread (texels read in drawing
+/// order, as before 0342)
+fn snap_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_GS_SNAP").map_or(true, |v| v != "0"))
+}
+
+/// The texture snapshot (one: batches run one at a time)
+fn snap_buf() -> &'static VramPtr {
+    static B: std::sync::OnceLock<VramPtr> = std::sync::OnceLock::new();
+    B.get_or_init(|| VramPtr(Box::leak(vec![0u8; mem::VRAM_SIZE].into_boxed_slice()).as_mut_ptr()))
+}
 
 /// Bounding-box area a drawing thread gets per batch (PS2_GS_SPLIT=n overrides; before
 /// 0340: batches under 40 000 ran on one thread, bigger ones on all)
@@ -314,6 +349,15 @@ fn dispatcher() -> &'static std::sync::mpsc::Sender<Op> {
                 let done = match op {
                     Op::Draw(job, done) => {
                         let _ = job.clut.set(job.pclut.lock().unwrap().clone());
+                        if let Some(p) = &job.snap {
+                            // SAFETY: earlier work is done and this batch hasn't started
+                            let (from, to) = (job.vram.ptr() as *const u8, snap_buf().ptr());
+                            for n in 0..512 {
+                                if p.0[n >> 6] >> (n & 63) & 1 != 0 {
+                                    unsafe { std::ptr::copy_nonoverlapping(from.add(n * PAGE), to.add(n * PAGE), PAGE) };
+                                }
+                            }
+                        }
                         pool().submit(job.threads, &job);
                         pool().wait();
                         done
@@ -334,6 +378,8 @@ struct Job {
     clut: std::sync::OnceLock<Vec<u32>>,
     pclut: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
     vram: VramPtr,
+    /// texture pages to read from a copy taken at the batch's turn (`snap_buf`)
+    snap: Option<Pages>,
     lo: i32,
     nb: usize,
     single: bool,
@@ -353,7 +399,9 @@ impl Job {
         let mem = unsafe { std::slice::from_raw_parts_mut(self.vram.ptr(), mem::VRAM_SIZE) };
         let mem: &mut [u8; mem::VRAM_SIZE] = mem.try_into().expect("VRAM");
         let clut: &[u32; 512] = self.clut.get().expect("CLUT").as_slice().try_into().expect("CLUT size");
-        let mut r = Raster { vram: mem, clut, y0: 0, y1: 2048, pixels: 0 };
+        // textures: the copy for a snapshot batch, else VRAM itself
+        let tex = if self.snap.is_some() { snap_buf().ptr() as *const u8 } else { self.vram.ptr() as *const u8 };
+        let mut r = Raster { vram: mem, tex, clut, y0: 0, y1: 2048, pixels: 0 };
         if self.single {
             for cmd in &self.cmds { r.draw(cmd); }
         } else {
@@ -460,7 +508,7 @@ pub struct Cmd { c: Ctx, k: Kind, y0: i32, y1: i32 }
 
 /// The queue (not saved: it's empty between frames)
 #[derive(Default)]
-pub struct Batch { cmds: Vec<Cmd>, area: u64, written: Pages, read: Pages, targets: Vec<Target> }
+pub struct Batch { cmds: Vec<Cmd>, area: u64, written: Pages, read: Pages, targets: Vec<Target>, snap: Option<Pages> }
 
 /// A buffer the batch draws to
 #[derive(Clone, Copy)]
@@ -503,6 +551,8 @@ fn pages_of(bp: u32, bw: u32, ph: i32, y0: i32, y1: i32) -> Pages {
 struct Raster<'a> {
     // (fixed sizes: masked offsets then need no bounds checks)
     vram: &'a mut [u8; mem::VRAM_SIZE],
+    /// where textures are read: VRAM, or a snapshot of it (`Job::snap`)
+    tex: *const u8,
     clut: &'a [u32; 512],
     y0: i32,
     y1: i32,
@@ -728,7 +778,9 @@ impl Raster<'_> {
     #[inline(always)]
     fn fetch<const T: u8>(&self, c: &Ctx, u: u32, v: u32) -> u32 {
         let psm = tpsm_of::<T>(c);
-        let raw = mem::read(self.vram, psm, u, v, c.tbp, c.tbw);
+        // SAFETY: `tex` is VRAM or the snapshot, both VRAM_SIZE bytes, alive for the job
+        let tex: &[u8; mem::VRAM_SIZE] = unsafe { &*(self.tex as *const [u8; mem::VRAM_SIZE]) };
+        let raw = mem::read(tex, psm, u, v, c.tbp, c.tbw);
         let conv16 = |p: u32| {
             let e = |x: u32| (x << 3) | (x >> 2);
             let a = if p & 0x8000 != 0 { c.ta1 } else if c.aem && p & 0x7FFF == 0 { 0 } else { c.ta0 };

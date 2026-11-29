@@ -80,8 +80,58 @@ pub fn vu1_src_w0_ok(w0: u32) -> bool {
     p.as_ref().is_none_or(|p| format!("{w0:08X}").starts_with(p.as_str()))
 }
 
-/// A fixed (PS2_WATCH) or source (PS2_VU1_SRC) watch is on: the JIT stays off
-pub fn watching() -> bool { watch().is_some() || src_track() }
+/// A fixed (PS2_WATCH), source (PS2_VU1_SRC) or pc (PS2_PC_LOG) watch is on: the JIT
+/// stays off
+pub fn watching() -> bool { watch().is_some() || src_track() || pc_log().is_some() }
+
+/// Debugging: PS2_PC_LOG=pc[,pc...] (hex, virtual) counts every time the EE runs each of
+/// these addresses and keeps the first 4 and the last 4 hits: COP0 Status / Cause, the
+/// main registers and the cycle (printed in each report, `pc_log_take`). JIT off.
+pub fn pc_log() -> Option<&'static [u32]> {
+    static W: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let v = W.get_or_init(|| {
+        let Ok(v) = std::env::var("PS2_PC_LOG") else { return Vec::new() };
+        v.split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()
+    });
+    if v.is_empty() { None } else { Some(v.as_slice()) }
+}
+
+struct PcHits { pc: u32, n: u64, first: Vec<String>, last: std::collections::VecDeque<String> }
+
+static PC_HITS: std::sync::Mutex<Vec<PcHits>> = std::sync::Mutex::new(Vec::new());
+
+/// `pc` is one of PS2_PC_LOG's: count it, keep `line()` if it's among the first / last 4
+fn pc_log_note(pc: u32, line: impl FnOnce() -> String) {
+    let Some(l) = pc_log() else { return };
+    if !l.contains(&pc) { return; }
+    let Ok(mut h) = PC_HITS.lock() else { return };
+    let k = match h.iter().position(|e| e.pc == pc) {
+        Some(k) => k,
+        None => { h.push(PcHits { pc, n: 0, first: Vec::new(), last: Default::default() }); h.len() - 1 }
+    };
+    let e = &mut h[k];
+    e.n += 1;
+    if e.first.len() < 4 { e.first.push(line()); } else {
+        if e.last.len() >= 4 { e.last.pop_front(); }
+        e.last.push_back(line());
+    }
+}
+
+/// PS2_PC_LOG's counts and kept hits, in the order the addresses were given
+pub fn pc_log_take() -> Vec<String> {
+    let mut out = Vec::new();
+    let (Some(l), Ok(h)) = (pc_log(), PC_HITS.lock()) else { return out };
+    for &pc in l {
+        match h.iter().find(|e| e.pc == pc) {
+            None => out.push(format!("{pc:08X}: never run")),
+            Some(e) => {
+                out.push(format!("{pc:08X}: run {} times", e.n));
+                for x in e.first.iter().chain(e.last.iter()) { out.push(format!("  {x}")); }
+            }
+        }
+    }
+    out
+}
 
 /// Source tracking (who wrote each quadword, where DMA data came from) is on: PS2_VU1_SRC,
 /// or PS2_GS_XFER (each logged GS upload names its EE source and that memory's writer)
@@ -378,6 +428,13 @@ pub struct R5900 {
     pcr: [u32; 2],
     #[serde(default)]
     pc_sync: u64,
+    /// A DI waiting to land: the EE's DI takes effect one instruction late, so the
+    /// instruction after it (at this address) still sees EIE set. The BIOS's ExecPS2 does
+    /// DI, then MFC0 / ORI / MTC0 Status, ERET: the read-modify-write puts EIE back, so a
+    /// game starts with interrupts on (Digimon World Data Squad's crt0 needs it). A DI
+    /// straight before an ERET does nothing (as PCSX2's recompiler).
+    #[serde(default)]
+    pub(crate) di_at: Option<u32>,
     #[serde(skip)]
     trace: Vec<(u32, u32, u32, u32)>,
     #[serde(skip)]
@@ -417,7 +474,7 @@ impl R5900 {
             cop0: [0; 32], fpr: [0; 32], acc: 0, fcr31: 0,
             tlb: vec![TlbEntry::default(); 48],
             map: vec![0; 1 << 20], mapped: Vec::new(),
-            scratch: vec![0; 0x4000], irq: 0, cycles: 0, pccr: 0, pcr: [0; 2], pc_sync: 0,
+            scratch: vec![0; 0x4000], irq: 0, cycles: 0, pccr: 0, pcr: [0; 2], pc_sync: 0, di_at: None,
             trace: Vec::new(), trace_pos: 0, trace_dumped: false, last_exception: None, tlb_gen: 0,
         };
         c.reset();
@@ -713,6 +770,7 @@ impl R5900 {
 
     /// Run one instruction (or take an interrupt). Returns cycles.
     pub fn step(&mut self, bus: &mut dyn EeBus) -> u32 {
+        self.di_settle(self.pc);
         self.cur_pc = self.pc;
         self.delay_slot = self.branch_pending;
         self.branch_pending = false;
@@ -735,16 +793,28 @@ impl R5900 {
     /// interrupt ends)
     pub fn idle(&mut self, cycles: u32) { self.advance(cycles); }
 
-    /// The next step would take an interrupt
+    /// A pending DI (`di_at`) lands once anything but the instruction straight after it
+    /// is about to run
+    #[inline]
+    pub(crate) fn di_settle(&mut self, pc: u32) {
+        if let Some(at) = self.di_at {
+            if pc != at {
+                self.cop0[STATUS] &= !ST_EIE;
+                self.di_at = None;
+            }
+        }
+    }
+
+    /// The next step would take an interrupt (never with a DI pending)
     pub fn irq_ready(&self) -> bool {
         let st = self.cop0[STATUS];
-        st & (ST_IE | ST_EIE) == ST_IE | ST_EIE && st & (ST_EXL | ST_ERL) == 0
+        st & (ST_IE | ST_EIE) == ST_IE | ST_EIE && st & (ST_EXL | ST_ERL) == 0 && self.di_at.is_none()
             && st & self.cause() & (IP_INT0 | IP_INT1 | IP_TIMER) != 0
     }
 
     fn step_inner(&mut self, bus: &mut dyn EeBus) -> u32 {
         let st = self.cop0[STATUS];
-        if st & (ST_IE | ST_EIE) == ST_IE | ST_EIE && st & (ST_EXL | ST_ERL) == 0
+        if st & (ST_IE | ST_EIE) == ST_IE | ST_EIE && st & (ST_EXL | ST_ERL) == 0 && self.di_at.is_none()
             && st & self.cause() & (IP_INT0 | IP_INT1 | IP_TIMER) != 0
         {
             self.exception_l1(EXC_INT, false);
@@ -752,6 +822,12 @@ impl R5900 {
         }
         let pc = self.pc;
         if pc & 3 != 0 { let _ = self.addr_fault(EXC_ADEL, pc); return 1; }
+        if pc_log().is_some() {
+            let g = |r: usize| self.gpr[r] as u32;
+            pc_log_note(pc, || format!(
+                "status {:08X} cause {:08X} | v0 {:X} v1 {:X} a0 {:X} a1 {:X} s0 {:X} s1 {:X} ra {:08X} sp {:08X} | cycle {}",
+                self.cop0[STATUS], self.cop0[CAUSE], g(2), g(3), g(4), g(5), g(16), g(17), g(31), g(29), self.cycles));
+        }
         let instr = match self.translate(pc, false) {
             Ok(Target::Phys(pa)) => bus.fetch32(pa),
             Ok(Target::Scratch(o)) => self.sp_read(o & 0x3FFC, 4) as u32,
@@ -1201,7 +1277,8 @@ impl R5900 {
                     self.cop0[INDEX] = match found { Some(k) => k as u32, None => 0x8000_0000 };
                 }
                 0x18 => {
-                    // ERET
+                    // ERET (a DI just before it is dropped)
+                    self.di_at = None;
                     let st = self.cop0[STATUS];
                     if st & ST_ERL != 0 {
                         self.cop0[STATUS] = st & !ST_ERL;
@@ -1212,8 +1289,11 @@ impl R5900 {
                     }
                 }
                 // EI / DI do nothing in user mode unless Status.EDI is set
-                0x38 if self.kernel() || self.cop0[STATUS] & ST_EDI != 0 => self.cop0[STATUS] |= ST_EIE,
-                0x39 if self.kernel() || self.cop0[STATUS] & ST_EDI != 0 => self.cop0[STATUS] &= !ST_EIE,
+                0x38 if self.kernel() || self.cop0[STATUS] & ST_EDI != 0 => { self.di_at = None; self.cop0[STATUS] |= ST_EIE }
+                // DI lands after the next instruction (`di_at`)
+                0x39 if self.kernel() || self.cop0[STATUS] & ST_EDI != 0 => {
+                    if self.cop0[STATUS] & ST_EIE != 0 { self.di_at = Some(self.pc); }
+                }
                 0x38 | 0x39 => {}
                 _ => return Err(self.fault(EXC_RI)),
             },

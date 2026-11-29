@@ -23,6 +23,7 @@ pub mod sio2;
 pub mod spu2;
 pub mod timers;
 pub mod vif;
+pub mod mtvu;
 pub mod vu;
 mod vu_simd;
 mod vu_jit;
@@ -44,7 +45,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0341";
+const PATCH: &str = "0358";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -97,6 +98,11 @@ pub struct Ps2System {
     gs_flushes_last: u64,
     gs_busy_last: u64,
     gs_syncs_last: u64,
+    /// VU1's thread at the last report: (wait ns, waits), the same by reason, programs by line
+    mt_last: (u64, u64),
+    mt_why_last: [(u64, u64); 10],
+    mt_feed_last: u64,
+    mt_calls_last: [u64; 9],
     /// PS2_IOP_PCS=a,b,..: IOP addresses to log when reached; PS2_IOP_PROFILE=1: where the
     /// IOP spends its time (64-byte blocks), printed with each report
     iop_pcs: Vec<u32>,
@@ -233,6 +239,10 @@ impl Ps2System {
             gs_flushes_last: 0,
             gs_busy_last: 0,
             gs_syncs_last: 0,
+            mt_last: (0, 0),
+            mt_why_last: [(0, 0); 10],
+            mt_feed_last: 0,
+            mt_calls_last: [0; 9],
             iop_pc_hits: Default::default(),
             iop_pcs: std::env::var("PS2_IOP_PCS").map(|v| v.split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()).unwrap_or_default(),
             iop_prof: std::env::var("PS2_IOP_PROFILE").ok().map(|_| Default::default()),
@@ -302,6 +312,7 @@ impl Ps2System {
     }
 
     fn run_line(&mut self, line: u32) {
+        self.hw.line = line;
         // code can change: the idle checks are redone each line
         self.ee_idle = None;
         self.iop_idle = None;
@@ -378,6 +389,8 @@ impl Ps2System {
         self.tick(0, 0, 1);
         self.hw.gs.csr |= 4;
         if line == VBLANK_LINE {
+            // (VU1 on its own thread: the frame's drawing is in before vblank)
+            if !mtvu::lag() { self.hw.vu1_sync_for(mtvu::W_VBLANK); }
             self.hw.raise_intc(hw::INT_VBON);
             self.hw.raise_iop(hw::IOP_VBLANK);
             self.hw.gs.csr |= 8;
@@ -409,8 +422,10 @@ impl Ps2System {
             if h.iop_timers[n].tick(n, iop, hblank) { h.i_stat |= timers::IOP_TIMER_IRQ[n]; }
         }
         lap(0, 0);
+        h.dmac.end_tick(ee);
         h.dmac.step(&mut h.ram, &mut self.ee.scratch, &mut h.sif);
         if h.dmac.ch[dmac::VIF1].chcr & 0x101 == 0x100 {
+            h.vu1_sync_all(mtvu::W_READBACK);
             h.gs.flush();
             h.dmac.vif1_from_gs(&mut h.ram, &mut self.ee.scratch, &mut h.gs.readback);
         }
@@ -434,6 +449,15 @@ impl Ps2System {
         lap(1, vu);
         // GIF PATH3: what the GIF channel moved goes to the GS (busy for ~2 cycles a qword)
         h.gif_busy = h.gif_busy.saturating_sub(ee);
+        if h.gs.finish_tick(ee) { h.update_gs_irq(); }
+        // (VU1 on its own thread: what it has ready goes to the GS; PATH3 waits behind the rest)
+        h.vu1_drain();
+        if !h.dmac.gif_out.is_empty() && h.mt.as_deref().is_some_and(|m| !m.idle) {
+            let q = std::mem::take(&mut h.dmac.gif_out);
+            h.gif_busy = h.gif_busy.max(16 + 2 * q.len() as u32);
+            h.dmac.gif_src.clear();
+            h.gs_feed_after_vu1(3, q);
+        }
         if !h.dmac.gif_out.is_empty() {
             let q = std::mem::take(&mut h.dmac.gif_out);
             h.gif_busy = h.gif_busy.max(16 + 2 * q.len() as u32);
@@ -487,6 +511,7 @@ impl Ps2System {
     }
 
     fn report(&mut self) {
+        self.hw.vu1_sync_for(mtvu::W_OTHER);
         // speed since the last report
         let now = std::time::Instant::now();
         let cur = (self.current_frame, self.ee.cycles, self.skipped_ee, self.iop.cycles, self.skipped_iop, self.hw.vu1.total_cycles,
@@ -500,11 +525,27 @@ impl Ps2System {
             crate::dlog!("PS2:   speed {:.1} fps ({:.0}% of full) | per frame: EE {:.2} M cycles ({:.0}% idle-skipped), IOP {:.0}% idle-skipped, VU1 {:.0} k cycles, GS {} prims",
                 fps, 100.0 * fps / 59.94, ee / frames / 1e6, pct(cur.2 - se0, ee), pct(cur.4 - si0, (cur.3 - iop0) as f64),
                 (cur.5 - vu0) as f64 / frames / 1e3, self.hw.gs.prims);
-            crate::dlog!("PS2:   GS drawing: emulation waited {:.1} ms a frame, drawing threads busy {:.1} ms ({:.2} M pixels, {:.0} batches, {:.0} waits a frame, {} threads)",
+            crate::dlog!("PS2:   GS drawing: emulation waited {:.1} ms a frame, drawing threads busy {:.1} ms ({:.2} M pixels, {:.0} batches, {:.0} waits a frame, {} threads; {} snapshot prims so far)",
                 (cur.6 - gs0) as f64 / frames / 1e6, (self.hw.gs.draw_busy_ns - self.gs_busy_last) as f64 / frames / 1e6, (cur.7 - px0) as f64 / frames / 1e6,
                 (self.hw.gs.flushes - self.gs_flushes_last) as f64 / frames, (self.hw.gs.syncs - self.gs_syncs_last) as f64 / frames,
-                gs::draw::draw_threads());
+                gs::draw::draw_threads(), self.hw.gs.snaps);
             self.gs_syncs_last = self.hw.gs.syncs;
+            if let Some(mt) = self.hw.mt.as_deref() {
+                crate::dlog!("PS2:   VU1 thread: emulation waited for it {:.1} ms a frame ({:.0} waits a frame; its VU time below is on its own thread)",
+                    (mt.wait_ns - self.mt_last.0) as f64 / frames / 1e6, (mt.waits - self.mt_last.1) as f64 / frames);
+                self.mt_last = (mt.wait_ns, mt.waits);
+                let why: Vec<String> = (0..10).filter(|&k| mt.why[k].1 > self.mt_why_last[k].1).map(|k| format!("{} {:.1} ms / {:.1}",
+                    mtvu::WHY[k], (mt.why[k].0 - self.mt_why_last[k].0) as f64 / frames / 1e6, (mt.why[k].1 - self.mt_why_last[k].1) as f64 / frames)).collect();
+                let calls: Vec<u64> = (0..9).map(|k| mt.calls_at[k] - self.mt_calls_last[k]).collect();
+                let total = calls.iter().sum::<u64>().max(1) as f64;
+                let at: Vec<String> = calls.iter().enumerate().map(|(k, &n)| format!("{}-{} {:.0}%", k * 32, k * 32 + 31, 100.0 * n as f64 / total)).collect();
+                crate::dlog!("PS2:   VU1 thread waits by reason (ms / waits a frame): {} | VU1 programs queued by line: {} (vblank at {}) | its GS data fed to the GS {:.1} ms a frame | runs into the next frame: {}",
+                    if why.is_empty() { "none".to_string() } else { why.join(", ") }, at.join(" "), VBLANK_LINE,
+                    (mt.feed_ns - self.mt_feed_last) as f64 / frames / 1e6, if mtvu::lag() { "yes (PS2_MTVU_LAG=0 turns it off)" } else { "no" });
+                self.mt_feed_last = mt.feed_ns;
+                self.mt_why_last = mt.why;
+                self.mt_calls_last = mt.calls_at;
+            }
             self.gs_flushes_last = self.hw.gs.flushes;
             self.gs_busy_last = self.hw.gs.draw_busy_ns;
             // (EE / IOP / tick in host clock ticks)
@@ -726,6 +767,10 @@ impl Ps2System {
                 crate::dlog!("PS2:   watch {:08X}+{:X}, last writes:", a, l);
                 for w in crate::common::cpu::r5900::watch_take() { crate::dlog!("PS2:     {}", w); }
             }
+            if crate::common::cpu::r5900::pc_log().is_some() {
+                crate::dlog!("PS2:   pc log (PS2_PC_LOG; first 4 and last 4 runs of each):");
+                for w in crate::common::cpu::r5900::pc_log_take() { crate::dlog!("PS2:     {}", w); }
+            }
             if let Some(q) = crate::common::cpu::r5900::vu1_src() {
                 crate::dlog!("PS2:   VU1 qw {:03X} sources (latest last):", q);
                 for w in crate::common::cpu::r5900::src_take() { crate::dlog!("PS2:     {}", w); }
@@ -816,6 +861,7 @@ impl System for Ps2System {
         let t_frame = std::time::Instant::now();
         self.set_input(input);
         if std::mem::take(&mut self.gs_rec_due) {
+            self.hw.vu1_sync_all(mtvu::W_OTHER);
             self.hw.gs.flush();
             let cfg = bincode::config::standard().with_fixed_int_encoding();
             if let Ok(state) = bincode::serde::encode_to_vec(&self.hw.gs, cfg) {
@@ -828,6 +874,15 @@ impl System for Ps2System {
             }
         }
         for line in 0..LINES { self.run_line(line); }
+        // VU1 on its own thread: done with the work queued by the last frame's end (all of
+        // it with PS2_MTVU_LAG=0, or when this frame ends a recording or reports)
+        if self.hw.gs.rec.is_some() {
+            self.hw.vu1_sync_all(mtvu::W_FRAME);
+        } else if !mtvu::lag() {
+            self.hw.vu1_sync_for(mtvu::W_FRAME);
+        } else {
+            self.hw.vu1_frame_end();
+        }
         // a frame being recorded ends here
         // (two vsyncs: a 30 fps game draws some passes on one and some on the other)
         if self.hw.gs.rec.is_some() {
@@ -939,7 +994,12 @@ impl System for Ps2System {
         self.hw.sio2.pads.get(port).map_or((0, 0), |p| (if p.small { 0xFF } else { 0 }, p.large))
     }
 
+    fn prepare_save_state(&mut self) { self.hw.vu1_sync_all(mtvu::W_OTHER); }
+
     fn save_state(&self) -> Vec<u8> {
+        if self.hw.mt.as_deref().is_some_and(|m| !m.idle) {
+            crate::dlog!("PS2: save state while VU1's thread still has work (prepare_save_state wasn't called): the state may be torn");
+        }
         let s = (&self.ee, &self.iop, &self.hw, self.iop_owed, self.current_frame);
         crate::arcade::state::encode(&self.save_filename, STATE_VERSION, &s)
     }

@@ -204,6 +204,7 @@ unsafe extern "C" fn h_exec<B: EeBus>(c: *mut Ctx, ipc: u32, instr: u32, expect:
         count_exec(instr);
         let cpu = &mut *(*c).cpu;
         let bus = &mut *((*c).bus as *mut B);
+        cpu.di_settle(ipc);
         cpu.cur_pc = ipc;
         cpu.delay_slot = slot != 0;
         cpu.branch_pending = false;
@@ -1516,6 +1517,7 @@ impl R5900 {
         while c < target {
             // a DMA was started: end the slice so it runs now (not inside a delay slot)
             if c > 0 && !self.branch_pending && super::slice_break() { break; }
+            self.di_settle(self.pc);
             if self.branch_pending || self.irq_ready() || self.map.len() != 1 << 20 {
                 c += self.step(bus);
                 pure_run = 0;
