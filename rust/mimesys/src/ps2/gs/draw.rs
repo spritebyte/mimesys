@@ -247,7 +247,8 @@ impl Gs {
         self.pend_start();
         let t0 = std::time::Instant::now();
         let batch = std::mem::take(&mut self.batch);
-        let n = if threads != 0 { threads } else if batch.area < 40_000 { 1 } else { draw_threads() };
+        // threads by the batch's size (a thread per `split_area` of bounding boxes)
+        let n = if threads != 0 { threads } else { ((batch.area / split_area()) as usize).clamp(1, draw_threads()) };
         // 16-row bands handed out as threads finish; each band runs every primitive that
         // reaches it, in order, so every pixel sees the same sequence as one thread would
         let (lo, hi) = batch.cmds.iter().fold((i32::MAX, i32::MIN), |(l, h), c| (l.min(c.y0), h.max(c.y1)));
@@ -268,6 +269,13 @@ impl Gs {
 }
 
 const BAND: i32 = 16;
+
+/// Bounding-box area a drawing thread gets per batch (PS2_GS_SPLIT=n overrides; before
+/// 0340: batches under 40 000 ran on one thread, bigger ones on all)
+fn split_area() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PS2_GS_SPLIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(8_000).max(1))
+}
 
 /// Work handed to the drawing side and not yet waited for
 pub struct Pending {
@@ -365,7 +373,8 @@ impl Job {
 /// The drawing threads: they take one batch at a time while the emulation goes on
 struct Pool {
     m: std::sync::Mutex<PoolState>,
-    go: std::sync::Condvar,
+    /// one per thread: a batch wakes only the threads it uses
+    go: Vec<std::sync::Condvar>,
     done: std::sync::Condvar,
 }
 struct PoolState { round: u64, want: usize, left: usize, job: Option<JobPtr> }
@@ -379,7 +388,7 @@ fn pool() -> &'static Pool {
     P.get_or_init(|| {
         let p: &'static Pool = Box::leak(Box::new(Pool {
             m: std::sync::Mutex::new(PoolState { round: 0, want: 0, left: 0, job: None }),
-            go: std::sync::Condvar::new(), done: std::sync::Condvar::new(),
+            go: (0..draw_threads().max(1)).map(|_| std::sync::Condvar::new()).collect(), done: std::sync::Condvar::new(),
         }));
         for id in 0..draw_threads().max(1) {
             std::thread::Builder::new().name(format!("gs-draw-{id}")).spawn(move || {
@@ -389,7 +398,7 @@ fn pool() -> &'static Pool {
                         let mut g = p.m.lock().unwrap();
                         loop {
                             if g.round != seen { seen = g.round; if id < g.want { break; } }
-                            g = p.go.wait(g).unwrap();
+                            g = p.go[id].wait(g).unwrap();
                         }
                         g.job.unwrap()
                     };
@@ -414,7 +423,7 @@ impl Pool {
         while g.job.is_some() { g = self.done.wait(g).unwrap(); }
         g.round += 1; g.want = n; g.left = n; g.job = Some(JobPtr(job));
         drop(g);
-        self.go.notify_all();
+        for c in &self.go[..n] { c.notify_one(); }
     }
 
     fn wait(&self) {

@@ -471,6 +471,7 @@ impl Translator {
         if std::env::var("VU_JIT_DUMP").map_or(false, |v| v == format!("{pc:X}")) {
             if let Some(c) = ctx.compiled_code() { std::fs::write("vu_block.bin", c.code_buffer()).ok(); }
         }
+        let size = ctx.compiled_code().map_or(0, |c| c.code_info().total_size as usize);
         let prof: Option<Vec<(u32, u32, u32)>> = prof_path().map(|_| {
             let base = ctx.func.params.base_srcloc();
             ctx.compiled_code().map_or(Vec::new(), |c| c.buffer.get_srclocs_sorted().iter()
@@ -480,6 +481,7 @@ impl Translator {
         module.clear_context(&mut ctx);
         module.finalize_definitions().expect("finalize block");
         let code = module.get_finalized_function(id);
+        crate::common::perf_map::note(code, size, format_args!("vu_{pc:04x}"));
         if let (Some(path), Some(v)) = (prof_path(), prof) {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {

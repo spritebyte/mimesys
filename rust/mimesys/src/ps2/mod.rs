@@ -44,7 +44,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0336";
+const PATCH: &str = "0341";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -147,6 +147,30 @@ fn rec_every() -> Option<u64> {
 }
 
 /// PS2_TICK_PROFILE=1: time `tick`'s parts (report line `tick parts`)
+/// A cheap host clock for the per-slice timing (the TSC on x86-64; read thousands of
+/// times a frame), in ticks; `ns_per_tick` converts
+mod hclock {
+    fn start() -> &'static (std::time::Instant, u64) {
+        static S: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
+        S.get_or_init(|| (std::time::Instant::now(), raw()))
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn raw() -> u64 { unsafe { core::arch::x86_64::_rdtsc() } }
+    #[cfg(not(target_arch = "x86_64"))]
+    fn raw() -> u64 {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        T0.get_or_init(std::time::Instant::now).elapsed().as_nanos() as u64
+    }
+    #[inline]
+    pub fn ticks() -> u64 { start(); raw() }
+    /// Measured since the first tick
+    pub fn ns_per_tick() -> f64 {
+        let (t0, k0) = *start();
+        let dk = raw().wrapping_sub(k0);
+        if dk == 0 { 1.0 } else { t0.elapsed().as_nanos() as f64 / dk as f64 }
+    }
+}
+
 fn tick_profile() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PS2_TICK_PROFILE").is_ok_and(|v| v != "0"))
@@ -290,7 +314,7 @@ impl Ps2System {
                 if left > 0 { target = target.min(left as u32); }
             }
             let mut c = 0;
-            let t_ee = std::time::Instant::now();
+            let t_ee = hclock::ticks();
             if !self.ee.irq_ready() && self.ee_idle_now() {
                 // nothing to run until an interrupt: let the time pass
                 self.ee.idle(target);
@@ -313,8 +337,8 @@ impl Ps2System {
                 }
             }
             done += c;
-            let t_iop = std::time::Instant::now();
-            self.host_ns[0] += (t_iop - t_ee).as_nanos() as u64;
+            let t_iop = hclock::ticks();
+            self.host_ns[0] += t_iop.wrapping_sub(t_ee);
             // the IOP at an eighth of the EE's clock
             self.iop_owed += c as i64;
             let mut iop_cycles = 0u32;
@@ -344,11 +368,11 @@ impl Ps2System {
                     iop_cycles += n;
                 }
             }
-            let t_tick = std::time::Instant::now();
-            self.host_ns[1] += (t_tick - t_iop).as_nanos() as u64;
+            let t_tick = hclock::ticks();
+            self.host_ns[1] += t_tick.wrapping_sub(t_iop);
             if crate::common::cpu::r5900::src_track() { crate::common::cpu::r5900::set_now(self.ee.cycles); }
             self.tick(c, iop_cycles, 0);
-            self.host_ns[2] += t_tick.elapsed().as_nanos() as u64;
+            self.host_ns[2] += hclock::ticks().wrapping_sub(t_tick);
         }
         // HBLANK
         self.tick(0, 0, 1);
@@ -483,7 +507,9 @@ impl Ps2System {
             self.gs_syncs_last = self.hw.gs.syncs;
             self.gs_flushes_last = self.hw.gs.flushes;
             self.gs_busy_last = self.hw.gs.draw_busy_ns;
-            let ms = |k: usize, now: u64| (now - self.host_last[k]) as f64 / frames / 1e6;
+            // (EE / IOP / tick in host clock ticks)
+            let tk = hclock::ns_per_tick();
+            let ms = |k: usize, now: u64| (now - self.host_last[k]) as f64 * if k < 3 { tk } else { 1.0 } / frames / 1e6;
             let vu = self.hw.vu1.host_ns + self.hw.vu0.host_ns;
             crate::dlog!("PS2:   host time a frame: total {:.1} ms = EE {:.1} + IOP {:.1} + DMA/VIF/VU/GS/SPU2 {:.1} (VU {:.1}, waiting for GS drawing {:.1}) + other {:.1} (display)",
                 ms(3, self.host_ns[3]), ms(0, self.host_ns[0]), ms(1, self.host_ns[1]), ms(2, self.host_ns[2]), ms(4, vu),
@@ -682,6 +708,11 @@ impl Ps2System {
         crate::dlog!("PS2:   EE JIT: {} | {} blocks, {} translated, {} retranslated (code changed), {} runs ({} through links{})",
             if self.jit_on { "on" } else { "off" }, self.jit.len(), self.jit.translated, self.jit.stale, self.jit.runs,
             self.jit.linked, if crate::common::cpu::r5900::jit::linking() { "" } else { ", linking off" });
+        {
+            let (top, total) = crate::common::cpu::r5900::jit::exec_top(12);
+            let t: Vec<String> = top.iter().map(|(k, c)| format!("{k} {:.1}%", 100.0 * *c as f64 / total.max(1) as f64)).collect();
+            crate::dlog!("PS2:   EE JIT interpreted inside blocks since the last report: {} ({:.0} k a frame): {}", total, total as f64 / 300e3, t.join(", "));
+        }
         {
             let r = &self.hw.sif.rpc;
             let counts: Vec<String> = r.counts.iter().map(|(k, v)| format!("{k} x{v}")).collect();

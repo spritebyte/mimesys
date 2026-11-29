@@ -25,7 +25,7 @@
 //!   are spotted by the dispatcher). `PS2_EE_LINK=0` turns it off.
 
 use super::*;
-use cranelift_codegen::ir::{self, condcodes::IntCC, types, AbiParam, InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::{self, condcodes::{FloatCC, IntCC}, types, AbiParam, InstBuilder, MemFlagsData, Value};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -65,6 +65,8 @@ pub struct Ctx {
     hops: u32,
     /// the last block run (its index), for filling its link cell
     last: u32,
+    /// SQC2: the VU0 register read
+    q: [u64; 2],
 }
 
 /// A block's answer: the next block to run (a link), or 0 to go back to the dispatcher
@@ -82,6 +84,18 @@ struct Link {
 
 /// The generation a block in ROM is checked against (never moves)
 static ROM_GEN: u32 = 0;
+
+/// PS2_EE_COP1=0: COP1 instructions through the interpreter (debugging)
+fn cop1_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("PS2_EE_COP1").is_ok_and(|v| v == "0"))
+}
+
+/// PS2_EE_MMI=0: MMI instructions through the interpreter (debugging)
+fn mmi_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("PS2_EE_MMI").is_ok_and(|v| v == "0"))
+}
 
 /// Linking is on (not PS2_EE_LINK=0)
 pub fn linking() -> bool { link_on() }
@@ -115,8 +129,13 @@ pub fn note_write(pa: u32) {
     if CODE_PAGE[p].load(Relaxed) != 0 { PAGE_GEN[p].fetch_add(1, Relaxed); }
 }
 
-fn no_links() -> Box<[Link; 2]> {
-    Box::new([const { Link { f: 0, genp: &ROM_GEN, pgen: 0, pc: NONE } }; 2])
+/// Link cells a block has: 2 for fixed exits, then 1 for a register jump's (JR / JALR)
+/// last destination
+const CELLS: usize = 3;
+const DYN: usize = 2;
+
+fn no_links() -> Box<[Link; CELLS]> {
+    Box::new([const { Link { f: 0, genp: &ROM_GEN, pgen: 0, pc: NONE } }; CELLS])
 }
 
 fn page_gen(p: usize) -> u32 { PAGE_GEN[p & (PAGES - 1)].load(std::sync::atomic::Ordering::Relaxed) }
@@ -132,8 +151,10 @@ struct Block {
     words: Box<[u32]>,
     /// in RAM (ROM code doesn't change)
     check: bool,
-    /// the fixed exits' link cells (their addresses are in the code)
-    links: Box<[Link; 2]>,
+    /// the exits' link cells (their addresses are in the code)
+    links: Box<[Link; CELLS]>,
+    /// ends in a JR / JALR (its cell `DYN` follows the last destination)
+    dynx: bool,
     /// only ALU instructions, branches and ordinary loads: run again with the same
     /// registers (and the hardware still, as it is within a slice) it does the same
     pure: bool,
@@ -180,6 +201,7 @@ unsafe extern "C" fn h_exec<B: EeBus>(c: *mut Ctx, ipc: u32, instr: u32, expect:
         // a load / store here may be I/O (and raise an interrupt): back to the
         // dispatcher at the block's end
         if (0x1A..=0x3F).contains(&(instr >> 26)) { (*c).nochain = 1; }
+        count_exec(instr);
         let cpu = &mut *(*c).cpu;
         let bus = &mut *((*c).bus as *mut B);
         cpu.cur_pc = ipc;
@@ -189,6 +211,68 @@ unsafe extern "C" fn h_exec<B: EeBus>(c: *mut Ctx, ipc: u32, instr: u32, expect:
         cpu.next_pc = expect.wrapping_add(4);
         let n = cpu.execute(bus, instr).unwrap_or(1);
         if cpu.pc != expect || cpu.branch_pending { n | EXIT } else { n }
+    }
+}
+
+/// Instructions translated blocks ran through the interpreter, by kind: primary opcode
+/// (0-63), SPECIAL function (64-127), MMI function (128-191), COP1 rs (192-223), COP1.S
+/// function (224-287)
+/// function (224-287), MMI0-3 sub-op (288-415), COP2 rs (416-447)
+static EXEC_OPS: [std::sync::atomic::AtomicU64; 448] = [const { std::sync::atomic::AtomicU64::new(0) }; 448];
+
+fn exec_kind(i: u32) -> usize {
+    match i >> 26 {
+        0x00 => 64 + (i & 0x3F) as usize,
+        0x1C => match i & 0x3F {
+            0x08 => 288 + (i >> 6 & 31) as usize,
+            0x09 => 320 + (i >> 6 & 31) as usize,
+            0x28 => 352 + (i >> 6 & 31) as usize,
+            0x29 => 384 + (i >> 6 & 31) as usize,
+            f => 128 + f as usize,
+        },
+        0x12 => 416 + (i >> 21 & 31) as usize,
+        0x11 if i >> 21 & 31 == 0x10 => 224 + (i & 0x3F) as usize,
+        0x11 => 192 + (i >> 21 & 31) as usize,
+        op => op as usize,
+    }
+}
+
+#[inline]
+fn count_exec(i: u32) {
+    // (one thread counts: no locked add)
+    let c = &EXEC_OPS[exec_kind(i)];
+    c.store(c.load(std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The instruction kinds translated code ran through the interpreter most since the last
+/// call (name, count), and the total
+pub fn exec_top(n: usize) -> (Vec<(String, u64)>, u64) {
+    let mut v: Vec<(usize, u64)> = (0..EXEC_OPS.len()).map(|k| (k, EXEC_OPS[k].swap(0, std::sync::atomic::Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
+    let total = v.iter().map(|x| x.1).sum();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    v.truncate(n);
+    let name = |k: usize| match k {
+        0..=63 => format!("op {k:02X}"),
+        64..=127 => format!("SPECIAL {:02X}", k - 64),
+        128..=191 => format!("MMI {:02X}", k - 128),
+        192..=223 => format!("COP1 rs {:02X}", k - 192),
+        224..=287 => format!("COP1.S {:02X}", k - 224),
+        // (funct 08 / 09 / 28 / 29 = MMI0 / MMI2 / MMI1 / MMI3)
+        288..=415 => format!("MMI{} {:02X}", [0, 2, 1, 3][(k - 288) / 32], (k - 288) % 32),
+        _ => format!("COP2 rs {:02X}", k - 416),
+    };
+    (v.into_iter().map(|(k, c)| (name(k), c)).collect(), total)
+}
+
+/// LQC2: VU0 register `reg` = (lo, hi)
+unsafe extern "C" fn h_vf_write<B: EeBus>(c: *mut Ctx, reg: u32, lo: u64, hi: u64) {
+    unsafe { (*((*c).bus as *mut B)).cop2_vf_write(reg, (hi as u128) << 64 | lo as u128); }
+}
+/// SQC2: VU0 register `reg` into `Ctx::q`
+unsafe extern "C" fn h_vf_read<B: EeBus>(c: *mut Ctx, reg: u32) {
+    unsafe {
+        let v = (*((*c).bus as *mut B)).cop2_vf_read(reg);
+        (*c).q = [v as u64, (v >> 64) as u64];
     }
 }
 
@@ -220,8 +304,15 @@ fn kind(i: u32) -> K {
         0x02..=0x07 | 0x14..=0x17 => K::Branch,
         0x09..=0x0F | 0x19 | 0x2F | 0x33 => K::Alu,
         0x10 => K::End,
-        // BC1x / BC2x: the interpreter leaves the branch pending
+        // BC1F / BC1T / BC1FL / BC1TL
+        0x11 if i >> 21 & 31 == 8 && i >> 16 & 31 <= 3 => K::Branch,
+        // BC2x (and odd BC1s): the interpreter leaves the branch pending
         0x11 | 0x12 if i >> 21 & 31 == 8 => K::End,
+        // LWC1 / SWC1, LQC2 / SQC2
+        0x31 | 0x39 | 0x36 | 0x3E => K::Mem,
+        // LDL / LDR (not into $0), SDL / SDR
+        0x1A | 0x1B if i >> 16 & 31 != 0 => K::Mem,
+        0x2C | 0x2D => K::Mem,
         0x1E | 0x1F | 0x20 | 0x21 | 0x23..=0x25 | 0x27 | 0x28 | 0x29 | 0x2B | 0x37 | 0x3F => {
             // a load into $0 still reads (FIFOs pop): the interpreter does those
             let load = !matches!(op, 0x1F | 0x28 | 0x29 | 0x2B | 0x3F);
@@ -276,6 +367,9 @@ fn off_lo() -> i32 { std::mem::offset_of!(R5900, lo) as i32 }
 fn off_pc() -> i32 { std::mem::offset_of!(R5900, pc) as i32 }
 fn off_next_pc() -> i32 { std::mem::offset_of!(R5900, next_pc) as i32 }
 fn ctx_off(f: usize) -> i32 { f as i32 }
+fn off_fpr(r: u32) -> i32 { (std::mem::offset_of!(R5900, fpr) + 4 * r as usize) as i32 }
+fn off_fcr31() -> i32 { std::mem::offset_of!(R5900, fcr31) as i32 }
+fn off_status() -> i32 { (std::mem::offset_of!(R5900, cop0) + 4 * STATUS) as i32 }
 
 impl Jit {
     pub fn new() -> Self {
@@ -361,9 +455,12 @@ impl Jit {
         let genp: *const u32 = if t.check { PAGE_GEN[t.page as usize & (PAGES - 1)].as_ptr() } else { &ROM_GEN };
         let pgen = t.pgen;
         let Some(b) = self.blocks.get_mut(from as usize) else { return };
-        for c in b.links.iter_mut() {
-            if c.pc == pc { c.f = f as usize; c.genp = genp; c.pgen = pgen; }
+        let mut hit = false;
+        for c in b.links[..DYN].iter_mut() {
+            if c.pc == pc { c.f = f as usize; c.genp = genp; c.pgen = pgen; hit = true; }
         }
+        // a JR / JALR: its cell remembers the last destination
+        if !hit && b.dynx { b.links[DYN] = Link { f: f as usize, genp, pgen, pc }; }
     }
 
     /// The host address of the code at `va` and how many words are readable there (to
@@ -389,7 +486,7 @@ impl Jit {
 
     /// Translate the code at `va` as block number `idx`
     fn translate<B: EeBus>(&mut self, cpu: &R5900, va: u32, idx: u32) -> Block {
-        let none = Block { f: None, page: 0, pgen: 0, src: std::ptr::null(), words: Box::new([]), check: false, pure: false, links: no_links() };
+        let none = Block { f: None, page: 0, pgen: 0, src: std::ptr::null(), words: Box::new([]), check: false, pure: false, links: no_links(), dynx: false };
         let Some((src, avail)) = self.code(cpu, va) else { return none };
         let check = self.mem.is_some_and(|m| (src as usize).wrapping_sub(m.ram as usize) < m.ram_len);
         // watch the page for writes from now on, before reading the code
@@ -416,9 +513,11 @@ impl Jit {
             }
         }
         let words: Box<[u32]> = ins.clone().into_boxed_slice();
-        if ins.is_empty() { return Block { f: None, page, pgen, src, words, check, pure: false, links: no_links() }; }
+        if ins.is_empty() { return Block { f: None, page, pgen, src, words, check, pure: false, links: no_links(), dynx: false }; }
         let pure = ins.iter().all(|&w| match kind(w) {
-            K::Alu | K::Branch => true,
+            // (not BC1x: it reads FCR31)
+            K::Branch => w >> 26 != 0x11,
+            K::Alu => true,
             // not LQ: the FIFOs are read by quadwords
             K::Mem => matches!(w >> 26, 0x20 | 0x21 | 0x23..=0x25 | 0x27 | 0x37),
             _ => false,
@@ -427,14 +526,14 @@ impl Jit {
         self.translated += 1;
         self.compiled += 1;
         let mut links = no_links();
-        let (f, targets) = self.emit::<B>(va, &ins, &links, idx, poll);
+        let (f, targets, dynx) = self.emit::<B>(va, &ins, &links, idx, poll);
         for (k, t) in targets.into_iter().enumerate() { links[k].pc = t; }
-        Block { f: Some(f), page, pgen, src, words, check, pure, links }
+        Block { f: Some(f), page, pgen, src, words, check, pure, links, dynx }
     }
 
     /// The host code for `ins` at `va` (block `idx`, link cells `links`), and the fixed
     /// exits in link cell order
-    fn emit<B: EeBus>(&mut self, va: u32, ins: &[u32], links: &[Link; 2], idx: u32, poll: bool) -> (BlockFn, Vec<u32>) {
+    fn emit<B: EeBus>(&mut self, va: u32, ins: &[u32], links: &[Link; CELLS], idx: u32, poll: bool) -> (BlockFn, Vec<u32>, bool) {
         self.names += 1;
         let name = format!("ee{}", self.names);
         let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
@@ -448,6 +547,7 @@ impl Jit {
         ctx.func.signature.returns.push(AbiParam::new(ptr));
         let id = module.declare_function(&name, Linkage::Local, &ctx.func.signature).expect("declare block");
         let targets;
+        let dynx;
         {
             let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
             let entry = b.create_block();
@@ -463,18 +563,22 @@ impl Jit {
             b.ins().jump(head, &[]);
             b.switch_to_block(head);
             let mut e = Em { b: &mut b, ptr, fl, ctx: c, cpu, cyc, n: 0, exec: h_exec::<B> as *const () as usize, cc, sig: None, start: va, head,
-                links: links.as_ptr() as usize, targets: Vec::new(), idx, poll };
+                links: links.as_ptr() as usize, targets: Vec::new(), idx, poll, dynx: false,
+                vfw: h_vf_write::<B> as *const () as usize, vfr: h_vf_read::<B> as *const () as usize, cu1: false };
             e.block(va, ins);
             targets = std::mem::take(&mut e.targets);
+            dynx = e.dynx;
             b.seal_all_blocks();
             b.finalize(tcfg);
         }
         module.define_function(id, &mut ctx).expect("translate block");
+        let size = ctx.compiled_code().map_or(0, |c| c.code_info().total_size as usize);
         module.clear_context(&mut ctx);
         module.finalize_definitions().expect("finalize block");
         let code = module.get_finalized_function(id);
+        crate::common::perf_map::note(code, size, format_args!("ee_{va:08x}"));
         self.fctx = fctx;
-        (unsafe { std::mem::transmute::<*const u8, BlockFn>(code) }, targets)
+        (unsafe { std::mem::transmute::<*const u8, BlockFn>(code) }, targets, dynx)
     }
 }
 
@@ -502,6 +606,13 @@ struct Em<'a, 'b> {
     /// a polling loop (see `polls`): it doesn't go round by itself, so the dispatcher can
     /// see it's waiting and skip the wait
     poll: bool,
+    /// a register jump's exit uses the dynamic link cell
+    dynx: bool,
+    /// LQC2 / SQC2 helpers (`h_vf_write` / `h_vf_read`)
+    vfw: usize,
+    vfr: usize,
+    /// COP1 usable was checked earlier in this block (it can't change within one)
+    cu1: bool,
 }
 
 impl Em<'_, '_> {
@@ -561,48 +672,78 @@ impl Em<'_, '_> {
                 Some(k) => k,
                 None => { self.targets.push(t); self.targets.len() - 1 }
             };
-            assert!(k < 2, "a block has at most 2 fixed exits");
+            assert!(k < DYN, "a block has at most 2 fixed exits");
             let cell = self.b.ins().iconst(self.ptr, (self.links + k * std::mem::size_of::<Link>()) as i64);
-            let (this, next) = (self.b.create_block(), self.b.create_block());
             let at = self.b.ins().icmp_imm_u(IntCC::Equal, pc, t as i64);
-            self.b.ins().brif(at, this, &[], next, &[]);
-            self.b.switch_to_block(this);
-            let f = self.b.ins().load(self.ptr, fl, cell, std::mem::offset_of!(Link, f) as i32);
-            let check = self.b.create_block();
-            self.b.ins().brif(f, check, &[], back, &[]);
-            self.b.switch_to_block(check);
-            // the target's code unchanged, within the slice / timer, no interpreted load / store?
-            let gp = self.b.ins().load(self.ptr, fl, cell, std::mem::offset_of!(Link, genp) as i32);
-            let want = self.b.ins().load(types::I32, fl, cell, std::mem::offset_of!(Link, pgen) as i32);
-            let g = self.b.ins().load(types::I32, fl, gp, 0);
-            let same = self.b.ins().icmp(IntCC::Equal, g, want);
-            let oc = ctx_off(std::mem::offset_of!(Ctx, chain));
-            let left = self.b.ins().load(types::I32, fl, self.ctx, oc);
-            let more = self.b.ins().icmp(IntCC::UnsignedLessThan, took, left);
-            let nc = self.b.ins().load(types::I32, fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, nochain)));
-            let free = self.b.ins().icmp_imm_u(IntCC::Equal, nc, 0);
-            let ok = self.b.ins().band(same, more);
-            let ok = self.b.ins().band(ok, free);
-            let hop = self.b.create_block();
-            self.b.ins().brif(ok, hop, &[], back, &[]);
-            self.b.switch_to_block(hop);
-            // the next block's budgets are what's left
-            let rest = self.b.ins().isub(left, took);
-            self.b.ins().store(fl, rest, self.ctx, oc);
-            let ob = ctx_off(std::mem::offset_of!(Ctx, budget));
-            let bud = self.b.ins().load(types::I32, fl, self.ctx, ob);
-            let over = self.b.ins().icmp(IntCC::UnsignedLessThan, bud, took);
-            let bl = self.b.ins().isub(bud, took);
-            let z32 = self.c32(0);
-            let bl = self.b.ins().select(over, z32, bl);
-            self.b.ins().store(fl, bl, self.ctx, ob);
-            let oh = ctx_off(std::mem::offset_of!(Ctx, hops));
-            let h = self.b.ins().load(types::I32, fl, self.ctx, oh);
-            let h = self.b.ins().iadd_imm_u(h, 1);
-            self.b.ins().store(fl, h, self.ctx, oh);
-            self.b.ins().return_(&[f]);
-            self.b.switch_to_block(next);
+            self.try_cell(cell, at, took, back);
         }
+        self.b.ins().jump(back, &[]);
+        self.b.switch_to_block(back);
+        let me = self.c32(self.idx);
+        self.b.ins().store(fl, me, self.ctx, ctx_off(std::mem::offset_of!(Ctx, last)));
+        let z = self.b.ins().iconst(self.ptr, 0);
+        self.b.ins().return_(&[z]);
+    }
+
+    /// Go on through link `cell` if `at` (this exit is the cell's) and its block is there
+    /// and still valid, within the slice and timer budget; else fall through
+    fn try_cell(&mut self, cell: Value, at: Value, took: Value, back: ir::Block) {
+        let fl = self.fl;
+        let (this, next) = (self.b.create_block(), self.b.create_block());
+        self.b.ins().brif(at, this, &[], next, &[]);
+        self.b.switch_to_block(this);
+        let f = self.b.ins().load(self.ptr, fl, cell, std::mem::offset_of!(Link, f) as i32);
+        let check = self.b.create_block();
+        self.b.ins().brif(f, check, &[], back, &[]);
+        self.b.switch_to_block(check);
+        // the target's code unchanged, within the slice / timer, no interpreted load / store?
+        let gp = self.b.ins().load(self.ptr, fl, cell, std::mem::offset_of!(Link, genp) as i32);
+        let want = self.b.ins().load(types::I32, fl, cell, std::mem::offset_of!(Link, pgen) as i32);
+        let g = self.b.ins().load(types::I32, fl, gp, 0);
+        let same = self.b.ins().icmp(IntCC::Equal, g, want);
+        let oc = ctx_off(std::mem::offset_of!(Ctx, chain));
+        let left = self.b.ins().load(types::I32, fl, self.ctx, oc);
+        let more = self.b.ins().icmp(IntCC::UnsignedLessThan, took, left);
+        let nc = self.b.ins().load(types::I32, fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, nochain)));
+        let free = self.b.ins().icmp_imm_u(IntCC::Equal, nc, 0);
+        let ok = self.b.ins().band(same, more);
+        let ok = self.b.ins().band(ok, free);
+        let hop = self.b.create_block();
+        self.b.ins().brif(ok, hop, &[], back, &[]);
+        self.b.switch_to_block(hop);
+        // the next block's budgets are what's left
+        let rest = self.b.ins().isub(left, took);
+        self.b.ins().store(fl, rest, self.ctx, oc);
+        let ob = ctx_off(std::mem::offset_of!(Ctx, budget));
+        let bud = self.b.ins().load(types::I32, fl, self.ctx, ob);
+        let over = self.b.ins().icmp(IntCC::UnsignedLessThan, bud, took);
+        let bl = self.b.ins().isub(bud, took);
+        let z32 = self.c32(0);
+        let bl = self.b.ins().select(over, z32, bl);
+        self.b.ins().store(fl, bl, self.ctx, ob);
+        let oh = ctx_off(std::mem::offset_of!(Ctx, hops));
+        let h = self.b.ins().load(types::I32, fl, self.ctx, oh);
+        let h = self.b.ins().iadd_imm_u(h, 1);
+        self.b.ins().store(fl, h, self.ctx, oh);
+        self.b.ins().return_(&[f]);
+        self.b.switch_to_block(next);
+    }
+
+    /// A JR / JALR's end at `pc` (a register's value): on through the dynamic link cell
+    /// when `pc` is its last destination
+    fn finish_dyn(&mut self, pc: Value) {
+        self.b.ins().store(self.fl, pc, self.cpu, off_pc());
+        let np = self.b.ins().iadd_imm_u(pc, 4);
+        self.b.ins().store(self.fl, np, self.cpu, off_next_pc());
+        if !link_on() { self.ret(); return; }
+        self.dynx = true;
+        let took = self.count();
+        let fl = self.fl;
+        let back = self.b.create_block();
+        let cell = self.b.ins().iconst(self.ptr, (self.links + DYN * std::mem::size_of::<Link>()) as i64);
+        let cpc = self.b.ins().load(types::I32, fl, cell, std::mem::offset_of!(Link, pc) as i32);
+        let at = self.b.ins().icmp(IntCC::Equal, pc, cpc);
+        self.try_cell(cell, at, took, back);
         self.b.ins().jump(back, &[]);
         self.b.switch_to_block(back);
         let me = self.c32(self.idx);
@@ -692,7 +833,269 @@ impl Em<'_, '_> {
         match kind(i) {
             K::Alu => self.alu(i),
             K::Mem => self.mem(pc, i, expect, slot),
+            K::Exec if i >> 26 == 0x11 && !(cop1_off()) => self.cop1(pc, i, expect, slot),
+            K::Exec if i >> 26 == 0x1C && !mmi_off() && self.mmi(i) => {}
             _ => self.exec(pc, i, expect, slot),
+        }
+    }
+
+    /// Call a helper (no result)
+    fn call_ptr(&mut self, f: usize, params: &[ir::Type], args: &[Value]) {
+        let mut s = ir::Signature::new(self.cc);
+        for &t in params { s.params.push(AbiParam::new(t)); }
+        let sr = self.b.import_signature(s);
+        let fv = self.b.ins().iconst(self.ptr, f as i64);
+        self.b.ins().call_indirect(sr, fv, args);
+    }
+
+    // ---------------------------------------------------------------- MMI (as mmi.rs)
+
+    fn gvec(&mut self, r: u32) -> Value {
+        self.b.ins().load(types::I8X16, self.fl.with_endianness(ir::Endianness::Little), self.cpu, off_gpr(r))
+    }
+    fn sh(&mut self, a: Value, b: Value, m: [u8; 16]) -> Value {
+        let imm = self.b.func.dfg.immediates.push(ir::ConstantData::from(m.to_vec()));
+        self.b.ins().shuffle(a, b, imm)
+    }
+    fn vt(&mut self, ty: ir::Type, v: Value) -> Value { self.b.ins().bitcast(ty, MemFlagsData::new().with_endianness(ir::Endianness::Little), v) }
+
+    /// A parallel (MMI0-3) instruction translated, if it's one of the common ones: true
+    fn mmi(&mut self, i: u32) -> bool {
+        let (rs, rt, rd, sa) = (i >> 21 & 31, i >> 16 & 31, i >> 11 & 31, i >> 6 & 31);
+        let f = i & 0x3F;
+        // lane sizes: words / halfwords / bytes (as byte indexes for shuffles)
+        let wsh = |w: [u8; 4]| -> [u8; 16] { core::array::from_fn(|k| w[k / 4] * 4 + (k % 4) as u8) };
+        let hsh = |h: [u8; 8]| -> [u8; 16] { core::array::from_fn(|k| h[k / 2] * 2 + (k % 2) as u8) };
+        #[derive(Clone, Copy)]
+        enum Op { Bin(u8, ir::Type), Sh([u8; 16]), Un([u8; 16]), And, Xor, Or, Nor }
+        use types::{I16X8, I32X4, I8X16};
+        // Bin: 0 add, 1 sub, 2 sadd_sat, 3 ssub_sat, 4 uadd_sat, 5 usub_sat, 6 cgt, 7 ceq, 8 smax, 9 smin
+        // (Sh: shuffle(rt, rs); Un: shuffle of rt alone)
+        let op = match (f, sa) {
+            (0x08, 0x00) => Op::Bin(0, I32X4), (0x08, 0x01) => Op::Bin(1, I32X4),
+            (0x08, 0x02) => Op::Bin(6, I32X4), (0x08, 0x03) => Op::Bin(8, I32X4),
+            (0x08, 0x04) => Op::Bin(0, I16X8), (0x08, 0x05) => Op::Bin(1, I16X8),
+            (0x08, 0x06) => Op::Bin(6, I16X8), (0x08, 0x07) => Op::Bin(8, I16X8),
+            (0x08, 0x08) => Op::Bin(0, I8X16), (0x08, 0x09) => Op::Bin(1, I8X16),
+            (0x08, 0x0A) => Op::Bin(6, I8X16),
+            (0x08, 0x12) => Op::Sh(wsh([0, 4, 1, 5])),                                    // PEXTLW
+            (0x08, 0x13) => Op::Sh(wsh([0, 2, 4, 6])),                                    // PPACW
+            (0x08, 0x14) => Op::Bin(2, I16X8), (0x08, 0x15) => Op::Bin(3, I16X8),
+            (0x08, 0x16) => Op::Sh(hsh([0, 8, 1, 9, 2, 10, 3, 11])),                      // PEXTLH
+            (0x08, 0x17) => Op::Sh(hsh([0, 2, 4, 6, 8, 10, 12, 14])),                     // PPACH
+            (0x08, 0x18) => Op::Bin(2, I8X16), (0x08, 0x19) => Op::Bin(3, I8X16),
+            (0x08, 0x1A) => Op::Sh(core::array::from_fn(|k| if k & 1 == 0 { (k / 2) as u8 } else { 16 + (k / 2) as u8 })),  // PEXTLB
+            (0x08, 0x1B) => Op::Sh(core::array::from_fn(|k| if k < 8 { 2 * k as u8 } else { 16 + 2 * (k - 8) as u8 })),     // PPACB
+            (0x28, 0x02) => Op::Bin(7, I32X4), (0x28, 0x03) => Op::Bin(9, I32X4),
+            (0x28, 0x06) => Op::Bin(7, I16X8), (0x28, 0x07) => Op::Bin(9, I16X8),
+            (0x28, 0x0A) => Op::Bin(7, I8X16),
+            (0x28, 0x12) => Op::Sh(wsh([2, 6, 3, 7])),                                    // PEXTUW
+            (0x28, 0x14) => Op::Bin(4, I16X8), (0x28, 0x15) => Op::Bin(5, I16X8),
+            (0x28, 0x16) => Op::Sh(hsh([4, 12, 5, 13, 6, 14, 7, 15])),                    // PEXTUH
+            (0x28, 0x18) => Op::Bin(4, I8X16), (0x28, 0x19) => Op::Bin(5, I8X16),
+            (0x28, 0x1A) => Op::Sh(core::array::from_fn(|k| if k & 1 == 0 { 8 + (k / 2) as u8 } else { 24 + (k / 2) as u8 })), // PEXTUB
+            (0x09, 0x0E) => Op::Sh(wsh([0, 1, 4, 5])),                                    // PCPYLD
+            (0x09, 0x12) => Op::And, (0x09, 0x13) => Op::Xor,
+            (0x09, 0x1A) => Op::Un(hsh([2, 1, 0, 3, 6, 5, 4, 7])),                        // PEXEH
+            (0x09, 0x1B) => Op::Un(hsh([3, 2, 1, 0, 7, 6, 5, 4])),                        // PREVH
+            (0x09, 0x1E) => Op::Un(wsh([2, 1, 0, 3])),                                    // PEXEW
+            (0x09, 0x1F) => Op::Un(wsh([1, 2, 0, 3])),                                    // PROT3W
+            (0x29, 0x0E) => Op::Sh(wsh([6, 7, 2, 3])),                                    // PCPYUD
+            (0x29, 0x12) => Op::Or, (0x29, 0x13) => Op::Nor,
+            (0x29, 0x1A) => Op::Un(hsh([0, 2, 1, 3, 4, 6, 5, 7])),                        // PEXCH
+            (0x29, 0x1B) => Op::Un(hsh([0, 0, 0, 0, 4, 4, 4, 4])),                        // PCPYH
+            (0x29, 0x1E) => Op::Un(wsh([0, 2, 1, 3])),                                    // PEXCW
+            _ => return false,
+        };
+        if rd == 0 { return true; }
+        let (x, y) = (self.gvec(rs), self.gvec(rt));
+        let v = match op {
+            Op::Sh(m) => self.sh(y, x, m),
+            Op::Un(m) => self.sh(y, y, m),
+            Op::And => self.b.ins().band(x, y),
+            Op::Xor => self.b.ins().bxor(x, y),
+            Op::Or => self.b.ins().bor(x, y),
+            Op::Nor => { let o = self.b.ins().bor(x, y); self.b.ins().bnot(o) }
+            Op::Bin(k, ty) => {
+                let (a, b) = (self.vt(ty, x), self.vt(ty, y));
+                let r = match k {
+                    0 => self.b.ins().iadd(a, b),
+                    1 => self.b.ins().isub(a, b),
+                    2 => self.b.ins().sadd_sat(a, b),
+                    3 => self.b.ins().ssub_sat(a, b),
+                    4 => self.b.ins().uadd_sat(a, b),
+                    5 => self.b.ins().usub_sat(a, b),
+                    6 => self.b.ins().icmp(IntCC::SignedGreaterThan, a, b),
+                    7 => self.b.ins().icmp(IntCC::Equal, a, b),
+                    8 => self.b.ins().smax(a, b),
+                    _ => self.b.ins().smin(a, b),
+                };
+                self.vt(I8X16, r)
+            }
+        };
+        self.b.ins().store(self.fl.with_endianness(ir::Endianness::Little), v, self.cpu, off_gpr(rd));
+        true
+    }
+
+    // ---------------------------------------------------------------- COP1 (as fpu.rs)
+
+    fn fpr(&mut self, r: u32) -> Value { self.b.ins().load(types::I32, self.fl, self.cpu, off_fpr(r)) }
+    fn set_fpr(&mut self, r: u32, v: Value) { self.b.ins().store(self.fl, v, self.cpu, off_fpr(r)); }
+    fn off_acc() -> i32 { std::mem::offset_of!(R5900, acc) as i32 }
+
+    /// `fpu::to_f64`
+    fn to_f64(&mut self, x: Value) -> Value {
+        let x64 = self.b.ins().uextend(types::I64, x);
+        let e = self.b.ins().ushr_imm_u(x64, 23);
+        let e = self.b.ins().band_imm_u(e, 0xFF);
+        let sign = self.b.ins().ushr_imm_u(x64, 31);
+        let sign = self.b.ins().ishl_imm_u(sign, 63);
+        let eb = self.b.ins().iadd_imm_u(e, 1023 - 127);
+        let eb = self.b.ins().ishl_imm_u(eb, 52);
+        let m = self.b.ins().band_imm_u(x64, 0x7F_FFFF);
+        let m = self.b.ins().ishl_imm_u(m, 29);
+        let bits = self.b.ins().bor(sign, eb);
+        let bits = self.b.ins().bor(bits, m);
+        let z = self.b.ins().icmp_imm_u(IntCC::Equal, e, 0);
+        let bits = self.b.ins().select(z, sign, bits);
+        self.b.ins().bitcast(types::F64, MemFlagsData::new(), bits)
+    }
+
+    /// `fpu::from_f64`: (value, O / U flag)
+    fn from_f64(&mut self, v: Value) -> (Value, Value) {
+        let bits = self.b.ins().bitcast(types::I64, MemFlagsData::new(), v);
+        let sign = self.b.ins().ushr_imm_u(bits, 63);
+        let sign = self.b.ins().ireduce(types::I32, sign);
+        let sign = self.b.ins().ishl_imm_u(sign, 31);
+        let e = self.b.ins().ushr_imm_u(bits, 52);
+        let e = self.b.ins().band_imm_u(e, 0x7FF);
+        let e = self.b.ins().ireduce(types::I32, e);
+        let e = self.b.ins().iadd_imm_s(e, 127 - 1023);
+        let m = self.b.ins().ushr_imm_u(bits, 29);
+        let m = self.b.ins().ireduce(types::I32, m);
+        let m = self.b.ins().band_imm_u(m, 0x7F_FFFF);
+        let ex = self.b.ins().ishl_imm_u(e, 23);
+        let norm = self.b.ins().bor(sign, ex);
+        let norm = self.b.ins().bor(norm, m);
+        let big = self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, e, 255);
+        let small = self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, e, 0);
+        let fmax = self.b.ins().bor_imm_u(sign, 0x7FFF_FFFF);
+        let r = self.b.ins().select(small, sign, norm);
+        let r = self.b.ins().select(big, fmax, r);
+        let fo = self.c32(super::fpu::F_O);
+        let fu = self.c32(super::fpu::F_U);
+        let z = self.c32(0);
+        let f = self.b.ins().select(small, fu, z);
+        let f = self.b.ins().select(big, fo, f);
+        // zero: a signed zero, no flag
+        let zero = self.b.ins().f64const(0.0);
+        let isz = self.b.ins().fcmp(FloatCC::Equal, v, zero);
+        let r = self.b.ins().select(isz, sign, r);
+        let f = self.b.ins().select(isz, z, f);
+        (r, f)
+    }
+
+    /// FCR31 after an O / U result (`fset`): O U set as given, SO SU sticky
+    fn fset_flags(&mut self, f: Value) {
+        let c = self.b.ins().load(types::I32, self.fl, self.cpu, off_fcr31());
+        let c = self.b.ins().band_imm_u(c, !(super::fpu::F_O | super::fpu::F_U) as i64);
+        let c = self.b.ins().bor(c, f);
+        let s = self.b.ins().ushr_imm_u(f, 11);
+        let c = self.b.ins().bor(c, s);
+        self.b.ins().store(self.fl, c, self.cpu, off_fcr31());
+    }
+    fn clear_ou(&mut self) {
+        let c = self.b.ins().load(types::I32, self.fl, self.cpu, off_fcr31());
+        let c = self.b.ins().band_imm_u(c, !(super::fpu::F_O | super::fpu::F_U) as i64);
+        self.b.ins().store(self.fl, c, self.cpu, off_fcr31());
+    }
+    fn arith(&mut self, op: u32, a: Value, b: Value) -> (Value, Value) {
+        let (x, y) = (self.to_f64(a), self.to_f64(b));
+        let v = match op { 0 => self.b.ins().fadd(x, y), 1 => self.b.ins().fsub(x, y), _ => self.b.ins().fmul(x, y) };
+        self.from_f64(v)
+    }
+
+    /// A COP1 instruction (not BC1x): the common ones translated, the rest through the
+    /// interpreter; COP1 usable checked first (once a block)
+    fn cop1(&mut self, pc: u32, i: u32, expect: Value, slot: bool) {
+        let (rs, rt, fs, fd) = (i >> 21 & 31, i >> 16 & 31, i >> 11 & 31, i >> 6 & 31);
+        let f = i & 0x3F;
+        let handled = match rs {
+            0x00 | 0x04 => true,
+            0x10 => matches!(f, 0x00..=0x02 | 0x05..=0x07 | 0x18..=0x1A | 0x1C..=0x1F | 0x24 | 0x28 | 0x29 | 0x30 | 0x32 | 0x34 | 0x36),
+            0x14 => f == 0x20,
+            _ => false,
+        };
+        if !handled { self.exec(pc, i, expect, slot); return; }
+        if !self.cu1 {
+            let st = self.b.ins().load(types::I32, self.fl, self.cpu, off_status());
+            let cu = self.b.ins().band_imm_u(st, ST_CU1 as i64);
+            let (no, go) = (self.b.create_block(), self.b.create_block());
+            self.b.set_cold_block(no);
+            self.b.ins().brif(cu, go, &[], no, &[]);
+            self.b.switch_to_block(no);
+            self.exec(pc, i, expect, slot);
+            self.ret();
+            self.b.switch_to_block(go);
+            self.cu1 = true;
+        }
+        match rs {
+            0x00 => { if rt != 0 { let v = self.fpr(fs); self.s32(rt, v); } }   // MFC1
+            0x04 => { let v = self.g32(rt); self.set_fpr(fs, v); }              // MTC1
+            0x14 => {                                                            // CVT.S.W
+                let a = self.fpr(fs);
+                let x = self.b.ins().fcvt_from_sint(types::F64, a);
+                let (v, _) = self.from_f64(x);
+                self.set_fpr(fd, v);
+            }
+            _ => {
+                let (a, b) = (self.fpr(fs), self.fpr(rt));
+                match f {
+                    0x00..=0x02 => { let (v, fl) = self.arith(f, a, b); self.set_fpr(fd, v); self.fset_flags(fl); }
+                    0x18..=0x1A => {
+                        let (v, fl) = self.arith(f - 0x18, a, b);
+                        self.b.ins().store(self.fl, v, self.cpu, Self::off_acc());
+                        self.fset_flags(fl);
+                    }
+                    0x1C..=0x1F => {
+                        let (p, pf) = self.arith(2, a, b);
+                        let acc = self.b.ins().load(types::I32, self.fl, self.cpu, Self::off_acc());
+                        let (v, vf) = self.arith(if f & 1 == 0 { 0 } else { 1 }, acc, p);
+                        let fl = self.b.ins().bor(vf, pf);
+                        if f & 2 == 0 { self.set_fpr(fd, v); } else { self.b.ins().store(self.fl, v, self.cpu, Self::off_acc()); }
+                        self.fset_flags(fl);
+                    }
+                    0x05 => { let v = self.b.ins().band_imm_u(a, 0x7FFF_FFFF); self.set_fpr(fd, v); self.clear_ou(); }
+                    0x06 => self.set_fpr(fd, a),
+                    0x07 => { let v = self.b.ins().bxor_imm_u(a, 0x8000_0000u32 as i64); self.set_fpr(fd, v); self.clear_ou(); }
+                    0x24 => {
+                        let x = self.to_f64(a);
+                        let v = self.b.ins().fcvt_to_sint_sat(types::I32, x);
+                        self.set_fpr(fd, v);
+                    }
+                    0x28 | 0x29 => {
+                        let (x, y) = (self.to_f64(a), self.to_f64(b));
+                        let c = self.b.ins().fcmp(if f == 0x28 { FloatCC::GreaterThanOrEqual } else { FloatCC::LessThanOrEqual }, x, y);
+                        let v = self.b.ins().select(c, a, b);
+                        self.set_fpr(fd, v);
+                        self.clear_ou();
+                    }
+                    _ => {
+                        // C.F / C.EQ / C.LT / C.LE
+                        let c = if f == 0x30 { self.b.ins().iconst(types::I8, 0) } else {
+                            let (x, y) = (self.to_f64(a), self.to_f64(b));
+                            let cc = match f { 0x32 => FloatCC::Equal, 0x34 => FloatCC::LessThan, _ => FloatCC::LessThanOrEqual };
+                            self.b.ins().fcmp(cc, x, y)
+                        };
+                        let c = self.b.ins().uextend(types::I32, c);
+                        let c = self.b.ins().ishl_imm_u(c, 23);
+                        let r = self.b.ins().load(types::I32, self.fl, self.cpu, off_fcr31());
+                        let r = self.b.ins().band_imm_u(r, !super::fpu::FCR31_C as i64);
+                        let r = self.b.ins().bor(r, c);
+                        self.b.ins().store(self.fl, r, self.cpu, off_fcr31());
+                    }
+                }
+            }
         }
     }
 
@@ -790,11 +1193,17 @@ impl Em<'_, '_> {
         let (n, store) = match op {
             0x1E => (16, false), 0x1F => (16, true),
             0x20 | 0x24 => (1, false), 0x21 | 0x25 => (2, false), 0x23 | 0x27 => (4, false), 0x37 => (8, false),
-            0x28 => (1, true), 0x29 => (2, true), 0x2B => (4, true), _ => (8, true),
+            0x28 => (1, true), 0x29 => (2, true), 0x2B => (4, true), 0x31 => (4, false), 0x39 => (4, true),
+            0x36 => (16, false), 0x3E => (16, true), 0x1A | 0x1B => (8, false), 0x2C | 0x2D => (8, true), _ => (8, true),
         };
+        let fpu = matches!(op, 0x31 | 0x39);
+        let vf = matches!(op, 0x36 | 0x3E);
+        let unal = matches!(op, 0x1A | 0x1B | 0x2C | 0x2D);
         let base = self.g32(rs);
-        let mut va = self.b.ins().iadd_imm_u(base, imm as i64);
+        let va0 = self.b.ins().iadd_imm_u(base, imm as i64);
+        let mut va = va0;
         if n == 16 { va = self.b.ins().band_imm_u(va, 0xFFFF_FFF0u32 as i64); }
+        if unal { va = self.b.ins().band_imm_u(va, 0xFFFF_FFF8u32 as i64); }
         let fl = self.fl;
         // the page table entry
         let idx = self.b.ins().ushr_imm_u(va, 12);
@@ -829,6 +1238,13 @@ impl Em<'_, '_> {
             let al = self.b.ins().icmp_imm_u(IntCC::Equal, lo, 0);
             ok = self.b.ins().band(ok, al);
         }
+        if fpu {
+            // COP1 usable (else the interpreter raises the exception)
+            let st = self.b.ins().load(types::I32, fl, self.cpu, off_status());
+            let cu = self.b.ins().band_imm_u(st, ST_CU1 as i64);
+            let cu = self.b.ins().icmp_imm_u(IntCC::NotEqual, cu, 0);
+            ok = self.b.ins().band(ok, cu);
+        }
         let (fast, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
         self.b.ins().brif(ok, fast, &[], slow, &[]);
 
@@ -862,8 +1278,49 @@ impl Em<'_, '_> {
             match n {
                 1 => { let v = self.g64(rt); self.b.ins().istore8(fl, v, h, 0); }
                 2 => { let v = self.g64(rt); self.b.ins().istore16(fl, v, h, 0); }
+                4 if fpu => { let v = self.b.ins().load(types::I32, fl, self.cpu, off_fpr(rt)); self.b.ins().store(fl, v, h, 0); }
                 4 => { let v = self.g64(rt); self.b.ins().istore32(fl, v, h, 0); }
+                8 if unal => {
+                    // SDL / SDR: rt merged into the aligned doubleword
+                    let m = self.b.ins().load(types::I64, fl, h, 0);
+                    let r = self.g64(rt);
+                    let s = self.b.ins().band_imm_u(va0, 7);
+                    let s = self.b.ins().ishl_imm_u(s, 3);
+                    let s = self.b.ins().uextend(types::I64, s);
+                    let all = self.c64(u64::MAX);
+                    let z = self.c64(0);
+                    let v = if op == 0x2C {
+                        let s8 = self.b.ins().iadd_imm_u(s, 8);
+                        let k = self.b.ins().ishl(all, s8);
+                        let top = self.b.ins().icmp_imm_u(IntCC::Equal, s, 56);
+                        let keep = self.b.ins().select(top, z, k);
+                        let c56 = self.c64(56);
+                        let sh = self.b.ins().isub(c56, s);
+                        let mv = self.b.ins().ushr(r, sh);
+                        let o = self.b.ins().band(m, keep);
+                        self.b.ins().bor(o, mv)
+                    } else {
+                        let c64 = self.c64(64);
+                        let sh = self.b.ins().isub(c64, s);
+                        let k = self.b.ins().ushr(all, sh);
+                        let bot = self.b.ins().icmp_imm_u(IntCC::Equal, s, 0);
+                        let keep = self.b.ins().select(bot, z, k);
+                        let mv = self.b.ins().ishl(r, s);
+                        let o = self.b.ins().band(m, keep);
+                        self.b.ins().bor(o, mv)
+                    };
+                    self.b.ins().store(fl, v, h, 0);
+                }
                 8 => { let v = self.g64(rt); self.b.ins().store(fl, v, h, 0); }
+                _ if vf => {
+                    let rv = self.c32(rt);
+                    self.call_ptr(self.vfr, &[self.ptr, types::I32], &[self.ctx, rv]);
+                    let q = ctx_off(std::mem::offset_of!(Ctx, q));
+                    let lo = self.b.ins().load(types::I64, fl, self.ctx, q);
+                    let hi = self.b.ins().load(types::I64, fl, self.ctx, q + 8);
+                    self.b.ins().store(fl, lo, h, 0);
+                    self.b.ins().store(fl, hi, h, 8);
+                }
                 _ => {
                     let lo = self.g64(rt);
                     let hi = if rt == 0 { self.c64(0) } else { self.b.ins().load(types::I64, fl, self.cpu, off_gpr(rt) + 8) };
@@ -871,6 +1328,44 @@ impl Em<'_, '_> {
                     self.b.ins().store(fl, hi, h, 8);
                 }
             }
+        } else if fpu {
+            let v = self.b.ins().load(types::I32, fl, h, 0);
+            self.b.ins().store(fl, v, self.cpu, off_fpr(rt));
+        } else if vf {
+            let lo = self.b.ins().load(types::I64, fl, h, 0);
+            let hi = self.b.ins().load(types::I64, fl, h, 8);
+            let rv = self.c32(rt);
+            self.call_ptr(self.vfw, &[self.ptr, types::I32, types::I64, types::I64], &[self.ctx, rv, lo, hi]);
+        } else if unal {
+            // LDL / LDR: the aligned doubleword merged into rt
+            let m = self.b.ins().load(types::I64, fl, h, 0);
+            let old = self.g64(rt);
+            let s = self.b.ins().band_imm_u(va0, 7);
+            let s = self.b.ins().ishl_imm_u(s, 3);
+            let s = self.b.ins().uextend(types::I64, s);
+            let all = self.c64(u64::MAX);
+            let z = self.c64(0);
+            let v = if op == 0x1A {
+                let s8 = self.b.ins().iadd_imm_u(s, 8);
+                let k = self.b.ins().ushr(all, s8);
+                let top = self.b.ins().icmp_imm_u(IntCC::Equal, s, 56);
+                let keep = self.b.ins().select(top, z, k);
+                let c56 = self.c64(56);
+                let sh = self.b.ins().isub(c56, s);
+                let mv = self.b.ins().ishl(m, sh);
+                let o = self.b.ins().band(old, keep);
+                self.b.ins().bor(o, mv)
+            } else {
+                let c64 = self.c64(64);
+                let sh = self.b.ins().isub(c64, s);
+                let k = self.b.ins().ishl(all, sh);
+                let bot = self.b.ins().icmp_imm_u(IntCC::Equal, s, 0);
+                let keep = self.b.ins().select(bot, z, k);
+                let mv = self.b.ins().ushr(m, s);
+                let o = self.b.ins().band(old, keep);
+                self.b.ins().bor(o, mv)
+            };
+            self.s64(rt, v);
         } else {
             let v = match op {
                 0x20 => self.b.ins().sload8(types::I64, fl, h, 0),
@@ -922,6 +1417,27 @@ impl Em<'_, '_> {
                 let d = self.c32((pc.wrapping_add(4) & 0xF000_0000) | (i & 0x03FF_FFFF) << 2);
                 (None, d, false, if op == 3 { 31 } else { 0 })
             }
+            0x11 => {
+                // BC1x: COP1 usable, else the interpreter (it raises the exception)
+                let st = self.b.ins().load(types::I32, self.fl, self.cpu, off_status());
+                let cu = self.b.ins().band_imm_u(st, ST_CU1 as i64);
+                let (no, go) = (self.b.create_block(), self.b.create_block());
+                self.b.set_cold_block(no);
+                self.b.ins().brif(cu, go, &[], no, &[]);
+                self.b.switch_to_block(no);
+                let n = self.n;
+                self.n += 1;
+                let ex = self.c32(pc.wrapping_add(4));
+                self.exec(pc, i, ex, false);
+                self.ret();
+                self.n = n;
+                self.b.switch_to_block(go);
+                let f = self.b.ins().load(types::I32, self.fl, self.cpu, off_fcr31());
+                let cb = self.b.ins().band_imm_u(f, super::fpu::FCR31_C as i64);
+                let c = self.b.ins().icmp_imm_u(if rt & 1 != 0 { IntCC::NotEqual } else { IntCC::Equal }, cb, 0);
+                let d = self.c32(rel);
+                (Some(c), d, rt & 2 != 0, 0)
+            }
             _ => {
                 let a = self.g64(rs);
                 let c = match op & 3 {
@@ -940,6 +1456,7 @@ impl Em<'_, '_> {
         match (cond, likely) {
             (None, _) => {
                 self.one(spc, slot, dest, true);
+                if to.is_none() { self.finish_dyn(dest); return; }
                 let t: Vec<u32> = to.into_iter().collect();
                 self.finish_to(dest, to, &t);
             }
@@ -982,7 +1499,7 @@ impl R5900 {
         let mut ctx = Ctx {
             cpu: std::ptr::null_mut(), bus: std::ptr::null_mut(), ram: mem.ram,
             map: self.map.as_ptr(), sp: self.scratch.as_mut_ptr(), ram_len: mem.ram_len as u64, cycles: 0, budget: 0,
-            chain: 0, nochain: 0, hops: 0, last: NONE,
+            chain: 0, nochain: 0, hops: 0, last: NONE, q: [0; 2],
         };
         // the block that ran last (for linking it to the next one)
         let mut prev = NONE;
@@ -1090,6 +1607,9 @@ mod tests {
         fn write8(&mut self, pa: u32, v: u8) { self.0[pa as usize] = v; }
         fn write16(&mut self, pa: u32, v: u16) { self.0[pa as usize..pa as usize + 2].copy_from_slice(&v.to_le_bytes()); }
         fn write32(&mut self, pa: u32, v: u32) { self.0[pa as usize..pa as usize + 4].copy_from_slice(&v.to_le_bytes()); }
+        // (VU0 registers kept in RAM at 3E_0000, where the memory compare sees them)
+        fn cop2_vf_read(&mut self, reg: u32) -> u128 { let a = 0x3E_0000 + 16 * reg as usize; u128::from_le_bytes(self.0[a..a + 16].try_into().unwrap()) }
+        fn cop2_vf_write(&mut self, reg: u32, v: u128) { let a = 0x3E_0000 + 16 * reg as usize; self.0[a..a + 16].copy_from_slice(&v.to_le_bytes()); }
         fn jit_mem(&mut self) -> Option<JitMem> {
             Some(JitMem { ram: self.0.as_mut_ptr(), ram_len: 0x20_0000, rom: std::ptr::null(), rom_base: 0x1FC0_0000, rom_len: 0 })
         }
@@ -1109,7 +1629,36 @@ mod tests {
     /// RAM) or r10 (the slow part)
     fn plain(g: &mut Rng) -> u32 {
         let reg = |g: &mut Rng| g.below(9);
-        match g.below(10) {
+        match g.below(12) {
+            10 => {
+                // COP1: MTC1 / MFC1 / ADD.S / MUL.S / C.EQ.S / C.LT.S / C.LE.S
+                let (ft, fs, fd) = (g.below(8), g.below(8), g.below(8));
+                match g.below(8) {
+                    0 => r(0x11, 4, reg(g), fs, 0, 0),
+                    1 => r(0x11, 0, reg(g), fs, 0, 0),
+                    2 => r(0x11, 0x14, ft, fs, fd, 0x20),
+                    3 => r(0x11, 0x10, ft, fs, fd, 0x03),             // DIV.S (interpreter)
+                    _ => {
+                        let f = [0x00, 0x01, 0x02, 0x05, 0x06, 0x07, 0x18, 0x19, 0x1A, 0x1C, 0x1D, 0x1E, 0x1F, 0x24, 0x28, 0x29,
+                            0x30, 0x32, 0x34, 0x36][g.below(20) as usize];
+                        r(0x11, 0x10, ft, fs, fd, f)
+                    }
+                }
+            }
+            11 => {
+                // LWC1 / SWC1, LDL / LDR (any alignment)
+                let base = if g.below(4) == 0 { 10 } else { 9 };
+                match g.below(8) {
+                    6 => i(0x2C, base, reg(g), g.below(0x1000)),
+                    7 => i(0x2D, base, reg(g), g.below(0x1000)),
+                    4 => i(0x36, base, g.below(32), g.below(0x400) * 16),
+                    5 => i(0x3E, base, g.below(32), g.below(0x400) * 16),
+                    0 => i(0x31, base, g.below(8), g.below(0x400) * 4),
+                    1 => i(0x39, base, g.below(8), g.below(0x400) * 4),
+                    2 => i(0x1A, base, reg(g), g.below(0x1000)),
+                    _ => i(0x1B, base, reg(g), g.below(0x1000)),
+                }
+            }
             0..=2 => {
                 let op = [0x09, 0x19, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F][g.below(8) as usize];
                 i(op, reg(g), reg(g), g.next() as u32)
@@ -1120,7 +1669,17 @@ mod tests {
                     0x18, 0x19, 0x1A, 0x1B][g.below(35) as usize];
                 r(0, reg(g), reg(g), reg(g), g.below(32), f)
             }
-            6 => r(0x1C, reg(g), reg(g), reg(g), 0, 0x08), // MMI PADDW... (the interpreter)
+            6 => {
+                // MMI0-3: the translated sub-ops and some interpreted ones
+                const OPS: [(u32, u32); 52] = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 6), (8, 7), (8, 8), (8, 9), (8, 0x0A),
+                    (8, 0x12), (8, 0x13), (8, 0x14), (8, 0x15), (8, 0x16), (8, 0x17), (8, 0x18), (8, 0x19), (8, 0x1A), (8, 0x1B), (8, 0x10),
+                    (0x28, 2), (0x28, 3), (0x28, 6), (0x28, 7), (0x28, 0x0A), (0x28, 0x12), (0x28, 0x14), (0x28, 0x15), (0x28, 0x16),
+                    (0x28, 0x18), (0x28, 0x19), (0x28, 0x1A), (0x28, 0x10), (0x28, 1),
+                    (9, 0x0E), (9, 0x12), (9, 0x13), (9, 0x1A), (9, 0x1B), (9, 0x1E), (9, 0x1F), (9, 0x08),
+                    (0x29, 0x0E), (0x29, 0x12), (0x29, 0x13), (0x29, 0x1A), (0x29, 0x1B), (0x29, 0x1E), (0x29, 0x08), (0x29, 0x09)];
+                let (f, sa) = OPS[g.below(OPS.len() as u32) as usize];
+                r(0x1C, reg(g), reg(g), reg(g), sa, f)
+            }
             _ => {
                 let (op, n) = [(0x1E, 16), (0x1F, 16), (0x20, 1), (0x24, 1), (0x21, 2), (0x25, 2), (0x23, 4), (0x27, 4),
                     (0x37, 8), (0x28, 1), (0x29, 2), (0x2B, 4), (0x3F, 8)][g.below(13) as usize];
@@ -1140,7 +1699,9 @@ mod tests {
                 let to = (k + 2 + g.below((len - k) as u32) as usize).min(len);
                 let off = (to as i32 - k as i32 - 1) as u32;
                 let (a, b) = (g.below(9), g.below(9));
-                let w = match g.below(12) {
+                let w = match g.below(14) {
+                    12 => i(0x11, 8, g.below(4), off),               // BC1F / BC1T / BC1FL / BC1TL
+                    13 => i(0x11, 8, g.below(2), off),
                     0 => i(0x04, a, b, off), 1 => i(0x05, a, b, off), 2 => i(0x06, a, 0, off), 3 => i(0x07, a, 0, off),
                     4 => i(0x14, a, b, off), 5 => i(0x15, a, b, off), 6 => i(0x16, a, 0, off), 7 => i(0x17, a, 0, off),
                     8 => i(0x01, a, [0, 1, 2, 3, 0x10, 0x11, 0x12, 0x13][g.below(8) as usize], off),
@@ -1175,6 +1736,16 @@ mod tests {
         c.gpr[10] = 0x8030_0000;
         c.hi = (g.next() as u128) << 64 | g.next() as u128;
         c.lo = (g.next() as u128) << 64 | g.next() as u128;
+        // floats: small normal values (some equal), some huge / tiny / zero / denormal
+        for k in 0..8 {
+            c.fpr[k] = match g.below(6) {
+                0 => [0x7F7F_FFFF, 0xFF00_0001, 0x0080_0000, 0x8000_0000, 0x0000_1234, 0x7FFF_FFFF][g.below(6) as usize],
+                1 => g.next() as u32,
+                _ => 0x3F80_0000 + (g.below(4) << 21) | (g.below(2) << 31),
+            };
+        }
+        c.acc = g.next() as u32;
+        if g.below(2) == 0 { c.fcr31 |= super::super::fpu::FCR31_C; }
         (c, ram)
     }
 
@@ -1201,6 +1772,7 @@ mod tests {
             assert_eq!(b.pc, end, "{ctx}");
             for r in 0..32 { assert_eq!(a.gpr[r], b.gpr[r], "r{r} {ctx}"); }
             assert_eq!((a.hi, a.lo, a.sa), (b.hi, b.lo, b.sa), "{ctx}");
+            assert_eq!((a.fpr, a.fcr31, a.acc), (b.fpr, b.fcr31, b.acc), "fpu {ctx}");
             assert_eq!(a.cycles, b.cycles, "cycles {ctx}");
             assert_eq!(a.cop0[COUNT], b.cop0[COUNT], "{ctx}");
             assert!(ra.0 == rb.0, "memory {ctx}");
@@ -1241,10 +1813,47 @@ mod tests {
             assert_eq!((apc, a.cycles, a.cop0[COUNT]), (b.pc, b.cycles, b.cop0[COUNT]), "{ctx}");
             for r in 0..32 { assert_eq!(a.gpr[r], b.gpr[r], "r{r} {ctx}"); }
             assert_eq!((a.hi, a.lo, a.sa), (b.hi, b.lo, b.sa), "{ctx}");
+            assert_eq!((a.fpr, a.fcr31, a.acc), (b.fpr, b.fcr31, b.acc), "fpu {ctx}");
             assert!(ra.0 == rb.0, "memory {ctx}");
             linked += jit.linked;
         }
         assert!(linked > 1000, "only {linked} linked runs");
+    }
+
+    /// A loop that goes round through JR (r21 = its start): the JR's dynamic link cell
+    /// carries it on without the dispatcher, and it ends as the interpreter does
+    #[test]
+    fn register_jumps_link() {
+        let mut total = 0;
+        for seed in 1..120u64 {
+            let mut g = Rng(seed * 0x2545_F491_4F6C_DD1D | 1);
+            let len = 4 + g.below(20) as usize;
+            let mut code: Vec<u32> = (0..len).map(|_| plain(&mut g)).collect();
+            // ADDIU r20, -1; BEQ r20, r0, out; nop; JR r21; nop; out: J out; nop
+            code.extend([i(0x09, 20, 20, 0xFFFF), i(0x04, 20, 0, 3), 0, r(0, 21, 0, 0, 0, 0x08), 0]);
+            let end = BASE + 4 * code.len() as u32;
+            code.extend([2 << 26 | (end >> 2 & 0x03FF_FFFF), 0]);
+            let mut g2 = Rng(seed);
+            let (mut a, mut ra) = setup(&mut g2, &code);
+            let mut g2 = Rng(seed);
+            let (mut b, mut rb) = setup(&mut g2, &code);
+            for c in [&mut a, &mut b] { c.gpr[20] = 10; c.gpr[21] = BASE as i32 as i64 as u64 as u128; }
+            let mut jit = Jit::new();
+            jit.hot = 1;
+            let mut k = 0;
+            while b.pc != end && k < 10_000 { b.run_jit(&mut rb, &mut jit, 200); k += 1; }
+            let ctx = format!("seed {seed}: {:08X?}", code);
+            assert_eq!(b.pc, end, "{ctx}");
+            let mut k = 0;
+            while a.cycles < b.cycles && k < 100_000 { a.step(&mut ra); k += 1; }
+            let apc = if a.pc == end + 4 { end } else { a.pc };
+            assert_eq!((apc, a.cycles), (b.pc, b.cycles), "{ctx}");
+            for r in 0..32 { assert_eq!(a.gpr[r], b.gpr[r], "r{r} {ctx}"); }
+            assert_eq!((a.fpr, a.fcr31, a.acc), (b.fpr, b.fcr31, b.acc), "fpu {ctx}");
+            assert!(ra.0 == rb.0, "memory {ctx}");
+            total += jit.linked;
+        }
+        assert!(total > 300, "only {total} linked runs");
     }
 
     #[test]
