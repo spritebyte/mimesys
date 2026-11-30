@@ -413,6 +413,13 @@ impl Gs {
                 self.regs[r] = v;
                 self.start_transfer();
             }
+            // a transfer's collected data lands with its own settings, before new ones
+            // (Silent Hill 2 / 3 end a CLUT upload early and set up the next upload at
+            // once: the rest went to the next texture's place, the CLUT stayed old)
+            BITBLTBUF | TRXPOS | TRXREG => {
+                if self.regs[r] != v { self.submit_upload(); }
+                self.regs[r] = v;
+            }
             HWREG => self.hwreg(v),
             SIGNAL => {
                 let (id, mask) = (v as u32, (v >> 32) as u32);

@@ -55,6 +55,28 @@ fn a_32_bit_upload_through_gif_image_lands_where_it_should() {
     assert_eq!([px(&mut gs, 4, 2), px(&mut gs, 5, 2), px(&mut gs, 4, 3), px(&mut gs, 5, 3)], [1, 2, 3, 4]);
 }
 
+/// An upload the game ends early (Silent Hill 2 / 3: 256 of a 64x64 CLUT's 1024
+/// quadwords) lands where it was meant to, even when the next upload is set up at once,
+/// and before a CLUT load that follows it
+#[test]
+fn a_short_upload_lands_with_its_own_settings() {
+    let mut gs = Gs::new();
+    gs.feed(gif_tag(4, false, None, 0, &[0xE]));
+    gs.feed(ad(BITBLTBUF, 64u64 << 32 | 1 << 48));              // DBP 64, DBW 1, PSMCT32
+    gs.feed(ad(TRXPOS, 0));
+    gs.feed(ad(TRXREG, 64 | 64 << 32));                         // 64 x 64, only 4 pixels sent
+    gs.feed(ad(TRXDIR, 0));
+    gs.feed(gif_tag(1, true, None, 2, &[]));
+    gs.feed(0x0000_0004_0000_0003_0000_0002_0000_0001);
+    // the next upload's settings, somewhere else
+    gs.feed(gif_tag(1, true, None, 0, &[0xE]));
+    gs.feed(ad(BITBLTBUF, 128u64 << 32 | 1 << 48));
+    gs.flush();
+    let at = |x| mem::read(&gs.vram, PSMCT32, x, 0, 64, 1);
+    assert_eq!([at(0), at(1), at(2), at(3)], [1, 2, 3, 4]);
+    assert_eq!(mem::read(&gs.vram, PSMCT32, 0, 0, 128, 1), 0, "not at the new place");
+}
+
 #[test]
 fn a_gouraud_triangle_fills_with_mixed_colour() {
     let mut gs = Gs::new();

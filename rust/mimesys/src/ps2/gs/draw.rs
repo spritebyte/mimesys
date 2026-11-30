@@ -262,8 +262,11 @@ impl Gs {
     /// Hand the queued batch to the drawing threads (they take everything in order); this
     /// thread carries on. `threads`: 0 picks (one thread for small batches)
     pub(super) fn flush_with(&mut self, threads: usize) {
-        if self.batch.cmds.is_empty() { return; }
+        // upload data still collected here goes first, batch or not: a transfer the game
+        // ends early (Silent Hill 2 / 3 send 256 of a 64x64 CLUT upload's 1024 quadwords,
+        // then TEX0 loads that CLUT) would otherwise land after the CLUT load / readout
         self.submit_upload();
+        if self.batch.cmds.is_empty() { return; }
         self.pend_start();
         let t0 = std::time::Instant::now();
         let batch = std::mem::take(&mut self.batch);
