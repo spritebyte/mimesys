@@ -1165,6 +1165,53 @@ fn vif1_ends_after_its_data() {
     assert_ne!(h.dmac.stat & 2, 0);
 }
 
+/// EE SIF1 stops while the SIF FIFO is full (128 words) and goes on as the IOP drains it
+#[test]
+fn sif1_waits_for_room_in_the_fifo() {
+    use super::dmac::{self, Dmac};
+    use super::hw::Sif;
+    let mut ram = vec![0u8; 0x10000];
+    let mut spr = vec![0u8; 0x4000];
+    let mut d = Dmac::default();
+    let mut sif = Sif::default();
+    d.write(0xE000, 1, u32::MAX);
+    d.write(0xC410, 0x1000, u32::MAX);
+    d.write(0xC420, 64, u32::MAX);
+    d.write(0xC400, 0x101, u32::MAX);           // normal, from memory, STR
+    d.step(&mut ram, &mut spr, &mut sif);
+    assert_eq!(sif.fifo1.len(), 128);
+    assert_ne!(d.ch[dmac::SIF1].chcr & 0x100, 0, "still running");
+    sif.fifo1.clear();
+    d.step(&mut ram, &mut spr, &mut sif);
+    assert_eq!(sif.fifo1.len(), 128);
+    sif.fifo1.clear();
+    d.step(&mut ram, &mut spr, &mut sif);
+    assert_eq!(d.ch[dmac::SIF1].chcr & 0x100, 0, "done");
+}
+
+/// DMA reaches VU memory at 1100_0000: Silent Hill 2 copies VU0's transformed
+/// vertices (1100_4920) into the scratchpad with SPR_TO
+#[test]
+fn spr_to_reads_vu0_data_memory() {
+    use super::dmac::{self, Dmac};
+    use super::hw::Sif;
+    let mut ram = vec![0u8; 0x10000];
+    let mut spr = vec![0u8; 0x4000];
+    let (mut c0, mut d0) = (vec![0u8; 0x1000], vec![0u8; 0x1000]);
+    d0[0x920..0x930].copy_from_slice(&0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00u128.to_le_bytes());
+    let mut d = Dmac::default();
+    let mut sif = Sif::default();
+    d.write(0xE000, 1, u32::MAX);
+    d.write(0xD480, 0x100, u32::MAX);           // SADR
+    d.write(0xD410, 0x1100_4920, u32::MAX);     // MADR: VU0 data + 920
+    d.write(0xD420, 1, u32::MAX);
+    d.write(0xD400, 0x101, u32::MAX);
+    dmac::set_vu_mem(&mut c0, &mut d0, None);
+    d.step(&mut ram, &mut spr, &mut sif);
+    dmac::clear_vu_mem();
+    assert_eq!(u128::from_le_bytes(spr[0x100..0x110].try_into().unwrap()), 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
+}
+
 /// Persona 3 FES's title: MSKPATH3 0 then FLUSHA, then the draws that use the textures
 /// PATH3 was unmasked to send. The VIF must wait at FLUSHA until the GIF channel is done.
 #[test]

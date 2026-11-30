@@ -45,7 +45,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0358";
+const PATCH: &str = "0361";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -423,7 +423,16 @@ impl Ps2System {
         }
         lap(0, 0);
         h.dmac.end_tick(ee);
+        // DMA can reach VU0's memory (and VU1's while it isn't on its own thread)
+        {
+            let vu1 = if h.mt.is_none() { Some((&mut h.vu1_code[..], &mut h.vu1_data[..])) } else { None };
+            dmac::set_vu_mem(&mut h.vu0_code, &mut h.vu0_data, vu1);
+        }
         h.dmac.step(&mut h.ram, &mut self.ee.scratch, &mut h.sif);
+        dmac::clear_vu_mem();
+        let w = dmac::take_vu_code_written();
+        if w[0] { h.vu0.code_gen += 1; }
+        if w[1] { h.vu1.code_gen += 1; }
         if h.dmac.ch[dmac::VIF1].chcr & 0x101 == 0x100 {
             h.vu1_sync_all(mtvu::W_READBACK);
             h.gs.flush();

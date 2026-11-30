@@ -92,6 +92,34 @@ fn a_sprite_textured_through_an_8_bit_clut() {
     assert_eq!(px(&mut gs, 26, 26), 0, "the far edge is exclusive");
 }
 
+/// A primitive drawing over pages an earlier primitive in the batch reads as a texture
+/// sends the batch first: otherwise a drawing thread could overwrite those texels before
+/// the reader's band ran (Ico: copy draw buffer -> display buffer, then clear the draw
+/// buffer; stray lines with several threads)
+#[test]
+fn drawing_over_a_texture_the_batch_reads_flushes_first() {
+    let mut gs = Gs::new();
+    setup(&mut gs);
+    // a 16x16 32-bit texture at block 128 (page 4): all 0x80112233
+    for y in 0..16 { for x in 0..16 { mem::write(&mut gs.vram, PSMCT32, x, y, 128, 1, 0x8011_2233); } }
+    gs.write_reg(TEX0_1, 128 | 1 << 14 | 4 << 26 | 4 << 30 | 1 << 34 | 1 << 35);
+    gs.write_reg(PRIM, 6 | 1 << 4 | 1 << 8);
+    gs.write_reg(UV, 0);
+    gs.write_reg(XYZ2, 0);
+    gs.write_reg(UV, 16 * 16 | (16 * 16) << 16);
+    gs.write_reg(XYZ2, 16 * 16 | (16 * 16) << 16);
+    let before = gs.flushes;
+    // now clear the texture's pages with a flat sprite
+    gs.write_reg(FRAME_1, 4 | 1 << 16);
+    gs.write_reg(PRIM, 6);
+    gs.write_reg(RGBAQ, 0x8000_00FF);
+    gs.write_reg(XYZ2, 0);
+    gs.write_reg(XYZ2, 16 * 16 | (16 * 16) << 16);
+    assert_eq!(gs.flushes, before + 1, "the copy went first");
+    gs.write_reg(FRAME_1, 1 << 16);
+    assert_eq!(px(&mut gs, 5, 5), 0x8011_2233, "the copy read the old texels");
+}
+
 #[test]
 fn alpha_blending_mixes_source_over_destination() {
     let mut gs = Gs::new();

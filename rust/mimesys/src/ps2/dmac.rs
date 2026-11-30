@@ -54,6 +54,19 @@ pub struct Channel {
     end_in: u32,
 }
 
+/// Words the SIF FIFO holds towards the IOP (`PS2_SIF1_FIFO`, 0 = no limit as before
+/// 0359): EE SIF1 only moves data while there's room, so a transfer bigger than the FIFO
+/// stays running until the IOP has taken most of it. Okami starts a SIF1 transfer and
+/// then waits for sceSifDmaStat to say it's queued or in progress (>= 0); a transfer
+/// that had already ended (-1) kept it waiting forever.
+pub(crate) fn sif1_fifo_words() -> usize {
+    static C: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *C.get_or_init(|| match std::env::var("PS2_SIF1_FIFO").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(128usize) {
+        0 => usize::MAX,
+        n => n,
+    })
+}
+
 /// EE cycles a VIF1 quadword takes to reach its device (`PS2_DMA_END`, 0 = the
 /// transfer ends at once as before)
 fn end_cost() -> u32 {
@@ -118,7 +131,42 @@ impl Default for Dmac {
 }
 
 /// RAM or (bit 31) the scratchpad
+/// The VU memories DMA can reach at 1100_0000 (VU0 micro / data 1100_0000 / 1100_4000,
+/// VU1 1100_8000 / 1100_C000), set by `set_vu_mem` around `Dmac::step`: (pointer, length)
+/// each, 0 when not reachable now (VU1 while it runs on its own thread)
+thread_local! {
+    static VU_MEM: std::cell::Cell<[(usize, usize); 4]> = const { std::cell::Cell::new([(0, 0); 4]) };
+    static VU_CODE_WRITTEN: std::cell::Cell<[bool; 2]> = const { std::cell::Cell::new([false; 2]) };
+}
+
+/// Let DMA reach these VU memories (VU1's only if given) until `clear_vu_mem`. Silent
+/// Hill 2 / 3 and Bully copy VU0's transformed vertices into the scratchpad with SPR_TO
+/// from 1100_4920; reading main RAM there instead gave zeros / garbage vertices.
+pub fn set_vu_mem(vu0_code: &mut [u8], vu0_data: &mut [u8], vu1: Option<(&mut [u8], &mut [u8])>) {
+    let p = |m: &mut [u8]| (m.as_mut_ptr() as usize, m.len());
+    let (c1, d1) = match vu1 { Some((c, d)) => (p(c), p(d)), None => ((0, 0), (0, 0)) };
+    VU_MEM.with(|v| v.set([p(vu0_code), p(vu0_data), c1, d1]));
+}
+
+pub fn clear_vu_mem() { VU_MEM.with(|v| v.set([(0, 0); 4])); }
+
+/// Micro memory DMA wrote since the last call (VU0, VU1): their JITs must look again
+pub fn take_vu_code_written() -> [bool; 2] { VU_CODE_WRITTEN.with(|v| v.replace([false; 2])) }
+
+/// A VU memory quadword's place for DMA address `a` (1100_0000..1100_FFFF), if reachable
+fn vu_slot(a: u32) -> Option<(*mut u8, usize)> {
+    if a & 0x8000_0000 != 0 || a & 0x1FFF_0000 != 0x1100_0000 { return None; }
+    let k = (a >> 14 & 3) as usize;
+    let (ptr, len) = VU_MEM.with(|v| v.get())[k];
+    if ptr == 0 || len < 16 { return None; }
+    Some((ptr as *mut u8, (a as usize & 0x3FF0) & (len - 1)))
+}
+
 fn mem_read(ram: &[u8], spr: &[u8], a: u32) -> u128 {
+    if let Some((p, o)) = vu_slot(a) {
+        // SAFETY: set_vu_mem's slices outlive the step that uses them; o + 16 <= len
+        return u128::from_le_bytes(unsafe { std::slice::from_raw_parts(p.add(o), 16) }.try_into().unwrap());
+    }
     if a & 0x8000_0000 != 0 {
         let o = (a & 0x3FF0) as usize;
         u128::from_le_bytes(spr[o..o + 16].try_into().unwrap())
@@ -129,6 +177,12 @@ fn mem_read(ram: &[u8], spr: &[u8], a: u32) -> u128 {
 }
 
 fn mem_write(ram: &mut [u8], spr: &mut [u8], a: u32, v: u128) {
+    if let Some((p, o)) = vu_slot(a) {
+        // SAFETY: as in mem_read
+        unsafe { std::slice::from_raw_parts_mut(p.add(o), 16) }.copy_from_slice(&v.to_le_bytes());
+        if a & 0x4000 == 0 { VU_CODE_WRITTEN.with(|w| { let mut x = w.get(); x[(a >> 15 & 1) as usize] = true; w.set(x); }); }
+        return;
+    }
     if a & 0x8000_0000 != 0 {
         let o = (a & 0x3FF0) as usize;
         spr[o..o + 16].copy_from_slice(&v.to_le_bytes());
@@ -334,6 +388,8 @@ impl Dmac {
         loop {
             // the data
             while self.ch[n].qwc > 0 {
+                // SIF1 waits while the SIF FIFO is full (the IOP's SIF1 channel drains it)
+                if n == SIF1 && sif.fifo1.len() >= sif1_fifo_words() { return; }
                 let a = self.ch[n].madr;
                 let q = mem_read(ram, spr, a);
                 if (n == VIF1 || n == GIF) && crate::common::cpu::r5900::tl_on()

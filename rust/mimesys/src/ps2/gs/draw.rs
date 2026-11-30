@@ -155,6 +155,11 @@ impl Gs {
         let clash = |t: &Target, b: &Batch| b.targets.iter().any(|e| (e.bp, e.bw, e.psm) != (t.bp, t.bw, t.psm) && e.pages.overlaps(&t.pages));
         if clash(&fr, &self.batch) || zr.as_ref().is_some_and(|z| clash(z, &self.batch)) { self.flush_with(0); }
         let own = fr.pages | zr.as_ref().map_or(Pages::default(), |z| z.pages);
+        // drawing over pages an earlier primitive of the batch reads as a texture: another
+        // thread's band could overwrite texels before that primitive's band has read them
+        // (Ico copies its draw buffer to the display buffer, then clears the draw buffer:
+        // stray lines in the shown picture), so the batch goes first
+        if own.overlaps(&self.batch.read) { self.flush_with(0); }
         let area = ((x1 - x0 + 1) as u64) * ((y1 - y0 + 1) as u64);
         let mut snap = None;
         if c.tme {
@@ -395,7 +400,8 @@ impl Job {
         let t0 = std::time::Instant::now();
         // SAFETY: the GS doesn't touch the pages a batch uses until it has been waited
         // for (`sync`); bands are disjoint rows, so no two threads touch one pixel of a
-        // frame or Z buffer; textures a batch reads aren't written in it
+        // frame or Z buffer; textures a batch reads aren't written in it (before or after
+        // the read: `push` flushes on either)
         let mem = unsafe { std::slice::from_raw_parts_mut(self.vram.ptr(), mem::VRAM_SIZE) };
         let mem: &mut [u8; mem::VRAM_SIZE] = mem.try_into().expect("VRAM");
         let clut: &[u32; 512] = self.clut.get().expect("CLUT").as_slice().try_into().expect("CLUT size");
