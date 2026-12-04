@@ -782,7 +782,7 @@ impl Dc {
                     let kind = ["SDSTAW (sort DMA link table)", "SDBAAW (sort DMA link base)", "SDWLT", "SDLAS", "SDST (sort DMA start)"][(r as usize - 0x5F_6810) / 4];
                     // its own budget: the interrupt masks use up the shared one before games start
                     static SORT_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(64);
-                    if SORT_LINES.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                    if SORT_LINES.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
                         crate::dlog!("Dreamcast setup: {kind} = {v:08X} at PC {:08X}, cycle {}", self.cur_pc, self.now);
                     }
                 }
@@ -1115,7 +1115,7 @@ impl Sh4Bus for Dc {
         let (pteh, ptel, mmucr) = (self.chip.pteh, self.chip.ptel, self.chip.mmucr);
         // the first 32 only: Windows CE loads thousands, which would crowd out the rest
         static LDTLB_LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(32);
-        if LDTLB_LINES.fetch_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+        if LDTLB_LINES.try_update(std::sync::atomic::Ordering::Relaxed, std::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
             self.setup_note(format!("LDTLB PTEH {pteh:08X} PTEL {ptel:08X} MMUCR {mmucr:08X}"));
         }
         let c = &mut self.chip;

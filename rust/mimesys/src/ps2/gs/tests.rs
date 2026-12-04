@@ -341,9 +341,28 @@ fn gs_frame_replay() {
     let path = std::env::var("PS2_GS_FRAME").expect("PS2_GS_FRAME");
     let file = std::fs::read(path).unwrap();
     let t = std::time::Instant::now();
-    let mut gs = super::replay(&file).expect("a GSF1 file");
+    let (mut gs, c0) = super::replay_with(&file, |g| (g.flushes, g.syncs, g.prims, g.pixels, g.snaps)).expect("a GSF1 file");
     gs.flush();
-    println!("replayed in {:?} ({} batches, {} waits, {} prims, {} pixels, {} snapshot prims)", t.elapsed(), gs.flushes, gs.syncs, gs.prims, gs.pixels, gs.snaps);
+    // (the counters come with the recorded state: the frame's own are the difference)
+    println!("replayed in {:?} ({} batches, {} waits, {} prims, {} pixels, {} snapshot prims)", t.elapsed(),
+        gs.flushes - c0.0, gs.syncs - c0.1, gs.prims - c0.2, gs.pixels - c0.3, gs.snaps - c0.4);
+    if let Some(st) = super::draw::batch_stats() {
+        // (with PS2_GS_THREADS=1: each batch's own drawing time)
+        let v = st.lock().unwrap();
+        let n = 12u64;
+        let (mut tot, mut alone, mut ideal) = (0u64, 0u64, 0f64);
+        let mut by: std::collections::BTreeMap<u64, (u64, u64, u64)> = Default::default();
+        for &(area, al, nb, _, px, ns) in v.iter() {
+            tot += ns;
+            let th = if al { 1 } else { (area / 8000).clamp(1, n).min(nb as u64) };
+            if al { alone += ns; }
+            ideal += ns as f64 / th as f64;
+            let e = by.entry(th).or_default();
+            e.0 += 1; e.1 += px; e.2 += ns;
+        }
+        println!("batches {}: drawing {:.1} ms on one thread, {:.1} ms of it drawn alone; with {n} threads at best {:.1} ms", v.len(), tot as f64 / 1e6, alone as f64 / 1e6, ideal / 1e6);
+        for (th, (k, px, ns)) in by { println!("  {th:2} threads: {k:5} batches, {px:8} pixels, {:.1} ms", ns as f64 / 1e6); }
+    }
     // PS2_VRAM_OUT=file: all of VRAM after the replay (to compare drawing changes)
     if let Ok(p) = std::env::var("PS2_VRAM_OUT") { std::fs::write(p, &gs.vram).unwrap(); }
     let mut out = Vec::new();

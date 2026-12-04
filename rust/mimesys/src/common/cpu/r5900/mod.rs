@@ -271,9 +271,22 @@ pub fn set_now(c: u64) { NOW.store(c, std::sync::atomic::Ordering::Relaxed); }
 
 static TL: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
 
+/// PS2_DMA_TL_SKIP=word[,word...]: leave out events containing any of these (e.g.
+/// SPR_FROM,SPR_TO); PS2_DMA_TL_N=n: keep the last n events (default 1000)
+fn tl_filter() -> &'static (Vec<String>, usize) {
+    static F: std::sync::OnceLock<(Vec<String>, usize)> = std::sync::OnceLock::new();
+    F.get_or_init(|| {
+        let skip = std::env::var("PS2_DMA_TL_SKIP").map(|v| v.split(',').map(|w| w.trim().to_string()).filter(|w| !w.is_empty()).collect()).unwrap_or_default();
+        let n = std::env::var("PS2_DMA_TL_N").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+        (skip, n)
+    })
+}
+
 pub fn tl(s: &str) {
+    let (skip, n) = tl_filter();
+    if skip.iter().any(|w| s.contains(w.as_str())) { return; }
     if let Ok(mut l) = TL.lock() {
-        if l.len() >= 1000 { l.pop_front(); }
+        if l.len() >= *n { l.pop_front(); }
         l.push_back(format!("T {:>11} {}", NOW.load(std::sync::atomic::Ordering::Relaxed), s));
     }
 }
@@ -541,6 +554,10 @@ impl R5900 {
 
     /// A level 1 exception (`refill`: a TLB miss, which has its own vector unless EXL)
     pub fn exception_l1(&mut self, code: u32, refill: bool) {
+        if code == EXC_SYSCALL && tl_on() {
+            let r = &self.gpr;
+            tl(&format!("EE syscall {:X} a0 {:X} a1 {:X} a2 {:X} (pc {:08X} ra {:08X})", r[3] as u32 as i32, r[4] as u32, r[5] as u32, r[6] as u32, self.cur_pc, r[31] as u32));
+        }
         if !matches!(code, EXC_INT | EXC_SYSCALL | EXC_BREAK) {
             self.dump_trace(&format!("exception {code} at {:08X} (BadVAddr {:08X})", self.cur_pc, self.cop0[BADVADDR]), 64);
         }

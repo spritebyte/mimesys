@@ -20,7 +20,7 @@
 use super::vu::{Dst, UpClass, Vu};
 use super::vu::{ADD, BC, I, MADD, MSUB, MUL, Q, SUB};
 use cranelift_codegen::ir::{self, condcodes::IntCC, types, AbiParam, InstBuilder, MemFlagsData, Value};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
+use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{Linkage, Module};
 use std::collections::HashMap;
@@ -82,6 +82,18 @@ pub fn csr_set(_: u32) {}
 
 /// MXCSR's rounding control: toward zero
 pub const RC_RZ: u32 = 0x6000;
+/// MXCSR's denormals-are-zero: sub-normal inputs read as ±0, as the VU's (`daz_on`)
+pub const DAZ: u32 = 0x40;
+
+/// What translated blocks run with: RZ (and DAZ)
+fn block_csr() -> u32 { if daz_on() { RC_RZ | DAZ } else { RC_RZ } }
+
+/// `fmac_rz` with MXCSR.DAZ: sub-normal operands need no clearing, and an exponent-255
+/// operand shows as an exponent-255 result (`VU_JIT_DAZ=0`: the per-operand checks)
+fn daz_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VU_JIT_DAZ").map_or(true, |v| v != "0"))
+}
 
 /// Run a translated block (rounding toward zero while it runs, `rz_on`)
 ///
@@ -91,7 +103,7 @@ pub const RC_RZ: u32 = 0x6000;
 pub unsafe fn call_block(f: unsafe extern "C" fn(*mut Ctx), ctx: &mut Ctx) {
     if rz_on() {
         let o = csr_get();
-        csr_set(o | RC_RZ);
+        csr_set(o | block_csr());
         unsafe { f(ctx) };
         csr_set(o);
     } else {
@@ -106,7 +118,7 @@ impl Rn {
     fn enter() -> Self {
         if !rz_on() { return Rn(u32::MAX); }
         let o = csr_get();
-        csr_set(o & !RC_RZ);
+        csr_set(o & !(RC_RZ | DAZ));
         Rn(o)
     }
 }
@@ -117,7 +129,7 @@ impl Drop for Rn {
 
 type BlockFn = unsafe extern "C" fn(*mut Ctx);
 
-const MAX_PAIRS: usize = 16;
+const MAX_PAIRS: usize = 32;
 fn max_pairs() -> usize { std::env::var("VU_JIT_PAIRS").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_PAIRS) }
 /// Starts before a block is translated
 const HOT: u32 = 2;
@@ -134,12 +146,35 @@ struct Block {
     /// the code_gen it was last found to match at
     seen: u64,
     hits: u64,
+    /// translated without sticky status bits from dead pushes (`VuJit::nf`)
+    nf: bool,
+    /// micro memory read beyond the block by `dead_pushes_global` (address, word)
+    foot: Box<[(u32, u64)]>,
 }
 
 /// To the translator thread: a block to translate, or start over (dropping all code)
-enum Msg { Tr { pc: u32, addr: usize, words: Box<[u64]>, epoch: u32 }, Reset }
+enum Msg { Tr { pc: u32, addr: usize, words: Box<[u64]>, epoch: u32, nf: bool, dead: Option<Vec<bool>>, foot: Box<[(u32, u64)]> }, Reset }
 /// A translation (valid while its epoch is current)
-struct Done { pc: u32, addr: usize, words: Box<[u64]>, f: usize, ns: u64, epoch: u32 }
+struct Done { pc: u32, addr: usize, words: Box<[u64]>, f: usize, ns: u64, epoch: u32, nf: bool, foot: Box<[(u32, u64)]> }
+
+/// FMAC flag pushes nobody sees (`dead_pushes`) skip their sticky status bits too when
+/// micro memory has no instruction that reads status (`VU_JIT_NOFLAGS=0`: always kept;
+/// also kept under VU_JITCHECK)
+fn nf_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VU_JIT_NOFLAGS").map_or(true, |v| v != "0") && std::env::var_os("VU_JITCHECK").is_none())
+}
+
+/// No FSEQ / FSAND / FSOR anywhere in `code`: no program in micro memory can read the
+/// status flag (the EE can't read VU1's), so its sticky bits are never seen. (The 7
+/// recorded games have FMAND / FMEQ in micro memory, but none of these.)
+fn flags_unread(code: &[u8]) -> bool {
+    code.chunks_exact(8).all(|p| {
+        let w = u64::from_le_bytes(p.try_into().unwrap());
+        let (lo, hi) = (w as u32, (w >> 32) as u32);
+        !(hi & (1 << 31) == 0 && matches!(lo >> 25, 0x14 | 0x16 | 0x17))
+    })
+}
 /// Translations before starting over (bounds the code kept: games keep loading programs)
 const MAX_BLOCKS: u64 = 1500;
 fn max_blocks() -> u64 {
@@ -181,6 +216,11 @@ pub struct VuJit {
     pub last: Option<u32>,
     /// host time spent translating (ns)
     pub compile_ns: u64,
+    /// dead pushes skip the sticky status bits (`flags_unread`), as worked out at code
+    /// generation `nf_gen`; `flags_always` (tests comparing with the interpreter) never
+    nf: bool,
+    nf_gen: u64,
+    pub flags_always: bool,
 }
 
 unsafe impl Send for VuJit {}
@@ -200,6 +240,21 @@ unsafe fn parts<'a>(c: *mut Ctx) -> (&'a mut Vu, &'a mut [u8], &'a mut Vec<u128>
         let c = &mut *c;
         (&mut *c.vu, std::slice::from_raw_parts_mut(c.data, c.data_len), &mut *c.path1)
     }
+}
+
+fn cycle_mem() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VU_JIT_CYCLE_MEM").is_ok_and(|v| v != "0"))
+}
+
+fn kick_every() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VU_JIT_KICK_EVERY").is_ok_and(|v| v != "0"))
+}
+
+fn land_every() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VU_JIT_LAND_EVERY").is_ok_and(|v| v != "0"))
 }
 
 unsafe extern "C" fn h_land(c: *mut Ctx) {
@@ -223,6 +278,17 @@ unsafe extern "C" fn h_lower(c: *mut Ctx, lo: u32, f: usize, vit: u32) {
     let (vu, data, path1) = unsafe { parts(c) };
     let f: fn(&mut Vu, u32, &mut [u8], &mut Vec<u128>) = unsafe { std::mem::transmute(f) };
     vu.jit_lower(lo, f, vit, data, path1);
+}
+unsafe extern "C" fn h_qop(c: *mut Ctx, lo: u32) {
+    let _rn = Rn::enter();
+    let (vu, _, _) = unsafe { parts(c) };
+    vu.jit_qop(lo);
+}
+/// DIV / SQRT / RSQRT through `h_qop` rather than the general lower handler
+/// (`VU_JIT_QOP=0`: the general one)
+fn qop_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VU_JIT_QOP").map_or(true, |v| v != "0"))
 }
 unsafe extern "C" fn h_bvi(c: *mut Ctx, r: u32) -> u32 {
     let _rn = Rn::enter();
@@ -303,6 +369,87 @@ fn dead_pushes(words: &[u64], targets: &[bool]) -> Vec<bool> {
     dead
 }
 
+/// VU_JIT_DEAD_LOCAL=1: `dead_pushes` looks only inside the block (as before 0390)
+fn dead_local() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VU_JIT_DEAD_LOCAL").is_some())
+}
+
+/// `dead_pushes`, following the code past the block's end (in micro memory, along both
+/// ways of a conditional branch; B / BAL to their target): a push is dead when on every
+/// way on another push comes before anything that reads the flags, up to 3 pairs after
+/// it. JR / JALR, an E bit, or a long way (48 pairs) count as reading. Also the pairs
+/// read (address, word): the answer holds while they're unchanged
+fn dead_pushes_global(code: &[u8], start: u32, words: &[u64]) -> (Vec<bool>, Vec<(u32, u64)>) {
+    let n = words.len();
+    let mut dead = vec![false; n];
+    if !inline_on() || std::env::var_os("VU_JIT_ALL_FLAGS").is_some() { return (dead, Vec::new()); }
+    let mask = code.len() as u32 - 1;
+    let at = |a: u32| { let a = (a & mask & !7) as usize; u64::from_le_bytes(code[a..a + 8].try_into().unwrap()) };
+    let cls = |w: u64| super::vu::up_class((w >> 32) as u32);
+    let push = |w: u64| matches!(cls(w), UpClass::Fm(..));
+    let touch = |w: u64| {
+        let (lo, hi) = (w as u32, (w >> 32) as u32);
+        let flag_op = hi & (1 << 31) == 0 && (0x14..=0x1B).contains(&(lo >> 25));
+        let up_helper = !matches!(cls(w), UpClass::Nop | UpClass::Fm(..) | UpClass::Mm(..) | UpClass::Itof(_)
+            | UpClass::Ftoi(_) | UpClass::Abs | UpClass::Clip);
+        flag_op || up_helper
+    };
+    let mut foot: HashMap<u32, u64> = HashMap::new();
+    // one pair on a way: Some(true) the way is settled dead, Some(false) seen, None go on.
+    // `c`: pairs since the replacing push (None: not met yet)
+    fn step(w: u64, c: &mut Option<u32>, push: &dyn Fn(u64) -> bool, touch: &dyn Fn(u64) -> bool) -> Option<bool> {
+        if touch(w) { return Some(false); }
+        match c {
+            Some(k) if *k == 3 => return Some(true),
+            Some(k) => *k += 1,
+            None => if push(w) { *c = Some(0) },
+        }
+        None
+    }
+    fn walk(mut a: u32, mut c: Option<u32>, budget: &mut u32, at: &dyn Fn(u32) -> u64, foot: &mut HashMap<u32, u64>,
+            push: &dyn Fn(u64) -> bool, touch: &dyn Fn(u64) -> bool) -> bool {
+        loop {
+            if *budget == 0 { return false; }
+            *budget -= 1;
+            let w = at(a);
+            foot.insert(a, w);
+            if let Some(r) = step(w, &mut c, push, touch) { return r; }
+            let (lo, hi) = (w as u32, (w >> 32) as u32);
+            let br = hi & (1 << 31) == 0 && is_branch(lo);
+            let ebit = hi & (1 << 30) != 0;
+            if br || ebit {
+                // the delay slot / the pair after the E bit runs first
+                let d = at(a.wrapping_add(8));
+                foot.insert(a.wrapping_add(8), d);
+                if let Some(r) = step(d, &mut c, push, touch) { return r; }
+                if (d >> 32) as u32 & (1 << 31) == 0 && is_branch(d as u32) { return false; }
+                if ebit || matches!(lo >> 25, 0x24 | 0x25) { return false; }
+                let imm11 = ((lo as i32) << 21 >> 21) as u32;
+                let t = a.wrapping_add(8).wrapping_add(imm11.wrapping_mul(8));
+                if matches!(lo >> 25, 0x20 | 0x21) { a = t; continue; }
+                if !walk(t, c, budget, at, foot, push, touch) { return false; }
+                a = a.wrapping_add(16);
+                continue;
+            }
+            a = a.wrapping_add(8);
+        }
+    }
+    for i in 0..n {
+        if !push(words[i]) || touch(words[i]) { continue; }
+        let mut budget = 48;
+        let a = start.wrapping_add(8 * i as u32);
+        // (the pair itself may be a branch / E bit: start the way from it with nothing met)
+        let w = words[i];
+        let (lo, hi) = (w as u32, (w >> 32) as u32);
+        if hi & (1 << 30) != 0 || (hi & (1 << 31) == 0 && is_branch(lo)) { continue; }
+        dead[i] = walk(a.wrapping_add(8), None, &mut budget, &at, &mut foot, &push, &touch);
+    }
+    let mut f: Vec<(u32, u64)> = foot.into_iter().collect();
+    f.sort_unstable();
+    (dead, f)
+}
+
 /// Debugging: VU_JIT_PROF=file appends each block's code ranges by part (`Em::cat`)
 fn prof_path() -> Option<&'static str> {
     static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -340,11 +487,11 @@ fn spawn() -> Option<(std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Do
         let mut t = Translator::new();
         while let Ok(m) = rx.recv() {
             match m {
-                Msg::Tr { pc, addr, words, epoch } => {
+                Msg::Tr { pc, addr, words, epoch, nf, dead, foot } => {
                     let t0 = std::time::Instant::now();
-                    let f = t.emit(pc, &words) as usize;
+                    let f = t.emit(pc, &words, nf, dead) as usize;
                     let ns = t0.elapsed().as_nanos() as u64;
-                    if dtx.send(Done { pc, addr, words, f, ns, epoch }).is_err() { break; }
+                    if dtx.send(Done { pc, addr, words, f, ns, epoch, nf, foot }).is_err() { break; }
                 }
                 Msg::Reset => t = Translator::new(),
             }
@@ -356,13 +503,15 @@ fn spawn() -> Option<(std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Do
 impl VuJit {
     pub fn new() -> Self {
         Self { table: Vec::new(), cold: Vec::new(), pending: Vec::new(), local: None, worker: None, epoch: 0, in_epoch: 0, sync: false, in_flight: 0, cgen: 0, quick: Vec::new(),
-               translated: 0, stale: 0, runs: 0, last: None, compile_ns: 0 }
+               translated: 0, stale: 0, runs: 0, last: None, compile_ns: 0, nf: false, nf_gen: u64::MAX, flags_always: false }
     }
 
     /// One that translates on this thread
-    pub fn new_sync() -> Self { Self { sync: true, ..Self::new() } }
+    pub fn new_sync() -> Self { Self { sync: true, flags_always: true, ..Self::new() } }
 
     pub fn in_flight(&self) -> usize { self.in_flight }
+    /// Dead pushes skip status (no FS* reader in micro memory) at the last lookup
+    pub fn status_skipped(&self) -> bool { self.nf }
     pub fn epoch(&self) -> u32 { self.epoch }
 
     /// The most-run blocks: (start pc, pairs, runs) (debugging)
@@ -389,6 +538,10 @@ impl VuJit {
     /// block), so a run of interpreted pairs doesn't queue a block at each one
     pub fn get(&mut self, code: &[u8], pc: u32, leader: bool, cgen: u64) -> Option<unsafe extern "C" fn(*mut Ctx)> {
         self.cgen = cgen;
+        if self.nf_gen != cgen {
+            self.nf_gen = cgen;
+            self.nf = !self.flags_always && nf_on() && flags_unread(code);
+        }
         let n = code.len() / 8;
         if self.table.len() != n {
             self.table = (0..n).map(|_| Vec::new()).collect();
@@ -424,19 +577,23 @@ impl VuJit {
         if !self.table[slot].is_empty() { self.stale += 1; }
         if self.in_epoch >= max_blocks() { self.reset(); }
         let (addr, words) = Self::collect(code, pc);
+        let (dead, foot) = if dead_local() { (None, Box::default()) } else {
+            let (d, f) = dead_pushes_global(code, pc, &words);
+            (Some(d), f.into_boxed_slice())
+        };
         self.translated += 1;
         self.in_epoch += 1;
         if self.sync || sync_mode() {
             let t0 = std::time::Instant::now();
             let t = self.local.get_or_insert_with(Translator::new);
-            let f = t.emit(pc, &words) as usize;
+            let f = t.emit(pc, &words, self.nf, dead) as usize;
             let ns = t0.elapsed().as_nanos() as u64;
-            self.add(Done { pc, addr, words, f, ns, epoch: self.epoch }, n);
+            self.add(Done { pc, addr, words, f, ns, epoch: self.epoch, nf: self.nf, foot }, n);
             return self.find(code, slot, pc);
         }
         if self.worker.is_none() { self.worker = spawn(); }
         let Some((tx, _)) = &self.worker else { return None };
-        if tx.send(Msg::Tr { pc, addr, words, epoch: self.epoch }).is_ok() { self.pending[slot] = true; self.in_flight += 1; }
+        if tx.send(Msg::Tr { pc, addr, words, epoch: self.epoch, nf: self.nf, dead, foot }).is_ok() { self.pending[slot] = true; self.in_flight += 1; }
         None
     }
 
@@ -455,10 +612,11 @@ impl VuJit {
         let mask = code.len() - 1;
         let word = |a: usize| u64::from_le_bytes(code[a..a + 8].try_into().unwrap());
         // (compared again only after micro memory was written)
-        let cgen = self.cgen;
+        let (cgen, nf) = (self.cgen, self.nf);
         for (i, b) in self.table[slot].iter_mut().enumerate() {
-            if b.pc != pc { continue; }
-            if b.seen == cgen || b.words.iter().enumerate().all(|(k, &w)| word((b.addr + 8 * k) & mask) == w) {
+            if b.pc != pc || b.nf != nf { continue; }
+            if b.seen == cgen || (b.words.iter().enumerate().all(|(k, &w)| word((b.addr + 8 * k) & mask) == w)
+                && b.foot.iter().all(|&(a, w)| word(a as usize & mask & !7) == w)) {
                 b.seen = cgen;
                 b.hits += 1;
                 self.runs += 1;
@@ -477,7 +635,7 @@ impl VuJit {
         let v = &mut self.table[slot];
         if v.len() >= VERSIONS { v.remove(0); }
         // SAFETY: `f` is a finished translation that lives as long as its translator
-        v.push(Block { f: unsafe { std::mem::transmute::<usize, BlockFn>(d.f) }, pc: d.pc, addr: d.addr, words: d.words, seen: u64::MAX, hits: 0 });
+        v.push(Block { f: unsafe { std::mem::transmute::<usize, BlockFn>(d.f) }, pc: d.pc, addr: d.addr, words: d.words, seen: u64::MAX, hits: 0, nf: d.nf, foot: d.foot });
     }
 
     /// The pairs of the block at `pc`
@@ -523,7 +681,7 @@ impl Translator {
         Translator { module: JITModule::new(b), fctx: FunctionBuilderContext::new(), names: 0 }
     }
 
-    fn emit(&mut self, pc: u32, words: &[u64]) -> BlockFn {
+    fn emit(&mut self, pc: u32, words: &[u64], nf: bool, dead: Option<Vec<bool>>) -> BlockFn {
         self.names += 1;
         let name = format!("vu{}", self.names);
         let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
@@ -549,9 +707,22 @@ impl Translator {
             let qn = b.ins().ushr_imm_u(len, 4);
             let qmask = b.ins().iadd_imm_s(qn, -1);
             let mut e = Em { b: &mut b, ptr, fl, ctx: c, vu, cc, sigs: HashMap::new(), data, qmask, o: Vu::jit_offsets(), kb: c,
-                             vwrites: Vec::new(), helper_lower: false, dead_push: false };
-            e.pairs(pc, words);
-            b.ins().return_(&[]);
+                             vwrites: Vec::new(), helper_lower: false, dead_push: false, cyc_var: None, hist_var: None, nf };
+            if !cycle_mem() {
+                let v = e.b.declare_var(types::I64);
+                let x = e.ld(types::I64, e.o.cycle);
+                e.b.def_var(v, x);
+                e.cyc_var = Some(v);
+                let h = [0, 1, 2, 3].map(|k| {
+                    let hv = e.b.declare_var(types::I32);
+                    let x = e.ld(types::I32, e.o.vi_hist + 4 * k);
+                    e.b.def_var(hv, x);
+                    hv
+                });
+                e.hist_var = Some(h);
+            }
+            e.pairs(pc, words, dead);
+            e.ret();
             b.seal_all_blocks();
             b.finalize(tcfg);
         }
@@ -608,6 +779,13 @@ struct Em<'a, 'b> {
     /// this pair's MAC / status push is never seen (see `dead_pushes`): only its sticky
     /// status bits are kept
     dead_push: bool,
+    /// dead pushes skip the sticky status bits (nothing can read status: `flags_unread`)
+    nf: bool,
+    /// Vu::cycle, kept in a variable through the block: stored before helper calls and
+    /// exits, reloaded after calls (`VU_JIT_CYCLE_MEM=1`: always in memory)
+    cyc_var: Option<Variable>,
+    /// Vu::vi_hist[0..4] the same way (`VU_JIT_CYCLE_MEM=1`: in memory)
+    hist_var: Option<[Variable; 4]>,
 }
 
 /// Vector constants, loaded where used (shared values would stay live across the block
@@ -665,8 +843,52 @@ impl Em<'_, '_> {
         let fv = self.b.ins().iconst(self.ptr, f as i64);
         let mut all = vec![self.ctx];
         all.extend_from_slice(args);
+        self.cyc_out();
         let call = self.b.ins().call_indirect(sig, fv, &all);
-        if ret { Some(self.b.inst_results(call)[0]) } else { None }
+        let r = if ret { Some(self.b.inst_results(call)[0]) } else { None };
+        self.cyc_in();
+        r
+    }
+
+    /// The cycle (from the variable, or memory)
+    fn cyc(&mut self) -> Value {
+        match self.cyc_var { Some(v) => self.b.use_var(v), None => self.ld(types::I64, self.o.cycle) }
+    }
+    fn set_cyc(&mut self, x: Value) {
+        match self.cyc_var { Some(v) => self.b.def_var(v, x), None => self.st(x, self.o.cycle) }
+    }
+    /// The variables' cycle and VI history to memory (before a call or an exit)
+    fn cyc_out(&mut self) {
+        if let Some(v) = self.cyc_var { let x = self.b.use_var(v); self.st(x, self.o.cycle); }
+        if let Some(h) = self.hist_var {
+            for k in 0..4 { let x = self.b.use_var(h[k]); self.st(x, self.o.vi_hist + 4 * k); }
+        }
+    }
+    /// The cycle and VI history back from memory (a helper may have changed them)
+    fn cyc_in(&mut self) {
+        if let Some(v) = self.cyc_var { let x = self.ld(types::I64, self.o.cycle); self.b.def_var(v, x); }
+        if let Some(h) = self.hist_var {
+            for k in 0..4 { let x = self.ld(types::I32, self.o.vi_hist + 4 * k); self.b.def_var(h[k], x); }
+        }
+    }
+    fn hist(&mut self, k: usize) -> Value {
+        match self.hist_var { Some(h) => self.b.use_var(h[k]), None => self.ld(types::I32, self.o.vi_hist + 4 * k) }
+    }
+    fn set_hist(&mut self, k: usize, x: Value) {
+        match self.hist_var { Some(h) => self.b.def_var(h[k], x), None => self.st(x, self.o.vi_hist + 4 * k) }
+    }
+    /// Pump a running PATH1 transfer up to the cycle
+    fn kick_check(&mut self) {
+        self.cat(5);
+        let k = self.ld(types::I8, self.o.kick_on);
+        self.if_then(k, |e| { e.call(h_kick as *const () as usize, &[], false); });
+    }
+
+    /// Leave the block
+    fn ret(&mut self) {
+        self.kick_check();
+        self.cyc_out();
+        self.b.ins().return_(&[]);
     }
 
     /// Debugging (VU_JIT_PROF): the part of the pair the next instructions belong to
@@ -674,7 +896,7 @@ impl Em<'_, '_> {
     fn ld(&mut self, ty: ir::Type, off: usize) -> Value { self.b.ins().load(ty, self.fl, self.vu, off as i32) }
     fn st(&mut self, v: Value, off: usize) { self.b.ins().store(self.fl, v, self.vu, off as i32); }
 
-    fn pairs(&mut self, start: u32, words: &[u64]) {
+    fn pairs(&mut self, start: u32, words: &[u64], dead: Option<Vec<bool>>) {
         let o = Vu::jit_offsets();
         let mut take_next = true;          // the first pair may be a delay slot
         let mut ending_next = true;        // the first pair may follow an E bit
@@ -701,7 +923,7 @@ impl Em<'_, '_> {
         }
         let targets: Vec<bool> = (0..n).map(|i| labels.contains_key(&i)).collect();
         let mut since_target: Option<usize> = None;
-        let dead = dead_pushes(words, &targets);
+        let dead = dead.unwrap_or_else(|| dead_pushes(words, &targets));
         if std::env::var_os("VU_JIT_DEAD").is_some() {
             let pushes = words.iter().filter(|&&w| matches!(super::vu::up_class((w >> 32) as u32), UpClass::Fm(..))).count();
             println!("block {start:04X}: {} pairs, {pushes} FMAC pushes, {} dead", words.len(), dead.iter().filter(|&&d| d).count());
@@ -756,7 +978,7 @@ impl Em<'_, '_> {
             if fields.is_empty() {
                 if cond_branch { let f = self.b.ins().iconst(types::I8, 0); self.st(f, o.br_stalled); }
             } else {
-                let cyc = self.ld(types::I64, o.cycle);
+                let cyc = self.cyc();
                 let mut ready = self.b.ins().iconst(types::I64, 0);
                 for k in fields {
                     let t = self.ld(types::I64, o.vf_ready + k * 8);
@@ -767,21 +989,24 @@ impl Em<'_, '_> {
                     self.st(stalled, o.br_stalled);
                 }
                 let c2 = self.b.ins().umax(cyc, ready);
-                self.st(c2, o.cycle);
+                self.set_cyc(c2);
             }
             // WAITQ stalls the whole pair (the upper half reads the new Q)
             if lower && super::vu::is_waitq(lo) { self.call(h_wait_q as *const () as usize, &[], false); }
-            // flags / Q / P due
-            self.cat(4);
-            let cyc = self.ld(types::I64, o.cycle);
-            let due = self.ld(types::I64, o.qp_due);
-            let d = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cyc, due);
-            if inline_on() { self.if_then(d, |e| e.land()); }
-            else { self.if_then(d, |e| { e.call(h_land as *const () as usize, &[], false); }); }
+            // Q / P due: landed only where read (Q-source FMACs, status reads, the
+            // handlers), as the cycle only grows (`VU_JIT_LAND_EVERY=1`: every pair)
+            if land_every() || !inline_on() {
+                self.cat(4);
+                let cyc = self.cyc();
+                let due = self.ld(types::I64, o.qp_due);
+                let d = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cyc, due);
+                if inline_on() { self.if_then(d, |e| e.land()); }
+                else { self.if_then(d, |e| { e.call(h_land as *const () as usize, &[], false); }); }
+            }
             // PATH1 transfer in progress
-            self.cat(5);
-            let k = self.ld(types::I8, o.kick_on);
-            self.if_then(k, |e| { e.call(h_kick as *const () as usize, &[], false); });
+            // a PATH1 transfer moves on: before data stores, lower handlers and exits only
+            // (it reads data memory, which only those change; `VU_JIT_KICK_EVERY=1`: here)
+            if kick_every() { self.kick_check(); }
             // the upper half (its result is committed after the lower half)
             self.cat(if matches!(super::vu::up_class(hi), UpClass::Fm(..)) { 6 } else { 8 });
             let up = match super::vu::up_class(hi) {
@@ -811,7 +1036,7 @@ impl Em<'_, '_> {
                 self.st(v, o.i);
                 self.hist_shift();
                 let z = self.c32(0);
-                self.st(z, o.vi_hist);
+                self.set_hist(0, z);
             }
             self.helper_lower = lower && !(inline_on() && self.lower_inline(lo, a));
             if self.helper_lower {
@@ -819,6 +1044,7 @@ impl Em<'_, '_> {
                 let lv = self.c32(lo);
                 let lf = self.b.ins().iconst(self.ptr, Vu::jit_lower_fn(lo) as i64);
                 let vit = self.c32(Vu::jit_vit(lo));
+                self.kick_check();
                 self.call(h_lower as *const () as usize, &[lv, lf, vit], false);
             }
             self.cat(11);
@@ -832,9 +1058,9 @@ impl Em<'_, '_> {
                 for f in 0..4 { if dest & (8 >> f) != 0 { written.insert((r, f), i); } }
             }
             self.cat(12);
-            let cyc = self.ld(types::I64, o.cycle);
+            let cyc = self.cyc();
             let cyc = self.b.ins().iadd_imm_s(cyc, 1);
-            self.st(cyc, o.cycle);
+            self.set_cyc(cyc);
             if let Some(t) = delay {
                 let none = self.c32(NONE);
                 let taken = self.b.ins().icmp(IntCC::NotEqual, t, none);
@@ -847,13 +1073,13 @@ impl Em<'_, '_> {
                     if let Some((ti, l)) = jump {
                         // (no E bit in the branch's pair or here: nothing to count down)
                         if ti <= i {
-                            let cyc = e.ld(types::I64, o.cycle);
+                            let cyc = e.cyc();
                             let lim = e.b.ins().load(types::I64, e.fl, e.ctx, std::mem::offset_of!(Ctx, limit) as i32);
                             let over = e.b.ins().icmp(IntCC::UnsignedGreaterThan, cyc, lim);
                             let (out, go) = (e.b.create_block(), e.b.create_block());
                             e.b.ins().brif(over, out, &[], go, &[]);
                             e.b.switch_to_block(out);
-                            e.b.ins().return_(&[]);
+                            e.ret();
                             e.b.switch_to_block(go);
                         }
                         e.b.ins().jump(l, &[]);
@@ -863,7 +1089,7 @@ impl Em<'_, '_> {
                         // (the E bit / ending bookkeeping this pair would have done)
                         if ending_next { e.end_count(o, None); }
                         if ending_here { let one = e.b.ins().iconst(types::I8, 1); e.st(one, o.ending); }
-                        e.b.ins().return_(&[]);
+                        e.ret();
                         let dead = e.b.create_block();
                         e.b.switch_to_block(dead);
                     }
@@ -897,7 +1123,7 @@ impl Em<'_, '_> {
                 e.st(f, o.running);
                 if let Some(ebit) = exit {
                     if ebit { let one = e.b.ins().iconst(types::I8, 1); e.st(one, o.ending); }
-                    e.b.ins().return_(&[]);
+                    e.ret();
                     let dead = e.b.create_block();
                     e.b.switch_to_block(dead);
                 }
@@ -1147,10 +1373,11 @@ impl Em<'_, '_> {
         let e = self.b.ins().band(m, em);
         let zero = self.sp32(0);
         let ez = self.b.ins().icmp(IntCC::Equal, e, zero);
-        let na = self.b.ins().icmp(IntCC::NotEqual, ea, zero);
-        let nb = self.b.ins().icmp(IntCC::NotEqual, eb, zero);
-        let both = self.b.ins().band(na, nb);
-        let und = self.b.ins().band(ez, both);
+        // (and-not: x86 has no vector "not equal")
+        let za = self.b.ins().icmp(IntCC::Equal, ea, zero);
+        let zb = self.b.ins().icmp(IntCC::Equal, eb, zero);
+        let und = self.b.ins().band_not(ez, za);
+        let und = self.b.ins().band_not(und, zb);
         self.b.ins().bor(ovf, und)
     }
     /// A host sum (rounded toward zero) that isn't the VU's: past f32's top, below its
@@ -1165,17 +1392,17 @@ impl Em<'_, '_> {
         let e = self.b.ins().band(r, em);
         let zero = self.sp32(0);
         let ez = self.b.ins().icmp(IntCC::Equal, e, zero);
-        let nz = self.b.ins().icmp(IntCC::NotEqual, a, zero);
-        let den = self.b.ins().band(ez, nz);
+        let az = self.b.ins().icmp(IntCC::Equal, a, zero);
+        let den = self.b.ins().band_not(ez, az);
+        // |ea - eb| > 52 binades (exponent fields: no overflow), signed: pabsd + pcmpgtd
         let d = self.b.ins().isub(ea, eb);
+        let d = self.b.ins().iabs(d);
         let t = self.sp32(52 << 23);
-        let d = self.b.ins().iadd(d, t);
-        let t2 = self.sp32(104 << 23);
-        let far = self.b.ins().icmp(IntCC::UnsignedGreaterThan, d, t2);
-        let na = self.b.ins().icmp(IntCC::NotEqual, ea, zero);
-        let nb = self.b.ins().icmp(IntCC::NotEqual, eb, zero);
-        let both = self.b.ins().band(na, nb);
-        let far = self.b.ins().band(far, both);
+        let far = self.b.ins().icmp(IntCC::SignedGreaterThan, d, t);
+        let za = self.b.ins().icmp(IntCC::Equal, ea, zero);
+        let zb = self.b.ins().icmp(IntCC::Equal, eb, zero);
+        let far = self.b.ins().band_not(far, za);
+        let far = self.b.ins().band_not(far, zb);
         let x = self.b.ins().bor(ovf, den);
         self.b.ins().bor(x, far)
     }
@@ -1193,14 +1420,29 @@ impl Em<'_, '_> {
 
     /// The FMAC on host floats rounding toward zero (`rz_on`); `h_fmac` when a check fails.
     /// The result and MAC's U / O groups (`uo_bits`)
+    fn orv(&mut self, a: Option<Value>, b: Value) -> Value {
+        match a { Some(a) => self.b.ins().bor(a, b), None => b }
+    }
+
     fn fmac_rz(&mut self, k: u8, s: Value, bv: Value, av: Option<Value>) -> (Value, Value) {
         let (slow, join) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
         self.b.append_block_param(join, types::I32X4);
         self.b.append_block_param(join, types::I32);
-        let (sa, b1, ea) = self.sane_e(s);
-        let (sb, b2, eb) = self.sane_e(bv);
-        let mut bad = self.b.ins().bor(b1, b2);
+        let daz = daz_on();
+        let (sa, sb, ea, eb, mut bad) = if daz {
+            // (MXCSR.DAZ reads sub-normals as ±0; Inf / NaN operands give an exponent-255
+            // result, checked below)
+            let em = self.sp32(0x7F80_0000);
+            let ea = self.b.ins().band(s, em);
+            let eb = self.b.ins().band(bv, em);
+            (s, bv, ea, eb, None)
+        } else {
+            let (sa, b1, ea) = self.sane_e(s);
+            let (sb, b2, eb) = self.sane_e(bv);
+            let bad = self.b.ins().bor(b1, b2);
+            (sa, sb, ea, eb, Some(bad))
+        };
         let fa = self.cast(types::F32X4, sa);
         let fb = self.cast(types::F32X4, sb);
         let r = match k {
@@ -1208,34 +1450,48 @@ impl Em<'_, '_> {
                 let r = if k == ADD { self.b.ins().fadd(fa, fb) } else { self.b.ins().fsub(fa, fb) };
                 let ri = self.cast(types::I32X4, r);
                 let x = self.add_bad(ri, ea, eb);
-                bad = self.b.ins().bor(bad, x);
+                bad = Some(self.orv(bad, x));
                 ri
             }
             MUL => {
                 let r = self.b.ins().fmul(fa, fb);
                 let ri = self.cast(types::I32X4, r);
                 let x = self.mul_bad(ri, ea, eb);
-                bad = self.b.ins().bor(bad, x);
+                bad = Some(self.orv(bad, x));
                 ri
             }
             _ => {
-                let (sc, b3, ec) = self.sane_e(av.unwrap());
-                bad = self.b.ins().bor(bad, b3);
+                let (sc, ec) = if daz {
+                    let a = av.unwrap();
+                    let em = self.sp32(0x7F80_0000);
+                    (a, self.b.ins().band(a, em))
+                } else {
+                    let (sc, b3, ec) = self.sane_e(av.unwrap());
+                    bad = Some(self.orv(bad, b3));
+                    (sc, ec)
+                };
                 let m = self.b.ins().fmul(fa, fb);
                 let mi = self.cast(types::I32X4, m);
                 let x = self.mul_bad(mi, ea, eb);
-                bad = self.b.ins().bor(bad, x);
+                bad = Some(self.orv(bad, x));
                 let em = self.sp32(0x7F80_0000);
                 let emm = self.b.ins().band(mi, em);
                 let fc = self.cast(types::F32X4, sc);
                 let r = if k == MADD { self.b.ins().fadd(fc, m) } else { self.b.ins().fsub(fc, m) };
                 let ri = self.cast(types::I32X4, r);
                 let x = self.add_bad(ri, ec, emm);
-                bad = self.b.ins().bor(bad, x);
+                bad = Some(self.orv(bad, x));
                 ri
             }
         };
-        let any = self.b.ins().vany_true(bad);
+        if daz {
+            // an exponent-255 result: an Inf / NaN operand (RZ never overflows to Inf)
+            let em = self.sp32(0x7F80_0000);
+            let e = self.b.ins().band(r, em);
+            let big = self.b.ins().icmp(IntCC::Equal, e, em);
+            bad = Some(self.orv(bad, big));
+        }
+        let any = self.b.ins().vany_true(bad.expect("a check"));
         let z = self.c32(0);
         self.b.ins().brif(any, slow, &[], join, &[ir::BlockArg::Value(r), ir::BlockArg::Value(z)]);
         self.b.switch_to_block(slow);
@@ -1273,7 +1529,11 @@ impl Em<'_, '_> {
         let s = self.ldv(o.vf + fs * 16);
         let bv = match src {
             BC => { let x = self.ld(types::I32, o.vf + ft * 16 + (op & 3) as usize * 4); self.b.ins().splat(types::I32X4, x) }
-            Q => { let x = self.ld(types::I32, o.q); self.b.ins().splat(types::I32X4, x) }
+            Q => {
+                self.land_qp();
+                let x = self.ld(types::I32, o.q);
+                self.b.ins().splat(types::I32X4, x)
+            }
             I => { let x = self.ld(types::I32, o.i); self.b.ins().splat(types::I32X4, x) }
             _ => self.ldv(o.vf + ft * 16),
         };
@@ -1286,6 +1546,7 @@ impl Em<'_, '_> {
             (res, self.uo_bits(fl))
         };
         let _ = MSUB;
+        if self.nf && self.dead_push { return Up::Fm { res, acc, fd, dest }; }
         // MAC: Z S U O groups, x in bit 3 of each
         self.cat(7);
         let rv = self.shuf(res, res, REV4);
@@ -1300,6 +1561,12 @@ impl Em<'_, '_> {
         let mac = self.b.ins().bor(mac, uo);
         let m4 = dest & 15;
         let mac = self.b.ins().band_imm_u(mac, (m4 | m4 << 4 | m4 << 8 | m4 << 12) as i64);
+        // (no program can read status: its value doesn't matter)
+        if self.nf {
+            let z = self.c32(0);
+            self.push_flags(mac, z, z, z);
+            return Up::Fm { res, acc, fd, dest };
+        }
         // status: whether each group has a bit (bits 0 / 4 / 8 / 12 gathered by a multiply)
         let t = self.b.ins().ushr_imm_u(mac, 1);
         let t = self.b.ins().bor(mac, t);
@@ -1323,12 +1590,21 @@ impl Em<'_, '_> {
         Up::Fm { res, acc, fd, dest }
     }
 
+    /// Land Q / P (and the flags) when Q / P are due
+    fn land_qp(&mut self) {
+        let o = self.o;
+        let qp = self.ld(types::I64, o.qp_due);
+        let cyc = self.cyc();
+        let d = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cyc, qp);
+        self.if_then(d, |e| { e.call(h_land as *const () as usize, &[], false); });
+    }
+
     /// Land Q / P when due (with the flags due first)
     fn land(&mut self) {
         self.land_fl();
         let o = self.o;
         let qp = self.ld(types::I64, o.qp_due);
-        let cyc = self.ld(types::I64, o.cycle);
+        let cyc = self.cyc();
         let d = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cyc, qp);
         self.if_then(d, |e| { e.call(h_land as *const () as usize, &[], false); });
     }
@@ -1350,7 +1626,7 @@ impl Em<'_, '_> {
         let base = o.flags as i32;
         // (an empty ring: the slot is stale, len decides)
         let at = self.b.ins().load(types::I64, fl0, ea, base);
-        let cyc = self.ld(types::I64, o.cycle);
+        let cyc = self.cyc();
         let due = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, at, cyc);
         let some = self.b.ins().icmp_imm_s(IntCC::NotEqual, len, 0);
         let go = self.b.ins().band(due, some);
@@ -1488,7 +1764,7 @@ impl Em<'_, '_> {
     /// Queue a Flags (as FlagQ::push_back), landing at cycle + 4
     fn push_flags(&mut self, mac: Value, stat: Value, clip: Value, is_clip: Value) {
         let o = self.o;
-        let cyc = self.ld(types::I64, o.cycle);
+        let cyc = self.cyc();
         let at = self.b.ins().iadd_imm_s(cyc, 4);
         // a full ring: its oldest is long due (16 pairs back), land it
         let len = self.ld(types::I32, o.fl_len);
@@ -1521,7 +1797,7 @@ impl Em<'_, '_> {
     /// Write an FMAC result (as `commit`)
     fn commit(&mut self, res: Value, acc: bool, fd: usize, dest: u32) {
         let o = self.o;
-        let cyc = self.ld(types::I64, o.cycle);
+        let cyc = self.cyc();
         let at = self.b.ins().iadd_imm_s(cyc, 4);
         if acc {
             self.merge(o.acc, dest, res);
@@ -1547,7 +1823,7 @@ impl Em<'_, '_> {
         let o = self.o;
         self.vwrites.push((r, dest));
         self.merge(o.vf + r * 16, dest, v);
-        let cyc = self.ld(types::I64, o.cycle);
+        let cyc = self.cyc();
         let at = self.b.ins().iadd_imm_s(cyc, 4);
         for k in 0..4 { if dest & (8 >> k) != 0 { self.st(at, o.vf_ready + (r * 4 + k) * 8); } }
     }
@@ -1575,6 +1851,7 @@ impl Em<'_, '_> {
     }
     fn dstore(&mut self, qa: Value, dest: u32, v: Value) {
         if dest == 0 { return; }
+        self.kick_check();
         let p = self.daddr(qa);
         if dest == 15 { self.b.ins().store(vfl(), v, p, 0); return; }
         let cur = self.b.ins().load(types::I32X4, vfl(), p, 0);
@@ -1586,12 +1863,13 @@ impl Em<'_, '_> {
     /// vi_hist: (h3, h2, h1) = (h2, h1, h0)
     fn hist_shift(&mut self) {
         let o = self.o;
-        let h2 = self.ld(types::I32, o.vi_hist + 8);
-        self.st(h2, o.vi_hist + 12);
-        let h1 = self.ld(types::I32, o.vi_hist + 4);
-        self.st(h1, o.vi_hist + 8);
-        let h0 = self.ld(types::I32, o.vi_hist);
-        self.st(h0, o.vi_hist + 4);
+        let _ = o;
+        let h2 = self.hist(2);
+        self.set_hist(3, h2);
+        let h1 = self.hist(1);
+        self.set_hist(2, h1);
+        let h0 = self.hist(0);
+        self.set_hist(1, h0);
     }
 
     /// The common lower instructions (pair at `a`); false: not one of them
@@ -1603,7 +1881,8 @@ impl Em<'_, '_> {
             0x00 | 0x01 | 0x04 | 0x05 | 0x08 | 0x09 | 0x20 | 0x21 | 0x24 | 0x25 | 0x28 | 0x29 | 0x2C..=0x2F => true,
             0x10 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x18 | 0x1A | 0x1B | 0x1C => true,
             0x40 => matches!(sf, 0x30 | 0x31 | 0x32 | 0x34 | 0x35)
-                || (sf & 0x3C == 0x3C && matches!(sn, 0x30 | 0x31 | 0x34 | 0x35 | 0x36 | 0x37 | 0x3C | 0x3D)),
+                || (sf & 0x3C == 0x3C && matches!(sn, 0x30 | 0x31 | 0x34 | 0x35 | 0x36 | 0x37 | 0x3C | 0x3D))
+                || (sf & 0x3C == 0x3C && qop_on() && matches!(sn, 0x38..=0x3A)),
             _ => false,
         };
         if !ok { return false; }
@@ -1652,7 +1931,9 @@ impl Em<'_, '_> {
                 self.set_vi(1, v);
             }
             0x14 | 0x16 | 0x17 => {
+                // (status: also the D / I bits Q brings)
                 self.land_fl();
+                self.land_qp();
                 let s = self.ld(types::I32, o.status);
                 let s = self.b.ins().band_imm_u(s, 0xFFF);
                 let imm = ((op >> 10 & 0x800) | (op & 0x7FF)) as i64;
@@ -1708,7 +1989,7 @@ impl Em<'_, '_> {
                     e.b.set_cold_block(slow);
                     e.b.append_block_param(join, types::I32);
                     let st = e.ld(types::I8, o.br_stalled);
-                    let h0 = e.ld(types::I32, o.vi_hist);
+                    let h0 = e.hist(0);
                     let m = e.b.ins().band_imm_u(h0, 0x810F_0000u32 as i64);
                     let hit = e.b.ins().icmp_imm_u(IntCC::Equal, m, (0x8000_0000u32 | (r as u32) << 16) as i64);
                     let free = e.b.ins().icmp_imm_u(IntCC::Equal, st, 0);
@@ -1786,6 +2067,14 @@ impl Em<'_, '_> {
                         let v = self.ld(types::I32, o.vf + fs * 16 + fsf * 4);
                         self.set_vi(it, v);
                     }
+                    0x38..=0x3A => {
+                        // DIV / SQRT / RSQRT: inline when nothing is pending (`qop_fast`),
+                        // else a short handler (no VI, data or kick)
+                        if !self.qop_fast(op, sn) {
+                            let v = self.c32(op);
+                            self.call(h_qop as *const () as usize, &[v], false);
+                        }
+                    }
                     _ => {
                         // MFIR: sign-extended VI to every dest field
                         let v = self.vi(is);
@@ -1808,7 +2097,167 @@ impl Em<'_, '_> {
                 self.b.ins().select(ch, h, z)
             }
         };
-        self.st(h0, o.vi_hist);
+        self.set_hist(0, h0);
+        true
+    }
+
+    /// DIV / SQRT / RSQRT on host f32 (the block's MXCSR is RZ + DAZ): for PS2 floats
+    /// that are normal or zero the quotient / root can't lie within half an f64 ulp of
+    /// an f32 value it isn't, so truncating the interpreter's f64 result is the same as
+    /// the host's single rounding toward zero. Taken when Q and P are both idle
+    /// (qp_due = MAX), or P is idle and the last Q is due (landed here first, as
+    /// `start_q` / `land_q`); exponent-255 operands, a largest-finite result (overflow or the
+    /// real value) go to `h_qop`. Results below the normal range are ±0 (as `from_f64`).
+    /// Starts Q as `start_q`: q_pend = (cycle + 7 / 13, value, D / I bits)
+    fn qop_fast(&mut self, op: u32, sn: u32) -> bool {
+        if !rz_on() || !daz_on() || std::env::var_os("VU_JIT_QOP_HELPER").is_some() { return false; }
+        let Some(((qtag, qf), (ptag, _))) = super::vu::pend_layouts() else { return false };
+        let (ao, vo, so) = (qf[0], qf[1], qf[2]);
+        let o = self.o;
+        let ft = (op >> 16 & 31) as usize;
+        let fs = (op >> 11 & 31) as usize;
+        let (fsf, ftf) = ((op >> 21 & 3) as usize, (op >> 23 & 3) as usize);
+        let x = self.ld(types::I32, o.vf + fs * 16 + fsf * 4);
+        let y = self.ld(types::I32, o.vf + ft * 16 + ftf * 4);
+        let em = 0x7F80_0000i64;
+        let ex = self.b.ins().band_imm_u(x, em);
+        let ey = self.b.ins().band_imm_u(y, em);
+        let x255 = self.b.ins().icmp_imm_u(IntCC::Equal, ex, em);
+        let y255 = self.b.ins().icmp_imm_u(IntCC::Equal, ey, em);
+        let ex0 = self.b.ins().icmp_imm_u(IntCC::Equal, ex, 0);
+        let ey0 = self.b.ins().icmp_imm_u(IntCC::Equal, ey, 0);
+        let sign = self.b.ins().bxor(x, y);
+        let sign = self.b.ins().band_imm_u(sign, 0x8000_0000u32 as i64);
+        let fmax = self.c32(0x7F7F_FFFF);
+        let zero = self.c32(0);
+        let fl = le();
+        // x / d (d normal, nonzero): the host quotient, ±0 below the normal range, and
+        // whether it hit the largest finite
+        let quot = |e: &mut Self, xv: Value, d: Value| -> (Value, Value) {
+            let fx = e.b.ins().bitcast(types::F32, fl, xv);
+            let fd = e.b.ins().bitcast(types::F32, fl, d);
+            let q = e.b.ins().fdiv(fx, fd);
+            let r = e.b.ins().bitcast(types::I32, fl, q);
+            let er = e.b.ins().band_imm_u(r, em);
+            let tiny = e.b.ins().icmp_imm_u(IntCC::Equal, er, 0);
+            let sg = e.b.ins().band_imm_u(r, 0x8000_0000u32 as i64);
+            let r = e.b.ins().select(tiny, sg, r);
+            let a = e.b.ins().band_imm_u(r, 0x7FFF_FFFF);
+            let big = e.b.ins().icmp_imm_u(IntCC::Equal, a, 0x7F7F_FFFF);
+            (r, big)
+        };
+        let root = |e: &mut Self, v: Value| -> Value {
+            let a = e.b.ins().band_imm_u(v, 0x7FFF_FFFF);
+            let f = e.b.ins().bitcast(types::F32, fl, a);
+            let r = e.b.ins().sqrt(f);
+            e.b.ins().bitcast(types::I32, fl, r)
+        };
+        let (v, st, bad, lat) = match sn {
+            0x38 => {
+                // y = 0: ±largest with I (0 / 0) or D
+                let (q, big) = quot(self, x, y);
+                let dz = self.b.ins().bor(sign, fmax);
+                let v = self.b.ins().select(ey0, dz, q);
+                let i = self.c32(super::vu::ST_I);
+                let d = self.c32(super::vu::ST_D);
+                let stz = self.b.ins().select(ex0, i, d);
+                let st = self.b.ins().select(ey0, stz, zero);
+                let big = self.b.ins().band_not(big, ey0);
+                let bad = self.b.ins().bor(x255, y255);
+                (v, st, self.b.ins().bor(bad, big), 7)
+            }
+            0x39 => {
+                let v = root(self, y);
+                // a negative (nonzero) input: I
+                let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, y, 0);
+                let nz = self.b.ins().bnot(ey0);
+                let neg = self.b.ins().band(neg, nz);
+                let i = self.c32(super::vu::ST_I);
+                let st = self.b.ins().select(neg, i, zero);
+                (v, st, y255, 7)
+            }
+            _ => {
+                let r = root(self, y);
+                let (q, big) = quot(self, x, r);
+                let neg = self.b.ins().icmp_imm_s(IntCC::SignedLessThan, y, 0);
+                let i = self.c32(super::vu::ST_I);
+                let st = self.b.ins().select(neg, i, zero);
+                // y = 0 (PCSX2): x = 0 gives ±0 with D | I, else ±largest with D
+                let dz = self.b.ins().bor(sign, fmax);
+                let vz = self.b.ins().select(ex0, sign, dz);
+                let di = self.c32(super::vu::ST_D | super::vu::ST_I);
+                let d = self.c32(super::vu::ST_D);
+                let stz = self.b.ins().select(ex0, di, d);
+                let v = self.b.ins().select(ey0, vz, q);
+                let st = self.b.ins().select(ey0, stz, st);
+                let big = self.b.ins().band_not(big, ey0);
+                let bad = self.b.ins().bor(x255, y255);
+                (v, st, self.b.ins().bor(bad, big), 13)
+            }
+        };
+        let qp = self.ld(types::I64, o.qp_due);
+        let idle = self.b.ins().icmp_imm_s(IntCC::Equal, qp, -1);
+        let cyc = self.cyc();
+        // P idle, Q pending and due: land it first
+        let mut p_idle = self.b.ins().iconst(types::I8, 1);
+        for &(off, _, mask, _, none) in &ptag {
+            if mask == 0 { continue; }
+            let w = self.ld(types::I64, o.p_pend + off);
+            let w = self.b.ins().band_imm_u(w, mask as i64);
+            let e = self.b.ins().icmp_imm_s(IntCC::Equal, w, none as i64);
+            p_idle = self.b.ins().band(p_idle, e);
+        }
+        let mut q_some = self.b.ins().iconst(types::I8, 1);
+        for &(off, _, mask, some, _) in &qtag {
+            if mask == 0 { continue; }
+            let w = self.ld(types::I64, o.q_pend + off);
+            let w = self.b.ins().band_imm_u(w, mask as i64);
+            let e = self.b.ins().icmp_imm_s(IntCC::Equal, w, some as i64);
+            q_some = self.b.ins().band(q_some, e);
+        }
+        let q_at = self.ld(types::I64, o.q_pend + ao);
+        let due = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, q_at, cyc);
+        let q_due = self.b.ins().band(q_some, due);
+        let q_due = self.b.ins().band(q_due, p_idle);
+        let go = self.b.ins().bor(idle, q_due);
+        let ok = self.b.ins().band_not(go, bad);
+        let (fast, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.b.switch_to_block(fast);
+        // (the due Q: Q and its D / I bits, as `land_q`)
+        let qv = self.ld(types::I32, o.q_pend + vo);
+        let qs = self.ld(types::I32, o.q_pend + so);
+        let q0 = self.ld(types::I32, o.q);
+        let q1 = self.b.ins().select(q_due, qv, q0);
+        self.st(q1, o.q);
+        let s0 = self.ld(types::I32, o.status);
+        let s1 = self.b.ins().band_imm_u(s0, !(super::vu::ST_I | super::vu::ST_D) as i64);
+        let s1 = self.b.ins().bor(s1, qs);
+        let s6 = self.b.ins().ishl_imm_u(qs, 6);
+        let s1 = self.b.ins().bor(s1, s6);
+        let s1 = self.b.ins().select(q_due, s1, s0);
+        self.st(s1, o.status);
+        let at = self.b.ins().iadd_imm_s(cyc, lat);
+        let base = o.q_pend;
+        for &(off, w, ..) in &qtag {
+            let t = self.b.ins().iconst(types::I64, w as i64);
+            self.st(t, base + off);
+        }
+        self.st(at, base + ao);
+        self.st(v, base + vo);
+        self.st(st, base + so);
+        self.st(at, o.qp_due);
+        let nd = self.ld(types::I64, o.next_due);
+        let lt = self.b.ins().icmp(IntCC::UnsignedLessThan, at, nd);
+        let nd = self.b.ins().select(lt, at, nd);
+        self.st(nd, o.next_due);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(slow);
+        let opv = self.c32(op);
+        self.call(h_qop as *const () as usize, &[opv], false);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
         true
     }
 
@@ -1871,7 +2320,7 @@ mod tests {
             16 => [0x14u32, 0x15, 0x16, 0x17][r.below(4) as usize] << 25 | r.below(2) << 21 | (ft & 15) << 16 | r.below(0x800), // FSEQ / FSSET / FSAND / FSOR
             17 => [0x18u32, 0x1A, 0x1B][r.below(3) as usize] << 25 | (ft & 15) << 16 | (fs & 15) << 11,                   // FMEQ / FMAND / FMOR
             1 => sp(0x30), 2 => sp(0x31), 3 => sp(0x34), 4 => sp(0x35), 5 => sp(0x36), 6 => sp(0x37),
-            7 => sp(0x3C), 8 => sp(0x3D), 9 => sp(0x38), 10 => sp(0x3B),
+            7 => sp(0x3C), 8 => sp(0x3D), 9 => sp([0x38, 0x39, 0x3A][r.below(3) as usize]), 10 => sp(0x3B),
             11 => 0x40 << 25 | r.below(16) << 16 | r.below(16) << 11 | r.below(16) << 6 | [0x30, 0x31, 0x34, 0x35, 0x32][r.below(5) as usize],
             12 => dest << 21 | ft << 16 | (fs & 15) << 11 | r.below(0x800),                 // LQ
             13 => 1 << 25 | dest << 21 | (ft & 15) << 16 | fs << 11 | r.below(0x800),       // SQ
@@ -1885,6 +2334,10 @@ mod tests {
         a.vf == b.vf && a.vi == b.vi && a.acc == b.acc && a.q == b.q && a.i == b.i && a.mac == b.mac && a.status == b.status
             && a.clip == b.clip && a.cycle == b.cycle && a.pc == b.pc && fq(a) == fq(b)
     }
+
+    /// Q / P pending states can be read and written by translated code (`qop_fast`)
+    #[test]
+    fn pend_layouts_are_found() { assert!(super::super::vu::pend_layouts().is_some()); }
 
     /// Random straight-line programs: translated code ends exactly as the interpreter
     #[test]
@@ -1929,9 +2382,9 @@ mod tests {
                 guard += 1;
             }
             assert!(j.runs > 0);
-            // (translated code lands flags only where they're read)
-            a.land_flags();
-            b.land_flags();
+            // (translated code lands flags / Q / P only where they're read)
+            a.jit_land();
+            b.jit_land();
             if !same(&a, &b) || da != db {
                 for k in 0..n { let w = u64::from_le_bytes(code[8 * k..8 * k + 8].try_into().unwrap()); eprintln!("  {:08X} {:08X}", (w >> 32) as u32, w as u32); }
                 for reg in 0..32 { if a.vf[reg] != b.vf[reg] { eprintln!("  vf{reg} {:08X?} / {:08X?}", a.vf[reg], b.vf[reg]); } }

@@ -54,6 +54,44 @@ fn is16(psm: u32) -> bool { matches!(psm, PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S)
 fn pack16(c: u32) -> u32 { (c >> 3 & 31) | (c >> 11 & 31) << 5 | (c >> 19 & 31) << 10 | (c >> 31) << 15 }
 
 impl Gs {
+    /// Bilinear filtering for context `k`, and whether that depends on RGBAQ's Q
+    fn tex_linear(&self, k: usize) -> (bool, bool) {
+        let r = &self.regs;
+        let tex1 = r[TEX1_1 + k];
+        let mag = tex1 >> 5 & 1 != 0;
+        let min = matches!(bits(tex1, 6, 3), 1 | 4 | 5);
+        if mag == min { return (mag, false); }
+        // LOD = K (LCM 1) or log2(1/Q) << L + K, from the Q in RGBAQ (the
+        // primitive's last vertex); LOD <= 0 magnifies
+        let kk = ((tex1 >> 32) as u32 & 0xFFF) as i32;
+        let kk = ((kk << 20) >> 20) as f32 / 16.0;
+        let lod = if tex1 & 1 != 0 { kk } else {
+            let q = f32::from_bits((r[RGBAQ] >> 32) as u32).abs();
+            let q = if q > 0.0 && q.is_finite() { q } else { 1.0 };
+            (1.0 / q).log2() * (1u32 << bits(tex1, 19, 2)) as f32 + kk
+        };
+        (if lod <= 0.0 { mag } else { min }, tex1 & 1 == 0)
+    }
+
+    /// The drawing settings, from the cache while no register they read has changed
+    fn ctx_now(&mut self) -> Ctx {
+        let (c, q_dep) = match self.ctx_cache {
+            Some(x) if cache_on() => x,
+            _ => {
+                let c = self.ctx();
+                let k = bits(self.prim_attr(), 9, 1) as usize;
+                let x = (c, self.tex_linear(k).1);
+                self.ctx_cache = Some(x);
+                self.ctx_gen += 1;
+                x
+            }
+        };
+        if !q_dep { return c; }
+        let k = bits(self.prim_attr(), 9, 1) as usize;
+        self.ctx_gen += 1;
+        Ctx { linear: self.tex_linear(k).0, ..c }
+    }
+
     fn ctx(&self) -> Ctx {
         let attr = self.prim_attr();
         let k = bits(attr, 9, 1) as usize;
@@ -101,23 +139,7 @@ impl Gs {
             ta0: bits(texa, 0, 8) as i32, ta1: bits(texa, 32, 8) as i32, aem: texa >> 15 & 1 != 0,
             tw: 1 << bits(tex0, 26, 4).min(10),
             th: 1 << bits(tex0, 30, 4).min(10),
-            linear: {
-                let tex1 = r[TEX1_1 + k];
-                let mag = tex1 >> 5 & 1 != 0;
-                let min = matches!(bits(tex1, 6, 3), 1 | 4 | 5);
-                if mag == min { mag } else {
-                    // LOD = K (LCM 1) or log2(1/Q) << L + K, from the Q in RGBAQ (the
-                    // primitive's last vertex); LOD <= 0 magnifies
-                    let kk = ((tex1 >> 32) as u32 & 0xFFF) as i32;
-                    let kk = ((kk << 20) >> 20) as f32 / 16.0;
-                    let lod = if tex1 & 1 != 0 { kk } else {
-                        let q = f32::from_bits((r[RGBAQ] >> 32) as u32).abs();
-                        let q = if q > 0.0 && q.is_finite() { q } else { 1.0 };
-                        (1.0 / q).log2() * (1u32 << bits(tex1, 19, 2)) as f32 + kk
-                    };
-                    if lod <= 0.0 { mag } else { min }
-                }
-            },
+            linear: self.tex_linear(k).0,
             fogcol: [bits(fog, 0, 8) as i32, bits(fog, 8, 8) as i32, bits(fog, 16, 8) as i32],
         }
     }
@@ -132,7 +154,7 @@ impl Gs {
     /// Queue a primitive with its settings. A texture reading pages the batch has drawn
     /// to flushes the batch first; one reading its own frame / Z pages is drawn alone.
     fn push(&mut self, k: Kind) {
-        let c = self.ctx();
+        let c = self.ctx_now();
         let (vs, nv) = match &k {
             Kind::Point(a) => ([*a, *a, *a], 1),
             Kind::Line(a, b) | Kind::Sprite(a, b) => ([*a, *b, *b], 2),
@@ -184,7 +206,14 @@ impl Gs {
             }
         }
         self.batch.area += area;
-        self.batch.cmds.push(Cmd { c, k, y0, y1 });
+        // (settings shared by consecutive primitives are stored once)
+        let cg = self.ctx_gen;
+        if self.batch.ctxs.is_empty() || self.batch.last_gen != cg {
+            self.batch.ctxs.push(c);
+            self.batch.last_gen = cg;
+        }
+        let ci = (self.batch.ctxs.len() - 1) as u32;
+        self.batch.cmds.push(Cmd { ci, k, y0, y1 });
         if let Some(t) = snap {
             self.batch.snap = Some(t);
             self.flush_with(0);
@@ -278,10 +307,11 @@ impl Gs {
         let nb = ((hi - lo) / BAND + 1) as usize;
         let single = n <= 1;
         let job = std::sync::Arc::new(Job {
-            cmds: batch.cmds, clut: Default::default(), pclut: self.pend.clut.clone(),
+            cmds: batch.cmds, ctxs: batch.ctxs, clut: Default::default(), pclut: self.pend.clut.clone(),
             vram: VramPtr(self.vram.as_mut_ptr()), snap: batch.snap, lo, nb, single,
             threads: if single { 1 } else { n.min(nb) },
             next: Default::default(), total: Default::default(), busy: Default::default(),
+            area: batch.area, alone: threads == 1,
         });
         dispatcher().send(Op::Draw(job.clone(), self.pend.done.clone())).expect("GS dispatcher");
         self.pend.jobs.push((self.pend.submitted, job));
@@ -292,6 +322,12 @@ impl Gs {
 }
 
 const BAND: i32 = 16;
+
+/// PS2_GS_CTX_CACHE=0: the drawing settings worked out for every primitive
+fn cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_GS_CTX_CACHE").map_or(true, |v| v != "0"))
+}
 
 /// VRAM page size (512 pages)
 const PAGE: usize = mem::VRAM_SIZE / 512;
@@ -382,6 +418,7 @@ fn dispatcher() -> &'static std::sync::mpsc::Sender<Op> {
 
 struct Job {
     cmds: Vec<Cmd>,
+    ctxs: Vec<Ctx>,
     /// the CLUT as it is when the batch's turn comes
     clut: std::sync::OnceLock<Vec<u32>>,
     pclut: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
@@ -395,6 +432,15 @@ struct Job {
     next: std::sync::atomic::AtomicUsize,
     total: std::sync::atomic::AtomicU64,
     busy: std::sync::atomic::AtomicU64,
+    /// for `batch_stats`: bounding-box area, drawn alone, 16-row bands
+    area: u64,
+    alone: bool,
+}
+
+/// PS2_GS_BSTATS=1 (debug): per batch (area, alone, bands, prims, pixels, drawing ns)
+pub fn batch_stats() -> Option<&'static std::sync::Mutex<Vec<(u64, bool, usize, usize, u64, u64)>>> {
+    static S: std::sync::OnceLock<Option<std::sync::Mutex<Vec<(u64, bool, usize, usize, u64, u64)>>>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::env::var("PS2_GS_BSTATS").is_ok().then(|| std::sync::Mutex::new(Vec::new()))).as_ref()
 }
 
 impl Job {
@@ -412,18 +458,20 @@ impl Job {
         let tex = if self.snap.is_some() { snap_buf().ptr() as *const u8 } else { self.vram.ptr() as *const u8 };
         let mut r = Raster { vram: mem, tex, clut, y0: 0, y1: 2048, pixels: 0 };
         if self.single {
-            for cmd in &self.cmds { r.draw(cmd); }
+            for cmd in &self.cmds { r.draw(&self.ctxs[cmd.ci as usize], cmd); }
         } else {
             loop {
                 let k = self.next.fetch_add(1, Relaxed);
                 if k >= self.nb { break; }
                 r.y0 = self.lo + k as i32 * BAND;
                 r.y1 = r.y0 + BAND;
-                for cmd in &self.cmds { if cmd.y1 >= r.y0 && cmd.y0 < r.y1 { r.draw(cmd); } }
+                for cmd in &self.cmds { if cmd.y1 >= r.y0 && cmd.y0 < r.y1 { r.draw(&self.ctxs[cmd.ci as usize], cmd); } }
             }
         }
         self.total.fetch_add(r.pixels, Relaxed);
-        self.busy.fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
+        let ns = t0.elapsed().as_nanos() as u64;
+        self.busy.fetch_add(ns, Relaxed);
+        if let Some(st) = batch_stats() { st.lock().unwrap().push((self.area, self.alone, self.nb, self.cmds.len(), r.pixels, ns)); }
     }
 }
 
@@ -513,11 +561,12 @@ pub fn draw_threads() -> usize {
 pub enum Kind { Point(Vertex), Line(Vertex, Vertex), Sprite(Vertex, Vertex), Tri(Vertex, Vertex, Vertex) }
 
 #[derive(Clone, Copy)]
-pub struct Cmd { c: Ctx, k: Kind, y0: i32, y1: i32 }
+/// A queued primitive: its settings (`ci` into the batch's `ctxs`), shape and rows
+pub struct Cmd { ci: u32, k: Kind, y0: i32, y1: i32 }
 
 /// The queue (not saved: it's empty between frames)
 #[derive(Default)]
-pub struct Batch { cmds: Vec<Cmd>, area: u64, written: Pages, read: Pages, targets: Vec<Target>, snap: Option<Pages> }
+pub struct Batch { cmds: Vec<Cmd>, ctxs: Vec<Ctx>, last_gen: u64, area: u64, written: Pages, read: Pages, targets: Vec<Target>, snap: Option<Pages> }
 
 /// A buffer the batch draws to
 #[derive(Clone, Copy)]
@@ -602,27 +651,26 @@ fn wrap(p: i32, size: u32, mode: u32, min: u32, max: u32) -> u32 {
 impl Raster<'_> {
     /// The primitive through a copy of the pipeline made for its frame and texture
     /// formats (the format checks then go away from the per-pixel code)
-    fn draw(&mut self, cmd: &Cmd) {
-        match cmd.c.fpsm {
-            PSMCT32 => self.draw_t::<F_32>(cmd),
-            PSMCT24 => self.draw_t::<F_24>(cmd),
-            PSMCT16 => self.draw_t::<F_16>(cmd),
-            _ => self.draw_t::<F_ANY>(cmd),
+    fn draw(&mut self, c: &Ctx, cmd: &Cmd) {
+        match c.fpsm {
+            PSMCT32 => self.draw_t::<F_32>(c, cmd),
+            PSMCT24 => self.draw_t::<F_24>(c, cmd),
+            PSMCT16 => self.draw_t::<F_16>(c, cmd),
+            _ => self.draw_t::<F_ANY>(c, cmd),
         }
     }
 
-    fn draw_t<const F: u8>(&mut self, cmd: &Cmd) {
-        if !cmd.c.tme { return self.draw_k::<F, T_NONE>(cmd); }
-        match cmd.c.tpsm {
-            PSMCT32 => self.draw_k::<F, T_32>(cmd),
-            PSMT8 => self.draw_k::<F, T_8>(cmd),
-            PSMT4 => self.draw_k::<F, T_4>(cmd),
-            _ => self.draw_k::<F, T_ANY>(cmd),
+    fn draw_t<const F: u8>(&mut self, c: &Ctx, cmd: &Cmd) {
+        if !c.tme { return self.draw_k::<F, T_NONE>(c, cmd); }
+        match c.tpsm {
+            PSMCT32 => self.draw_k::<F, T_32>(c, cmd),
+            PSMT8 => self.draw_k::<F, T_8>(c, cmd),
+            PSMT4 => self.draw_k::<F, T_4>(c, cmd),
+            _ => self.draw_k::<F, T_ANY>(c, cmd),
         }
     }
 
-    fn draw_k<const F: u8, const T: u8>(&mut self, cmd: &Cmd) {
-        let c = &cmd.c;
+    fn draw_k<const F: u8, const T: u8>(&mut self, c: &Ctx, cmd: &Cmd) {
         match &cmd.k {
             Kind::Point(v) => self.draw_point::<F, T>(c, v),
             Kind::Line(a, b) => self.draw_line::<F, T>(c, a, b),
@@ -730,8 +778,10 @@ impl Raster<'_> {
         };
         let flat = v2.rgba.map(|x| x as i32);
         let fr: [[f64; 3]; 4] = std::array::from_fn(|k| vs.map(|v| v.rgba[k] as f64));
+        let col4 = Mix4::new(&fr);
         let fz = vs.map(|v| v.z as f64);
         let (fs, ft, fq) = (vs.map(|v| v.s as f64), vs.map(|v| v.t as f64), vs.map(|v| v.q as f64));
+        let stq = Stq::new(&fs, &ft, &c);
         let (fu, fv) = (vs.map(|v| v.u as f64), vs.map(|v| v.v as f64));
         let ff = vs.map(|v| v.f as f64);
         for y in miny..=maxy {
@@ -762,14 +812,14 @@ impl Raster<'_> {
                 let z = mix(&fz).max(0.0) as u32;
                 // the Z test first: a hidden pixel needs no colour or texture
                 if let Some((dst, z)) = self.depth::<F>(&c, x, y, z) {
-                    let rgba = if c.iip { std::array::from_fn(|k| (mix(&fr[k]) + 0.5) as i32) } else { flat };
+                    let rgba = if c.iip { col4.at(l[1], l[2]) } else { flat };
                     // (only the coordinates the texture uses: UV or STQ)
                     let (u, t) = if T == T_NONE {
                         (0, 0)
                     } else if c.fst {
                         (mix(&fu) as u32 as i32, mix(&fv) as u32 as i32)
                     } else {
-                        tex_coord(&c, mix(&fs) as f32, mix(&ft) as f32, mix(&fq) as f32, 0, 0)
+                        stq.at(l[1], l[2], mix(&fq) as f32)
                     };
                     let f = if c.fge { mix(&ff) as i32 } else { 0 };
                     self.shade::<F, T>(&c, x, y, z, dst, rgba, u, t, f);
@@ -826,21 +876,14 @@ impl Raster<'_> {
         let v0 = wrap(iv, c.th, c.wmt, c.minv, c.maxv);
         // the four channels in 16-bit lanes: weights are out of 16 each way, so every
         // lane stays under 65536 (255 * 256 at most) and the lanes never carry
-        let spread = |p: u32| {
-            let p = p as u64;
-            (p & 0xFF) | (p & 0xFF00) << 8 | (p & 0xFF_0000) << 16 | (p & 0xFF00_0000) << 24
-        };
-        let a = spread(self.fetch::<T>(c, u0, v0));
-        let u1 = if fu != 0 { wrap(iu + 1, c.tw, c.wms, c.minu, c.maxu) } else { u0 };
-        let top = if fu != 0 { a * (16 - fu) + spread(self.fetch::<T>(c, u1, v0)) * fu } else { a * 16 };
-        let mix = if fv != 0 {
+        let a = self.fetch::<T>(c, u0, v0);
+        let (b, u1) = if fu != 0 { let u1 = wrap(iu + 1, c.tw, c.wms, c.minu, c.maxu); (self.fetch::<T>(c, u1, v0), u1) } else { (a, u0) };
+        let (d, e) = if fv != 0 {
             let v1 = wrap(iv + 1, c.th, c.wmt, c.minv, c.maxv);
-            let d = spread(self.fetch::<T>(c, u0, v1));
-            let bot = if fu != 0 { d * (16 - fu) + spread(self.fetch::<T>(c, u1, v1)) * fu } else { d * 16 };
-            top * (16 - fv) + bot * fv
-        } else { top * 16 };
-        let r = mix >> 8;
-        [(r & 0xFF) as i32, (r >> 16 & 0xFF) as i32, (r >> 32 & 0xFF) as i32, (r >> 48 & 0xFF) as i32]
+            let d = self.fetch::<T>(c, u0, v1);
+            (d, if fu != 0 { self.fetch::<T>(c, u1, v1) } else { d })
+        } else { (a, b) };
+        bilerp(a, b, d, e, fu as i32, fv as i32)
     }
 
     // ------------------------------------------------------------------ the pixel pipeline
@@ -946,6 +989,115 @@ impl Raster<'_> {
         if write_z && c.zte {
             mem::write(self.vram, c.zpsm, xu, yu, c.zbp, c.fbw, z);
         }
+    }
+}
+
+/// The four colour channels of a triangle, interpolated two at a time with SSE2: the same
+/// f64 operations, in the same order, as `f0 + l1 (f1 - f0) + l2 (f2 - f0)` per channel
+struct Mix4 { f0: [f64; 4], d1: [f64; 4], d2: [f64; 4] }
+
+impl Mix4 {
+    fn new(f: &[[f64; 3]; 4]) -> Self {
+        Mix4 { f0: f.map(|c| c[0]), d1: f.map(|c| c[1] - c[0]), d2: f.map(|c| c[2] - c[0]) }
+    }
+    /// (value + 0.5) truncated (the values stay within 0..=255: no saturation needed)
+    #[inline(always)]
+    fn at(&self, l1: f64, l2: f64) -> [i32; 4] {
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::*;
+            let (a, b) = (_mm_set1_pd(l1), _mm_set1_pd(l2));
+            let h = _mm_set1_pd(0.5);
+            let one = |k: usize| {
+                let f0 = _mm_loadu_pd(self.f0.as_ptr().add(k));
+                let d1 = _mm_loadu_pd(self.d1.as_ptr().add(k));
+                let d2 = _mm_loadu_pd(self.d2.as_ptr().add(k));
+                let v = _mm_add_pd(_mm_add_pd(f0, _mm_mul_pd(a, d1)), _mm_mul_pd(b, d2));
+                _mm_cvttpd_epi32(_mm_add_pd(v, h))
+            };
+            let (lo, hi) = (one(0), one(2));
+            let mut r = [0i32; 4];
+            _mm_storel_epi64(r.as_mut_ptr() as *mut __m128i, lo);
+            _mm_storel_epi64(r.as_mut_ptr().add(2) as *mut __m128i, hi);
+            r
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        std::array::from_fn(|k| (self.f0[k] + l1 * self.d1[k] + l2 * self.d2[k] + 0.5) as i32)
+    }
+}
+
+/// A triangle's S and T interpolated together with SSE2, then divided by Q: the same
+/// operations as `tex_coord(mix(s) as f32, mix(t) as f32, q)` (lanes out of i32 range
+/// take the scalar `ffloor`, which saturates)
+struct Stq { f0: [f64; 2], d1: [f64; 2], d2: [f64; 2], scale: [f32; 4], tme: bool }
+
+impl Stq {
+    fn new(s: &[f64; 3], t: &[f64; 3], c: &Ctx) -> Self {
+        Stq { f0: [s[0], t[0]], d1: [s[1] - s[0], t[1] - t[0]], d2: [s[2] - s[0], t[2] - t[0]],
+            scale: [(c.tw * 16) as f32, (c.th * 16) as f32, 1.0, 1.0], tme: c.tme }
+    }
+    #[inline(always)]
+    fn at(&self, l1: f64, l2: f64, q: f32) -> (i32, i32) {
+        if !self.tme { return (0, 0); }
+        let q = if q == 0.0 { 1.0 } else { q };
+        #[cfg(target_arch = "x86_64")]
+        unsafe {
+            use std::arch::x86_64::*;
+            let f0 = _mm_loadu_pd(self.f0.as_ptr());
+            let d1 = _mm_loadu_pd(self.d1.as_ptr());
+            let d2 = _mm_loadu_pd(self.d2.as_ptr());
+            let v = _mm_add_pd(_mm_add_pd(f0, _mm_mul_pd(_mm_set1_pd(l1), d1)), _mm_mul_pd(_mm_set1_pd(l2), d2));
+            // lanes 2-3: 0 / q * 1 (harmless)
+            let r = _mm_mul_ps(_mm_div_ps(_mm_cvtpd_ps(v), _mm_set1_ps(q)), _mm_loadu_ps(self.scale.as_ptr()));
+            let abs = _mm_andnot_ps(_mm_set1_ps(-0.0), r);
+            let ok = _mm_movemask_ps(_mm_cmplt_ps(abs, _mm_set1_ps(2147483648.0))) & 3 == 3;
+            if ok {
+                let t = _mm_cvttps_epi32(r);
+                let fix = _mm_castps_si128(_mm_cmpgt_ps(_mm_cvtepi32_ps(t), r));
+                let t = _mm_add_epi32(t, fix);
+                let mut o = [0i32; 4];
+                _mm_storeu_si128(o.as_mut_ptr() as *mut __m128i, t);
+                return (o[0], o[1]);
+            }
+            let mut o = [0f32; 4];
+            _mm_storeu_ps(o.as_mut_ptr(), r);
+            (ffloor(o[0]), ffloor(o[1]))
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let (s, t) = ((self.f0[0] + l1 * self.d1[0] + l2 * self.d2[0]) as f32, (self.f0[1] + l1 * self.d1[1] + l2 * self.d2[1]) as f32);
+            (ffloor(s / q * self.scale[0]), ffloor(t / q * self.scale[1]))
+        }
+    }
+}
+
+/// Four texels (RGBA8 words: top-left, top-right, bottom-left, bottom-right) mixed with
+/// weights out of 16: ((a (16 - fu) + b fu) (16 - fv) + (d (16 - fu) + e fu) fv) >> 8
+#[inline(always)]
+fn bilerp(a: u32, b: u32, d: u32, e: u32, fu: i32, fv: i32) -> [i32; 4] {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let z = _mm_setzero_si128();
+        let w = |p: u32| _mm_unpacklo_epi8(_mm_cvtsi32_si128(p as i32), z);
+        let (gu, hu) = (_mm_set1_epi16((16 - fu) as i16), _mm_set1_epi16(fu as i16));
+        let top = _mm_add_epi16(_mm_mullo_epi16(w(a), gu), _mm_mullo_epi16(w(b), hu));
+        let bot = _mm_add_epi16(_mm_mullo_epi16(w(d), gu), _mm_mullo_epi16(w(e), hu));
+        let m = _mm_add_epi16(_mm_mullo_epi16(top, _mm_set1_epi16((16 - fv) as i16)), _mm_mullo_epi16(bot, _mm_set1_epi16(fv as i16)));
+        let r = _mm_srli_epi16(m, 8);
+        let r = _mm_unpacklo_epi16(r, z);
+        let mut o = [0i32; 4];
+        _mm_storeu_si128(o.as_mut_ptr() as *mut __m128i, r);
+        o
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let spread = |p: u32| { let p = p as u64; (p & 0xFF) | (p & 0xFF00) << 8 | (p & 0xFF_0000) << 16 | (p & 0xFF00_0000) << 24 };
+        let (fu, fv) = (fu as u64, fv as u64);
+        let top = spread(a) * (16 - fu) + spread(b) * fu;
+        let bot = spread(d) * (16 - fu) + spread(e) * fu;
+        let r = (top * (16 - fv) + bot * fv) >> 8;
+        [(r & 0xFF) as i32, (r >> 16 & 0xFF) as i32, (r >> 32 & 0xFF) as i32, (r >> 48 & 0xFF) as i32]
     }
 }
 

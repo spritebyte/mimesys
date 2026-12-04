@@ -214,7 +214,64 @@ pub(crate) struct JitOffsets {
     pub next_due: usize, pub kick_on: usize, pub ending: usize, pub running: usize,
     pub vf: usize, pub vi: usize, pub acc: usize, pub acc_ready: usize, pub q: usize, pub i: usize,
     pub flags: usize, pub fl_head: usize, pub fl_len: usize, pub branch: usize, pub vi_hist: usize,
-    pub qp_due: usize, pub mac: usize, pub status: usize, pub clip: usize,
+    pub qp_due: usize, pub mac: usize, pub status: usize, pub clip: usize, pub q_pend: usize, pub p_pend: usize,
+}
+
+/// Upper macro ops take the settled short path (`Vu::macro_op`; PS2_VU0_MACRO_SLOW=1: off)
+fn macro_fast() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("PS2_VU0_MACRO_SLOW").is_none())
+}
+
+/// How an `Option` of a tuple lies in memory, for translated code: per 8-byte word that
+/// isn't the fields, its value when Some (to store) and a mask of its tag bytes with
+/// their values when Some and when None (to test: other bytes there are padding), and
+/// the fields' offsets. Found by looking at this build's values (`fields` makes a Some
+/// from probe numbers); None if they don't come apart that way
+#[allow(clippy::type_complexity)]
+fn opt_layout<T: Copy>(fields: impl Fn(&[u64]) -> Option<T>, widths: &[usize]) -> Option<(Vec<(usize, u64, u64, u64, u64)>, Vec<usize>)> {
+    let n = std::mem::size_of::<Option<T>>();
+    if n % 8 != 0 { return None; }
+    let bytes = |v: Option<T>| {
+        let mut m = std::mem::MaybeUninit::<Option<T>>::zeroed();
+        m.write(v);
+        // SAFETY: n bytes of an initialised (zeroed, then written) value
+        unsafe { std::slice::from_raw_parts(m.as_ptr() as *const u8, n) }.to_vec()
+    };
+    let probe: Vec<u64> = (0..widths.len() as u64).map(|k| 0x0102_0304_0506_0708u64.wrapping_add(k * 0x1010_1010_1010_1010)).collect();
+    let s = bytes(fields(&probe));
+    let offs: Option<Vec<usize>> = widths.iter().zip(&probe).map(|(&w, &p)| {
+        let pat = &p.to_le_bytes()[..w];
+        (0..=n - w).find(|&k| &s[k..k + w] == pat)
+    }).collect();
+    let offs = offs?;
+    let in_field = |k: usize| widths.iter().zip(&offs).any(|(&w, &o)| (o..o + w).contains(&k));
+    let some0 = bytes(fields(&vec![0; widths.len()]));
+    let none = bytes(None);
+    let word = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    // tag bytes: Some (both) and None differ there
+    let tagb = |k: usize| !in_field(k) && some0[k] == s[k] && some0[k] != none[k];
+    let words: Vec<(usize, u64, u64, u64, u64)> = (0..n / 8).filter(|w| !(8 * w..8 * w + 8).any(in_field)).map(|w| {
+        let o = 8 * w;
+        let mask = (0..8).fold(0u64, |m, b| if tagb(o + b) { m | 0xFF << (8 * b) } else { m });
+        (o, word(&some0, o), mask, word(&some0, o) & mask, word(&none, o) & mask)
+    }).collect();
+    // every tag byte in a whole word (stores write whole words)
+    let tags_in_words = (0..n).filter(|&k| tagb(k)).all(|k| words.iter().any(|&(o, ..)| (o..o + 8).contains(&k)));
+    let differ = words.iter().any(|&(_, _, m, ..)| m != 0);
+    (tags_in_words && differ).then_some((words, offs))
+}
+
+/// `opt_layout` of `Vu::q_pend` (at, value, D / I bits) and `Vu::p_pend` (at, value)
+#[allow(clippy::type_complexity)]
+pub(crate) fn pend_layouts() -> Option<((Vec<(usize, u64, u64, u64, u64)>, Vec<usize>), (Vec<(usize, u64, u64, u64, u64)>, Vec<usize>))> {
+    #[allow(clippy::type_complexity)]
+    static L: std::sync::OnceLock<Option<((Vec<(usize, u64, u64, u64, u64)>, Vec<usize>), (Vec<(usize, u64, u64, u64, u64)>, Vec<usize>))>> = std::sync::OnceLock::new();
+    L.get_or_init(|| {
+        let q = opt_layout(|p| Some((p[0], p[1] as u32, p[2] as u32)), &[8, 4, 4])?;
+        let p = opt_layout(|p| Some((p[0], p[1] as u32)), &[8, 4])?;
+        Some((q, p))
+    }).clone()
 }
 
 impl Vu {
@@ -401,9 +458,9 @@ impl Vu {
         }
         self.pump_kick(data, path1, u64::MAX);
         if let Some((mut v, d, p, _)) = reference {
-            // (translated code lands flags only when read: compare with all due landed)
-            v.land_flags();
-            self.land_flags();
+            // (translated code lands flags / Q / P only when read: compare with all due landed)
+            v.jit_land();
+            self.jit_land();
             let same = v.pc == self.pc && v.cycle == self.cycle && v.vf == self.vf && v.vi == self.vi && v.acc == self.acc
                 && v.q == self.q && v.p == self.p && v.mac == self.mac && v.status == self.status && v.clip == self.clip
                 && d == *data && p == *path1;
@@ -512,7 +569,8 @@ impl Vu {
             q: offset_of!(Vu, q), i: offset_of!(Vu, i), flags: offset_of!(Vu, flags) + offset_of!(FlagQ, q),
             fl_head: offset_of!(Vu, flags) + offset_of!(FlagQ, head), fl_len: offset_of!(Vu, flags) + offset_of!(FlagQ, len),
             branch: offset_of!(Vu, branch), vi_hist: offset_of!(Vu, vi_hist),
-            qp_due: offset_of!(Vu, qp_due), mac: offset_of!(Vu, mac), status: offset_of!(Vu, status), clip: offset_of!(Vu, clip) }
+            qp_due: offset_of!(Vu, qp_due), mac: offset_of!(Vu, mac), status: offset_of!(Vu, status), clip: offset_of!(Vu, clip),
+            q_pend: offset_of!(Vu, q_pend), p_pend: offset_of!(Vu, p_pend) }
     }
     pub(crate) fn jit_bvi(&self, r: usize) -> u32 { self.bvi(r) as u32 }
     pub(crate) fn jit_wait_q(&mut self) { self.wait_q(); self.recalc_due(); }
@@ -541,11 +599,15 @@ impl Vu {
     // land what's due first)
     pub(crate) fn jit_upper(&mut self, hi: u32, f: fn(&mut Vu, u32) -> Option<(Dst, [u32; 4], bool)>) {
         self.land_flags();
+        self.land_q();
+        self.land_p();
         self.up_pend = f(self, hi);
         self.recalc_due();
     }
     pub(crate) fn jit_lower(&mut self, lo: u32, f: fn(&mut Vu, u32, &mut [u8], &mut Vec<u128>), vit: u32, data: &mut [u8], path1: &mut Vec<u128>) {
         self.land_flags();
+        self.land_q();
+        self.land_p();
         let h = &mut self.vi_hist;
         (h[3], h[2], h[1]) = (h[2], h[1], h[0]);
         let r = (vit & 0xFF) as usize;
@@ -588,9 +650,32 @@ impl Vu {
 
     /// One COP2 macro instruction (CO bit set) other than VCALLMS / VCALLMSR: results
     /// and flags land at once
-    pub fn macro_op(&mut self, op: u32, data: &mut [u8]) {
+    pub fn macro_op(&mut self, op: u32, data: &mut [u8]) { self.macro_op_with(op, data, macro_fast()) }
+
+    pub(crate) fn macro_op_with(&mut self, op: u32, data: &mut [u8], fast: bool) {
         let f = op & 0x3F;
         let upper = f < 0x30 || (f >= 0x3C && ((op >> 6 & 31) << 2 | (op & 3)) < 0x30);
+        // an upper op with everything settled (as after any macro op): the result and its
+        // flags straight in (no ready times to keep: settle clears them)
+        if fast && upper && self.flags.len == 0 && self.cycle == 0 && self.q_pend.is_none() && self.p_pend.is_none() {
+            if let Some((d, v, _)) = self.upper(op & 0x01FF_FFFF) {
+                match d {
+                    Dst::Vf(r, dest) => if r != 0 { for k in 0..4 { if dest & (8 >> k) != 0 { self.vf[r][k] = v[k]; } } },
+                    Dst::Acc(dest) => for k in 0..4 { if dest & (8 >> k) != 0 { self.acc[k] = v[k]; } },
+                }
+            }
+            // (one entry at most: an FMAC's MAC + status, or CLIP's judgement)
+            if let Some(&fl) = self.flags.back() {
+                self.flags.len = 0;
+                if fl.is_clip != 0 {
+                    self.clip = (self.clip << 6 | fl.clip) & 0xFF_FFFF;
+                } else {
+                    self.mac = fl.mac;
+                    self.status = (self.status & !0xF) | fl.stat | (fl.stat << 6);
+                }
+            }
+            return;
+        }
         if upper {
             let up = self.upper(op & 0x01FF_FFFF);
             self.commit(up);
@@ -607,7 +692,7 @@ impl Vu {
     /// One upper instruction; returns where its result goes. Used by macro mode too
     /// (bits 0-24 are laid out alike).
     pub fn upper(&mut self, op: u32) -> Option<(Dst, [u32; 4], bool)> {
-        up_handler(op)(self, op)
+        up_table()[(op & 0x7FF) as usize](self, op)
     }
 
     /// An FMAC operation on the fields in `dest`, queueing its flags
@@ -748,26 +833,7 @@ impl Vu {
                         if it != 0 { self.vi[it] = self.vi[it].wrapping_sub(1); }
                         self.store(data, vi(self, it) & qmask, dest, s);
                     }
-                    0x38 => {                                                               // DIV
-                        let (v, st) = vu_div(s[fsf], self.vf[ft][ftf]);
-                        self.start_q(v, st, 7);
-                    }
-                    0x39 => {                                                               // SQRT
-                        let (v, st) = vu_sqrt(self.vf[ft][ftf]);
-                        self.start_q(v, st, 7);
-                    }
-                    0x3A if self.vf[ft][ftf] & 0x7F80_0000 == 0 => {                       // RSQRT x / 0 (PCSX2)
-                        let (x, y) = (s[fsf], self.vf[ft][ftf]);
-                        let sign = (x ^ y) & 0x8000_0000;
-                        let (v, st) = if x & 0x7F80_0000 == 0 { (sign, ST_D | ST_I) } else { (sign | 0x7F7F_FFFF, ST_D) };
-                        self.start_q(v, st, 13);
-                    }
-                    0x3A => {                                                               // RSQRT
-                        let (r, st) = vu_sqrt(self.vf[ft][ftf]);
-                        let (v, st2) = vu_div(s[fsf], r);
-                        let st = if st2 & ST_D != 0 { st | ST_D } else { st };
-                        self.start_q(v, st, 13);
-                    }
+                    0x38..=0x3A => self.qop(op),                                           // DIV SQRT RSQRT
                     0x3B => {                                                               // WAITQ
                         if let Some((at, _, _)) = self.q_pend { self.cycle = self.cycle.max(at); }
                         self.land_q();
@@ -830,6 +896,43 @@ impl Vu {
         let v = if v.is_finite() { from_f64(v).0 } else { 0x7FFF_FFFF };
         if let Some((at, _)) = self.p_pend { self.cycle = self.cycle.max(at); self.land_p(); }
         self.p_pend = Some((self.cycle + lat, v));
+    }
+
+    /// DIV / SQRT / RSQRT (lower 40h special 3B8h-3BAh)
+    fn qop(&mut self, op: u32) {
+        let ft = (op >> 16 & 31) as usize;
+        let fs = (op >> 11 & 31) as usize;
+        let fsf = (op >> 21 & 3) as usize;
+        let ftf = (op >> 23 & 3) as usize;
+        let (x, y) = (self.vf[fs][fsf], self.vf[ft][ftf]);
+        match (op >> 6 & 31) << 2 | (op & 3) {
+            0x38 => {                                                               // DIV
+                let (v, st) = vu_div(x, y);
+                self.start_q(v, st, 7);
+            }
+            0x39 => {                                                               // SQRT
+                let (v, st) = vu_sqrt(y);
+                self.start_q(v, st, 7);
+            }
+            _ if y & 0x7F80_0000 == 0 => {                                          // RSQRT x / 0 (PCSX2)
+                let sign = (x ^ y) & 0x8000_0000;
+                let (v, st) = if x & 0x7F80_0000 == 0 { (sign, ST_D | ST_I) } else { (sign | 0x7F7F_FFFF, ST_D) };
+                self.start_q(v, st, 13);
+            }
+            _ => {                                                                  // RSQRT
+                let (r, st) = vu_sqrt(y);
+                let (v, st2) = vu_div(x, r);
+                let st = if st2 & ST_D != 0 { st | ST_D } else { st };
+                self.start_q(v, st, 13);
+            }
+        }
+    }
+
+    /// `qop` from translated code (flags due first, as the lower handlers)
+    pub(crate) fn jit_qop(&mut self, op: u32) {
+        self.land_flags();
+        self.qop(op);
+        self.recalc_due();
     }
 
     fn start_q(&mut self, v: u32, st: u32, lat: u64) {
@@ -1220,6 +1323,12 @@ pub(crate) fn up_class(op: u32) -> UpClass {
     }
 }
 
+/// `up_handler` for every function / bits 6-10 (all it looks at)
+fn up_table() -> &'static [UpH; 2048] {
+    static T: std::sync::OnceLock<Box<[UpH; 2048]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| Box::new(std::array::from_fn(|k| up_handler(k as u32))))
+}
+
 fn up_handler(op: u32) -> UpH {
     // the FMAC forms come from `up_class` (the JIT's view too)
     if let UpClass::Fm(k, s, a) = up_class(op) {
@@ -1414,3 +1523,4 @@ fn lower_reads(op: u32) -> [(usize, u32); 2] {
         _ => none,
     }
 }
+

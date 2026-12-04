@@ -1084,7 +1084,7 @@ fn vif_i_bit_interrupts_and_stalls() {
     assert_eq!(h.vif1.mark, 0);
     h.ee_io_write(0x1000_3C10, 8, !0);
     assert_eq!(h.vif1.mark, 0x5678);
-    assert_eq!(h.ee_io_read(0x1000_3C00), 0);
+    assert_eq!(h.ee_io_read(0x1000_3C00), 1 << 6, "only MRK left");
     // MII: no interrupt, no stall
     h.intc_stat = 0;
     h.ee_io_write(0x1000_3C20, 1, !0);
@@ -1212,6 +1212,38 @@ fn spr_to_reads_vu0_data_memory() {
     assert_eq!(u128::from_le_bytes(spr[0x100..0x110].try_into().unwrap()), 0x1122_3344_5566_7788_99AA_BBCC_DDEE_FF00);
 }
 
+/// While the VIF can't take data (a FLUSHA wait, a stall, words waiting) its DMA channel
+/// moves nothing and doesn't end: Bully starts the next frame's texture uploads at VIF1's
+/// end interrupt
+#[test]
+fn vif1_dma_waits_while_the_vif_is_blocked() {
+    use super::dmac::{self, Dmac};
+    use super::hw::Sif;
+    let mut ram = vec![0u8; 0x10000];
+    let mut spr = vec![0u8; 0x4000];
+    let mut d = Dmac::default();
+    let mut sif = Sif::default();
+    let tag = 2u128 | 7 << 28;                       // END, 2 qw of VIF NOPs
+    ram[0x2000..0x2010].copy_from_slice(&tag.to_le_bytes());
+    d.write(0xE000, 1, u32::MAX);
+    d.write(0x9030, 0x2000, u32::MAX);
+    d.write(0x9020, 0, u32::MAX);
+    d.write(0x9000, 0x105, u32::MAX);
+    d.vif1_blocked = true;
+    d.step(&mut ram, &mut spr, &mut sif);
+    assert!(d.vif1_out.is_empty(), "nothing moved while blocked");
+    d.vif1_blocked = false;
+    d.step(&mut ram, &mut spr, &mut sif);
+    assert_eq!(d.vif1_out.len(), 8);
+    // the VIF blocks on those words: no end yet, however long
+    d.vif1_blocked = true;
+    d.end_tick(10_000);
+    assert_ne!(d.ch[dmac::VIF1].chcr & 0x100, 0);
+    d.vif1_blocked = false;
+    d.end_tick(10_000);
+    assert_eq!(d.ch[dmac::VIF1].chcr & 0x100, 0);
+}
+
 /// Persona 3 FES's title: MSKPATH3 0 then FLUSHA, then the draws that use the textures
 /// PATH3 was unmasked to send. The VIF must wait at FLUSHA until the GIF channel is done.
 #[test]
@@ -1277,6 +1309,86 @@ fn each_path3_unmask_lets_one_packet_through() {
     assert_eq!(step(&mut h), [tag, 0xB1, 0xB2]);
     assert_eq!(h.vif1.mark, 2);
     assert_eq!(h.dmac.ch[super::dmac::GIF].chcr & 0x100, 0, "the channel finished");
+}
+
+/// Bully: MSKPATH3 0, ~96 NOPs, MSKPATH3 1, FLUSHA before each object's draws; PATH3
+/// sends one texture per unmask. The tick's later SIF0-only pass must not move the GIF
+/// channel on before the VIF has masked PATH3 again (it used to send every texture at once).
+#[test]
+fn the_late_sif0_pass_leaves_path3_alone() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let mut spr = vec![0u8; 0x4000];
+    let tag = 2u128 | 1 << 15 | 2u128 << 58;
+    for (k, q) in [tag, 0xA1, 0xA2, tag, 0xB1, 0xB2].iter().enumerate() {
+        h.ram[0x1000 + 16 * k..0x1010 + 16 * k].copy_from_slice(&q.to_le_bytes());
+    }
+    h.vif_feed(true, &[0x0600_8000]);
+    h.ee_io_write(0x1000_E000, 1, !0);
+    h.ee_io_write(0x1000_A010, 0x1000, !0);
+    h.ee_io_write(0x1000_A020, 6, !0);
+    h.ee_io_write(0x1000_A000, 0x100, !0);
+    let mut words = vec![0x0600_0000];
+    words.extend([0u32; 96]);
+    words.extend([0x0600_8000, 0x1300_0000, 0x0700_0001]);
+    h.vif_feed(true, &words);
+    assert!(h.vif1.p3_packet_wait);
+    // the tick: DMA, then (SIF0 running) the late pass, then the next tick's DMA
+    h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    h.dmac.ch[dmac::SIF0].chcr |= 0x100;
+    h.dmac.step_sif0(&mut h.ram, &mut spr, &mut h.sif);
+    assert_eq!(std::mem::take(&mut h.dmac.gif_out), [tag, 0xA1, 0xA2], "one texture");
+    h.vif1_flusha_check();
+    assert_eq!(h.vif1.mark, 1);
+    assert!(h.vif1.mskpath3);
+    h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    assert!(h.dmac.gif_out.is_empty(), "masked again: the second texture waits");
+}
+
+/// Gran Turismo 3's VIF1 interrupt handler reads VIF1_CODE for flags in the NUM field of
+/// the VIFcode with the I bit (it counts them against GIF tag interrupts to pace PATH3)
+#[test]
+fn vif1_code_shows_the_interrupting_vifcode() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    h.vif_feed(true, &[0x8002_0000, 0x0700_0001]);   // NOP with I bit, NUM 2; then MARK
+    assert_eq!(h.ee_io_read(0x1000_3C00) >> 11 & 1, 1, "VIF1_STAT INT");
+    assert_eq!(h.ee_io_read(0x1000_3C80), 0x8002_0000);
+    assert_eq!(h.vif1.mark, 0, "stalled before the MARK");
+    h.ee_io_write(0x1000_3C10, 8, !0);
+    assert_eq!(h.vif1.mark, 1);
+    assert_eq!(h.ee_io_read(0x1000_3C80), 0x0700_0001);
+}
+
+/// A blocked VIF still takes what fits in its 16-qw FIFO, and the channel can end with its
+/// last data there (Spy Hunter's chains end while VIF1 sits at an I-bit stall)
+#[test]
+fn vif1_dma_fills_the_fifo_of_a_stalled_vif() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let mut spr = vec![0u8; 0x4000];
+    // NOP with the I bit (stalls), then 7 qw of NOPs: 8 qw in all, END tag
+    let tag = 8u128 | 7 << 28;
+    h.ram[0x2000..0x2010].copy_from_slice(&tag.to_le_bytes());
+    h.ram[0x2010..0x2014].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    h.ee_io_write(0x1000_E000, 1, !0);
+    h.ee_io_write(0x1000_9030, 0x2000, !0);
+    h.ee_io_write(0x1000_9020, 0, !0);
+    h.ee_io_write(0x1000_9000, 0x105, !0);
+    h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    let w = std::mem::take(&mut h.dmac.vif1_out);
+    h.vif_feed(true, &w);
+    assert!(h.vif1.fifo_room().is_some(), "stalled at the I bit");
+    let room = h.vif1.fifo_room().unwrap();
+    assert!(room > 0 && room <= 16, "room {room}");
+    assert_eq!(h.dmac.ch[super::dmac::VIF1].qwc, 0, "all 8 qw fit");
+    // a 20-qw transfer into the stalled VIF: only the FIFO's room moves
+    let tag = 20u128 | 7 << 28;
+    h.ram[0x3000..0x3010].copy_from_slice(&tag.to_le_bytes());
+    h.dmac.ch[super::dmac::VIF1].chcr = 0;
+    h.ee_io_write(0x1000_9030, 0x3000, !0);
+    h.ee_io_write(0x1000_9000, 0x105, !0);
+    h.dmac.vif1_room = room;
+    h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    assert_eq!(h.dmac.vif1_out.len() as u32, 4 * room);
+    assert_eq!(h.dmac.ch[super::dmac::VIF1].qwc, 20 - room);
 }
 
 // ---- SPU2
@@ -1480,7 +1592,7 @@ fn vif1_frame_replay() {
                 let (x, y) = ((*q as u32) & 0xFFFF, ((*q >> 32) as u32) & 0xFFFF);
                 let z = (*q >> 64) as u32;
                 let findq = findq0;
-                if findq == Some(*all + k) { println!("qw {} is from program {} (started at {:X}), TOP {:X}, +{k} in its packet", *all + k, vu.programs - p0, vu.start_pc, vu.top); }
+                if findq == Some(*all + k) { println!("qw {} is from program {} (started at {:X}), TOP {:X}, +{k} in its packet of {}; VIF code {:08X}", *all + k, vu.programs - p0, vu.start_pc, vu.top, gs.len(), vif.code_reg()); }
                 if x == 0xFFFF && y == 0xFFFF && (z == 0x8000_0000 || z == 0x7FFF_FFFF) {
                     bad += 1;
                     if bad > 40 { continue; }
@@ -1498,6 +1610,9 @@ fn vif1_frame_replay() {
             out.extend(gs.iter().flat_map(|q| q.to_le_bytes()));
             gs.clear();
         };
+        // (the recording has no FBRST writes: an I-bit stall would end the replay;
+        // VIF_MII=1 masks I-bit interrupts so it goes on)
+        if std::env::var_os("VIF_MII").is_some() { vif.err |= 1; }
         for e in ev {
             match e {
                 VifEvent::Feed(words, r, h) => {
@@ -1533,7 +1648,7 @@ fn vif1_frame_replay() {
         println!("VU host time {:.1} ms (translating included)", (vu.host_ns - h0) as f64 / 1e6);
         println!("VU cycles translated {} / interpreted {}", vu.jit_cycles, vu.interp_cycles);
     if let Some(j) = vu.jit.0.as_ref() { println!("hot blocks (pc, pairs, runs): {:X?}", j.hot(8)); }
-    if let Some(j) = vu.jit.0.as_ref() { println!("JIT: {} translated ({} stale), {} runs", j.translated, j.stale, j.runs); }
+    if let Some(j) = vu.jit.0.as_ref() { println!("JIT: {} translated ({} stale), {} runs, status flag unread: {}", j.translated, j.stale, j.runs, j.status_skipped()); }
         if _pass + 1 < passes {
             keep = std::mem::take(&mut vu.jit);
             if std::env::var("VIF_WAIT").is_ok() { if let Some(j) = keep.0.as_mut() { j.wait_idle(); } }
@@ -1805,4 +1920,85 @@ fn mtvu_finish_waits_for_the_ee() {
     assert_ne!(h.intc_stat & hw::INT_GS, 0);
     assert!(h.mt.as_ref().unwrap().ready.is_empty());
     assert!(h.mt.as_ref().unwrap().idle);
+}
+
+/// Bench (callgrind): an EE loop of VU0 macro ops (QMTC2, VMUL, VMADDx, VADD, QMFC2) as
+/// translated blocks run them. `MACRO_N` rounds (default 100 000)
+#[test]
+#[ignore]
+fn vu0_macro_bench() {
+    use crate::common::cpu::r5900::jit::Jit;
+    let n: u32 = std::env::var("MACRO_N").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let co = |dest: u32, ft: u32, fs: u32, fd: u32, f: u32| 0x4A00_0000 | dest << 21 | ft << 16 | fs << 11 | fd << 6 | f;
+    let code = [
+        0x48A0_0000 | 4 << 16 | 1 << 11,   // QMTC2 r4, vf1
+        co(15, 2, 1, 3, 0x2A),             // VMUL vf3, vf1, vf2
+        co(15, 2, 3, 4, 0x08),             // VMADDx vf4, vf3, vf2x
+        co(15, 1, 4, 5, 0x28),             // VADD vf5, vf4, vf1
+        0x4820_0000 | 5 << 16 | 5 << 11,   // QMFC2 r5, vf5
+        0x2442_FFFF,                       // ADDIU r2, r2, -1
+        0x1440_FFF9,                       // BNE r2, r0, -7
+        0,
+        0x0804_0008,                       // J 0x100020
+        0,
+    ];
+    for (k, w) in code.iter().enumerate() { h.ram[0x10_0000 + 4 * k..0x10_0004 + 4 * k].copy_from_slice(&w.to_le_bytes()); }
+    for f in 0..4 { h.vu0.vf[2][f] = 0x3F80_0000; }
+    let mut c = R5900::new();
+    c.cop0[12] |= 1 << 30 | 1 << 29;
+    c.jump(0x8010_0000);
+    c.gpr[2] = n as u128;
+    c.gpr[4] = 0x3F80_0000_3F80_0000_3F80_0000_3F80_0000;
+    let mut jit = Jit::new();
+    let t = std::time::Instant::now();
+    while c.pc != 0x8010_0020 { c.run_jit(&mut hw::EeView(&mut h), &mut jit, 256); }
+    println!("{n} rounds in {:?}; vf5.x {:08X}", t.elapsed(), h.vu0.vf[5][0]);
+}
+
+/// VU0 macro ops: the settled short path (`Vu::macro_op_with` fast) ends as the full one,
+/// over random upper / lower ops and float classes
+#[test]
+fn vu0_macro_short_path_matches() {
+    use super::vu::Vu;
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut rnd = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u32 };
+    let mut fl = |r: &mut dyn FnMut() -> u32| -> u32 {
+        let v = r();
+        match v % 8 {
+            0 => 0, 1 => v & 0x8000_0000, 2 => v | 0x7F80_0000, 3 => v & 0x807F_FFFF,
+            _ => (v & 0x807F_FFFF) | (100 + v % 56) << 23,
+        }
+    };
+    for round in 0..20_000 {
+        let mut a = Vu::new(false);
+        for r in 1..32 { for f in 0..4 { a.vf[r][f] = fl(&mut rnd); } }
+        for f in 0..4 { a.acc[f] = fl(&mut rnd); }
+        a.i = fl(&mut rnd);
+        let mut b = a.clone();
+        let (mut da, mut db) = (vec![0u8; 0x1000], vec![0u8; 0x1000]);
+        for _ in 0..6 {
+            let (dest, ft, fs, fd) = (rnd() % 16, rnd() % 32, rnd() % 32, rnd() % 32);
+            let f = match rnd() % 4 { 0 => 0x3C | rnd() % 4 | (rnd() % 0x10) << 6, _ => rnd() % 0x30 };
+            let op = 0x4A00_0000 | dest << 21 | ft << 16 | fs << 11 | fd << 6 | f;
+            a.macro_op_with(op, &mut da, true);
+            b.macro_op_with(op, &mut db, false);
+        }
+        assert!(a.vf == b.vf && a.acc == b.acc && a.mac == b.mac && a.status == b.status && a.clip == b.clip && a.q == b.q,
+            "round {round}");
+    }
+}
+
+/// VIF1_STAT.MRK is set by a MARK code and cleared by writing VIF1_MARK (Phantasy Star
+/// Universe's VIF1 interrupt handler ends the stall only when it sees MRK)
+#[test]
+fn mark_sets_vif1_stat_mrk() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    assert_eq!(h.ee_io_read(0x1000_3C00) >> 6 & 1, 0);
+    h.vif_feed(true, &[0x0700_0005, 0x9000_0000]);   // MARK 5, FLUSHE with I bit
+    let st = h.ee_io_read(0x1000_3C00);
+    assert_eq!((st >> 6 & 1, st >> 11 & 1), (1, 1), "MRK and INT");
+    assert_eq!(h.ee_io_read(0x1000_3C30), 5);
+    h.ee_io_write(0x1000_3C30, 0, !0);
+    assert_eq!(h.ee_io_read(0x1000_3C00) >> 6 & 1, 0, "writing MARK clears MRK");
 }

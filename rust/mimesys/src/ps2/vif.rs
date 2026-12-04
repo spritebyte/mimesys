@@ -74,6 +74,10 @@ pub struct Vif {
     pub top: u32,
     pub dbf: bool,
     pub mark: u32,
+    /// STAT.MRK: a MARK code ran since the EE last wrote the MARK register (not saved:
+    /// save states and recordings keep their layout)
+    #[serde(skip)]
+    pub mrk: bool,
     /// ERR (bit 0 MII: no interrupts from the I bit)
     pub err: u32,
     /// VIF1's MSKPATH3: the GIF holds PATH3 (GIF_STAT M3P)
@@ -127,10 +131,29 @@ impl Vif {
         format!("code {:08X} left {} addr {:X} buf {} | cl {} wl {} mode {} | pending {}", self.code, self.left, self.addr, self.buf.len(), self.cl, self.wl, self.mode, self.pending.len())
     }
 
+    /// The VIF can't take more data now (an interrupt stall, a FLUSHA / MSKPATH3 wait for
+    /// PATH3, or words already waiting): its DMA channel waits too
+    pub fn blocked(&self) -> bool {
+        self.stalled || self.flusha_wait || self.p3_packet_wait || !self.pending.is_empty()
+    }
+
+    /// VIF FIFO room (quadwords) while blocked: the DMA can still fill the 16-qw FIFO
+    /// (Spy Hunter: a VIF1 chain ends while the VIF sits at an I-bit stall; stopping the
+    /// DMA outright held its frames up until the interrupt handler gave up)
+    pub fn fifo_room(&self) -> Option<u32> {
+        if !self.blocked() { return None; }
+        Some((64usize.saturating_sub(self.pending.len()) / 4) as u32)
+    }
+
     /// STAT as the CPU reads it
+    /// VIFn_CODE: the last VIFcode read (games pass flags to their VIF interrupt
+    /// handler in its NUM field: Gran Turismo 3)
+    pub fn code_reg(&self) -> u32 { self.code }
+
     pub fn stat(&self) -> u32 {
         let mut s = if self.left > 0 { 1 } else { 0 };   // VPS: waiting for data
         if self.stalled { s |= 1 << 10 | 1 << 11; }     // VIS, INT
+        if self.mrk { s |= 1 << 6; }                     // MRK
         s | (self.pending.len().div_ceil(4).min(16) as u32) << 24
     }
 
@@ -141,6 +164,7 @@ impl Vif {
             self.stalled = false;
             self.flusha_wait = false;
             self.p3_packet_wait = false;
+            self.mrk = false;
             self.left = 0;
             self.buf.clear();
         }
@@ -267,13 +291,21 @@ impl Vif {
                 // unmasked with PATH3 waiting: it gets the GS for (at least) one packet
                 // before the VIF goes on
                 if self.vif1 && self.mskpath3 && !mask && cx.gif_running && !cx.gif_held { self.p3_packet_wait = true; }
+                if self.vif1 && crate::common::cpu::r5900::tl_on() {
+                    crate::common::cpu::r5900::tl(&format!("VIF1 MSKPATH3 {} (GIF running {}, held {})", mask as u8, cx.gif_running, cx.gif_held));
+                }
                 self.mskpath3 = mask;
             }
-            0x07 => self.mark = imm,
+            0x07 => { self.mark = imm; self.mrk = true; }
             0x10 | 0x11 => {}                                       // FLUSHE / FLUSH
             // FLUSHA: wait for PATH3 too (the textures a game unmasked PATH3 to send
             // must reach the GS before the draws after this)
-            0x13 => if self.vif1 && cx.gif_running && !self.mskpath3 && !cx.gif_held { self.flusha_wait = true; },
+            0x13 => if self.vif1 {
+                if cx.gif_running && !self.mskpath3 && !cx.gif_held { self.flusha_wait = true; }
+                if crate::common::cpu::r5900::tl_on() {
+                    crate::common::cpu::r5900::tl(&format!("VIF1 FLUSHA (GIF running {}, held {}, MSKPATH3 {}): {}", cx.gif_running, cx.gif_held, self.mskpath3 as u8, if self.flusha_wait { "waits" } else { "goes on" }));
+                }
+            },
             0x14 | 0x15 => self.call(Some(imm * 8), cx),            // MSCAL / MSCALF
             0x17 => self.call(None, cx),                            // MSCNT
             0x20 => self.left = 1,                                  // STMASK
@@ -315,7 +347,9 @@ impl Vif {
         if self.vif1 {
             self.top = self.tops;
             self.dbf = !self.dbf;
-            self.tops = self.base + if self.dbf { self.ofst } else { 0 };
+            // (TOPS / TOP are 10-bit registers: BASE + OFST wraps; Jak and Daxter's
+            // buffers wrap, its programs read TOP with XTOP)
+            self.tops = (self.base + if self.dbf { self.ofst } else { 0 }) & 0x3FF;
             cx.vu.top = self.top as u16;
         }
         if let Some(q) = cx.q.as_deref_mut() {

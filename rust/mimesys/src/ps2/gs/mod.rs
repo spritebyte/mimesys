@@ -195,6 +195,13 @@ pub struct Gs {
     /// the queue position of the last frame's readout
     #[serde(skip)]
     frame_mark: Option<u64>,
+    /// the drawing settings (`ctx()`) since the last register write that changes them,
+    /// and whether its filtering depends on RGBAQ's Q (then worked out per primitive)
+    #[serde(skip)]
+    pub(super) ctx_cache: Option<(draw::Ctx, bool)>,
+    /// bumped whenever the settings `ctx_now` hands out may differ from the last
+    #[serde(skip)]
+    pub(super) ctx_gen: u64,
 }
 
 impl Drop for Gs {
@@ -218,7 +225,10 @@ pub fn frame_file(state: &[u8], qs: &[u128], pregs: &[u64; 15]) -> Vec<u8> {
 }
 
 /// Play a recorded frame back: the GS after it
-pub fn replay(file: &[u8]) -> Option<Gs> {
+pub fn replay(file: &[u8]) -> Option<Gs> { replay_with(file, |_| ()).map(|r| r.0) }
+
+/// `replay`, with `before` seeing the recorded state before the frame's data
+pub fn replay_with<T>(file: &[u8], before: impl FnOnce(&Gs) -> T) -> Option<(Gs, T)> {
     if file.get(..4)? != b"GSF1" { return None; }
     let n = u64::from_le_bytes(file.get(4..12)?.try_into().ok()?) as usize;
     let cfg = bincode::config::standard().with_fixed_int_encoding();
@@ -227,6 +237,7 @@ pub fn replay(file: &[u8]) -> Option<Gs> {
     let mut at = 12 + n;
     let count = u64::from_le_bytes(file.get(at..at + 8)?.try_into().ok()?) as usize;
     at += 8;
+    let seen = before(&gs);
     let feed = std::env::var("GS_NOFEED").is_err();
     let limit = std::env::var("GS_LIMIT").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(usize::MAX);
     // GS_ZERO=blocks: clear VRAM up to that block first (to see one frame's own drawing)
@@ -240,7 +251,7 @@ pub fn replay(file: &[u8]) -> Option<Gs> {
     }
     at += 16 * count;
     for k in 0..15 { gs.pregs[k] = u64::from_le_bytes(file.get(at + 8 * k..at + 8 * k + 8)?.try_into().ok()?); }
-    Some(gs)
+    Some((gs, seen))
 }
 
 impl Gs {
@@ -250,7 +261,7 @@ impl Gs {
             regs: vec![0; 0x63], vram: vec![0; mem::VRAM_SIZE],
             queue: [Vertex::default(); 3], count: 0, fan_first: None,
             xfer: Transfer::default(), readback: Default::default(), rec: None, trace: false, gif: GifTag::default(),
-            clut: vec![0; 512], cbp: [0; 2], prims: 0, pixels: 0, batch: Default::default(), draw_ns: 0, flushes: 0, snaps: 0, draw_busy_ns: 0, syncs: 0, pend: Default::default(), up: Vec::new(), up_start: 0, shown: Default::default(), frame_mark: None,
+            clut: vec![0; 512], cbp: [0; 2], prims: 0, pixels: 0, batch: Default::default(), draw_ns: 0, flushes: 0, snaps: 0, draw_busy_ns: 0, syncs: 0, pend: Default::default(), up: Vec::new(), up_start: 0, shown: Default::default(), frame_mark: None, ctx_cache: None, ctx_gen: 0,
         }.with_reset_regs()
     }
 
@@ -383,6 +394,11 @@ impl Gs {
             println!("GS {:02X} = {v:016X}", r);
         }
         if r >= self.regs.len() { return; }
+        // (vertex data and transfers leave the drawing settings as they are)
+        if !matches!(r, RGBAQ | ST | UV | XYZF2 | XYZ2 | XYZF3 | XYZ3 | FOG | HWREG | SIGNAL | FINISH | LABEL
+            | TEXFLUSH_REG | BITBLTBUF | TRXPOS | TRXREG | TRXDIR) {
+            self.ctx_cache = None;
+        }
         match r {
             PRIM => {
                 self.regs[PRIM] = v;
@@ -499,6 +515,11 @@ impl Gs {
         self.submit_upload();
         let dir = bits(self.regs[TRXDIR], 0, 2);
         xfer_log(dir, self.regs[BITBLTBUF], self.regs[TRXPOS], self.regs[TRXREG]);
+        if crate::common::cpu::r5900::tl_on() {
+            let (bb, reg) = (self.regs[BITBLTBUF], self.regs[TRXREG]);
+            crate::common::cpu::r5900::tl(&format!("GS transfer dir {dir} DBP {:X} DBW {} PSM {:X} {}x{}",
+                bits(bb, 32, 14), bits(bb, 48, 6), bits(bb, 56, 6), bits(reg, 0, 12), bits(reg, 32, 12)));
+        }
         self.xfer = Transfer { active: false, x: 0, y: 0, pending: Vec::new() };
         self.up.clear();
         self.up_start = 0;

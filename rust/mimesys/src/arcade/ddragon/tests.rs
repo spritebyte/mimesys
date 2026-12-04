@@ -3,6 +3,7 @@ use crate::arcade::ddragon::dd_system::DdSystem;
 use crate::arcade::ddragon::dd_video::decode_for_test;
 use crate::common::cpu::m6809::M6809Bus;
 use crate::common::system::System;
+use crate::arcade::ddragon::dd_system::Variant;
 
 fn put(rom: &mut [u8], at: usize, code: &[u8]) { rom[at..at + code.len()].copy_from_slice(code); }
 
@@ -61,7 +62,7 @@ fn machine() -> DdSystem {
     regions.insert("tiles".to_string(), vec![0; 0x40000]);
     regions.insert("adpcm1".to_string(), vec![0x77; 0x10000]);
     regions.insert("adpcm2".to_string(), vec![0; 0x10000]);
-    DdSystem::new("test", regions).unwrap()
+    DdSystem::new(Variant::DoubleDragon, "test", regions).unwrap()
 }
 
 #[test]
@@ -86,12 +87,12 @@ fn interrupts_shared_ram_and_sub_cpu() {
 fn sound_latch_and_adpcm() {
     let mut m = machine();
     m.run_frame(0);
-    assert_eq!(m.board.sound.read(0x0020), 0x77, "latch reached the sound CPU");
-    assert_eq!(m.board.sound.read(0x1800) & 1, 0, "chip 0 playing");
+    assert_eq!(m.board.read(0x0020), 0x77, "latch reached the sound CPU");
+    assert_eq!(m.board.read(0x1800) & 1, 0, "chip 0 playing");
     let audio = m.drain_audio();
     assert!(audio.iter().any(|&s| s > 0.05), "ADPCM output");
     for _ in 0..20 { m.run_frame(0); }
-    assert_eq!(m.board.sound.read(0x1800) & 3, 3, "chip 0 stopped at its end address");
+    assert_eq!(m.board.read(0x1800) & 3, 3, "chip 0 stopped at its end address");
     let n = m.drain_audio().len();
     assert!((n as i64 - 20 * 2 * 44100 * 384 * 272 / 6_000_000).abs() < 40, "audio rate {n}");
 }

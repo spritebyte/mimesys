@@ -109,6 +109,8 @@ pub struct Arm7tdmi {
     /// the FIQ line (taken between instructions while CPSR.F is clear)
     #[serde(default)]
     pub fiq_line: bool,
+    #[serde(default)]
+    pub v3: bool,
 }
 
 impl Default for Arm7tdmi { fn default() -> Self { Self::new() } }
@@ -132,11 +134,15 @@ impl Arm7tdmi {
             irq_latch: true,
             v5: false,
             fiq_line: false,
+            v3: false,
         }
     }
 
     /// An ARM946E-S (ARMv5TE).
     pub fn new_v5() -> Self { Self { v5: true, ..Self::new() } }
+
+    /// An ARM60 (ARMv3, 3DO).
+    pub fn new_v3() -> Self { Self { v3: true, ..Self::new() } }
 
     /// Reset: SVC mode, IRQ/FIQ off, ARM state, execution from 0.
     pub fn reset(&mut self, bus: &mut dyn ArmBus) {
@@ -405,13 +411,13 @@ impl Arm7tdmi {
                     // handled
                 } else if bit(op, 25) {
                     self.arm_data_or_psr(bus, op);
-                } else if op & 0x0FF0_00F0 == 0x0120_0010 {
+                } else if !self.v3 && op & 0x0FF0_00F0 == 0x0120_0010 {
                     self.arm_bx(bus, op);
                 } else if op & 0x0100_00F0 == 0x0000_0090 {
-                    if bit(op, 23) { self.arm_mull(bus, op) } else { self.arm_mul(bus, op) }
+                    if !self.v3 && bit(op, 23) { self.arm_mull(bus, op) } else { self.arm_mul(bus, op) }
                 } else if op & 0x0100_00F0 == 0x0100_0090 {
                     self.arm_swp(bus, op);
-                } else if op & 0xF0 == 0xB0 || op & 0xD0 == 0xD0 {
+                } else if !self.v3 && (op & 0xF0 == 0xB0 || op & 0xD0 == 0xD0) {
                     self.arm_halfword(bus, op);
                 } else {
                     self.arm_data_or_psr(bus, op);

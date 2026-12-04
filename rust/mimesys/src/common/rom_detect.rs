@@ -29,7 +29,7 @@ pub struct Guess {
 
 const GB_LOGO: [u8; 16] = [0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D];
 
-pub const SYSTEMS: [&str; 18] = ["nes", "gb", "gbc", "gba", "nds", "sms", "gg", "md", "coleco", "pce", "a2600", "a7800", "a5200", "lynx", "snes", "mcd", "32x", "dc"];
+pub const SYSTEMS: [&str; 19] = ["nes", "gb", "gbc", "gba", "nds", "sms", "gg", "md", "coleco", "pce", "a2600", "a7800", "a5200", "lynx", "snes", "mcd", "32x", "dc", "3do",];
 
 fn count(data: &[u8], pattern: &[u8]) -> usize {
     data.windows(pattern.len()).filter(|w| *w == pattern).count()
@@ -106,6 +106,10 @@ pub fn detect(data: &[u8], path: &str) -> Vec<Guess> {
     }
     if data.len() >= 0x800 && data.starts_with(b"PS-X EXE") {
         return vec![Guess { system: "ps1", score: 100, why: "PlayStation executable (PS-EXE)".into() }];
+    }
+    // 3DO: the BIOS alone (no disc)
+    if crate::threedo::is_bios(data, &file) {
+        return vec![Guess { system: "3do", score: 100, why: "3DO BIOS (no disc)".into() }];
     }
     if crate::nes::fds::is_fds(data) {
         return vec![Guess { system: "nes", score: 100, why: "Famicom Disk System disk".into() }];

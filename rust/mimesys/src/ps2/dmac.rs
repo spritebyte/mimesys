@@ -67,6 +67,12 @@ pub(crate) fn sif1_fifo_words() -> usize {
     })
 }
 
+/// VIF1's DMA waits while the VIF is blocked (`PS2_VIF1_WAIT=0`: it doesn't, as before 0364)
+pub fn vif1_waits_for_vif() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_VIF1_WAIT").map_or(true, |v| v.trim() != "0"))
+}
+
 /// EE cycles a VIF1 quadword takes to reach its device (`PS2_DMA_END`, 0 = the
 /// transfer ends at once as before)
 fn end_cost() -> u32 {
@@ -121,12 +127,22 @@ pub struct Dmac {
     gif_eop: bool,
     #[serde(default)]
     gif_stop: bool,
+    /// VIF1 can't take data now (`Vif::blocked`, set before each step): the VIF1 channel
+    /// moves nothing and doesn't end until it can. Before, VIF1's chain ran into a backlog
+    /// and ended at once; Bully then started the next frame's PATH3 texture uploads while
+    /// the frame's last draws still waited in the VIF (at a FLUSHA): wrong textures
+    #[serde(skip)]
+    pub vif1_blocked: bool,
+    /// quadwords VIF1 may still move this step while the VIF is blocked (its 16-qw FIFO's
+    /// free room); `u32::MAX`: no limit
+    #[serde(skip, default = "no_limit")]
+    pub vif1_room: u32,
 }
 
 impl Default for Dmac {
     fn default() -> Self {
         Self { ch: Default::default(), ctrl: 0, stat: 0, pcr: 0, sqwc: 0, rbsr: 0, rbor: 0, stadr: 0,
-            enable: 0x1201, gif_out: Vec::new(), gif_src: Vec::new(), vif0_out: Vec::new(), vif1_out: Vec::new(), vif1_src: Vec::new(), done: [0; 10], mfifo_empty: false, gif_hold: false, gif_one_packet: false, gif_left: 0, gif_eop: false, gif_stop: false }
+            enable: 0x1201, gif_out: Vec::new(), gif_src: Vec::new(), vif0_out: Vec::new(), vif1_out: Vec::new(), vif1_src: Vec::new(), done: [0; 10], mfifo_empty: false, gif_hold: false, gif_one_packet: false, gif_left: 0, gif_eop: false, gif_stop: false, vif1_blocked: false, vif1_room: u32::MAX }
     }
 }
 
@@ -324,7 +340,7 @@ impl Dmac {
         let c = &mut self.ch[VIF1];
         if !c.end_wait { return; }
         c.end_in = c.end_in.saturating_sub(ee);
-        if c.end_in == 0 {
+        if c.end_in == 0 && !self.vif1_blocked {
             c.end_wait = false;
             if c.chcr & STR != 0 { self.finish(VIF1); }
         }
@@ -367,12 +383,21 @@ impl Dmac {
                 SIF0 => self.sif0(ram, spr, sif),
                 SPR_FROM => self.spr_from(ram, spr),
                 IPU_FROM | IPU_TO | SIF2 => {}
-                VIF1 if self.ch[n].chcr & 1 == 0 => {}
+                VIF1 if self.ch[n].chcr & 1 == 0 || self.vif1_blocked => {}
                 GIF if self.gif_hold && !self.gif_one_packet => {}
                 VIF1 | GIF if self.mfifo_drain() == Some(n) && self.ch[n].chcr >> 2 & 1 == 1 => self.mfifo(n, ram, spr, sif),
                 _ => self.source(n, ram, spr, sif),
             }
         }
+    }
+
+    /// Only SIF0 (new IOP data for the EE, later in the same tick). The other channels
+    /// wait for the next `step`: a GIF channel that just sent its one unmasked PATH3
+    /// packet must not go on before the VIF has had its turn to mask PATH3 again.
+    pub fn step_sif0(&mut self, ram: &mut [u8], spr: &mut [u8], sif: &mut Sif) {
+        if self.ctrl & 1 == 0 || self.enable & 0x1_0000 != 0 { return; }
+        if self.ch[SIF0].chcr & STR == 0 || self.ch[SIF0].end_wait { return; }
+        self.sif0(ram, spr, sif);
     }
 
     /// A channel reading memory (normal or source chain) into its device
@@ -390,6 +415,11 @@ impl Dmac {
             while self.ch[n].qwc > 0 {
                 // SIF1 waits while the SIF FIFO is full (the IOP's SIF1 channel drains it)
                 if n == SIF1 && sif.fifo1.len() >= sif1_fifo_words() { return; }
+                // VIF1 into a blocked VIF: only what fits in its FIFO
+                if n == VIF1 && self.vif1_room != u32::MAX {
+                    if self.vif1_room == 0 { return; }
+                    self.vif1_room -= 1;
+                }
                 let a = self.ch[n].madr;
                 let q = mem_read(ram, spr, a);
                 if (n == VIF1 || n == GIF) && crate::common::cpu::r5900::tl_on()
@@ -766,3 +796,5 @@ impl Dmac {
         }
     }
 }
+
+fn no_limit() -> u32 { u32::MAX }

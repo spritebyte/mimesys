@@ -183,6 +183,58 @@ impl Ohci {
     }
 }
 
+/// The IOP's i.LINK (IEEE 1394) controller (1F80_8400): nothing on the bus, as PCSX2's
+/// FW.cpp. Writing CTRL2 (+0x10) reports SCLK OK (bit 3) at once; PHY register reads and
+/// writes (+0x14) complete at once (a read raises the RRx interrupt when enabled). Gran
+/// Turismo 3's i.LINK driver writes 2 to CTRL2 and spins until bit 3 is set.
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Fw {
+    regs: Vec<u32>,
+    phy: [u8; 16],
+}
+
+impl Default for Fw {
+    fn default() -> Self { Self { regs: vec![0; 0x80], phy: [0; 16] } }
+}
+
+impl Fw {
+    pub const IRQ: u32 = 1 << 24;
+
+    pub fn read(&self, a: u32) -> u32 {
+        match a & 0x1FC {
+            0x00 => 0xFFC0_0001,
+            0x7C => 0x1000_0001,
+            o => self.regs[o as usize / 4],
+        }
+    }
+
+    /// Returns true when it raises the IOP's i.LINK interrupt
+    pub fn write(&mut self, a: u32, v: u32) -> bool {
+        let o = (a & 0x1FC) as usize / 4;
+        match a & 0x1FC {
+            0x08 => self.regs[o] = v & !0x80_0000,
+            0x10 => self.regs[o] = 8,                               // SCLK OK
+            0x14 => {
+                self.regs[o] = v;
+                if v & 0x4000_0000 != 0 {                           // PHY write
+                    self.phy[(v >> 8 & 0xF) as usize] = v as u8;
+                    self.regs[o] &= !0x4000_FFFF;
+                } else if v & 0x8000_0000 != 0 {                    // PHY read
+                    let r = v >> 24 & 0xF;
+                    self.regs[o] = (self.regs[o] & !0x8000_0000) | self.phy[r as usize] as u32 | r << 8;
+                    if self.regs[0x24 / 4] & 0x4000_0000 != 0 {     // RRx enabled
+                        self.regs[0x20 / 4] |= 0x4000_0000;
+                        return true;
+                    }
+                }
+            }
+            0x20 | 0x28 | 0x30 => self.regs[o] &= !v,               // interrupt status: 1 clears
+            _ => self.regs[o] = v,
+        }
+        false
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Hw {
     /// VU1's thread (mtvu.rs), started with VIF1's first words. First here: dropped (and
@@ -267,6 +319,8 @@ pub struct Hw {
     pub gif_busy: u32,
     #[serde(default)]
     pub ohci: Ohci,
+    #[serde(default)]
+    pub fw: Fw,
     /// debugging: recording VIF1 over a frame (vif1_frame.bin): the VIF1 / VU1 state at
     /// its start, then every feed (words, PATH3 running, PATH3 held) and VU1 start
     #[serde(skip)]
@@ -313,6 +367,7 @@ impl Hw {
             gif_pause: false,
             gif_busy: 0,
             ohci: Ohci::default(),
+            fw: Fw::default(),
             vif_rec: None,
             dmac: Dmac::default(),
             timers: Default::default(),
@@ -408,6 +463,8 @@ impl Hw {
             0x3C20 => self.vif1.err,
             0x3830 => self.vif0.mark,
             0x3C30 => self.vif1.mark,
+            0x3880 => self.vif0.code_reg(),
+            0x3C80 => { self.vu1_sync_for(super::mtvu::W_STAT); self.vif1.code_reg() }
             _ => {
                 self.note("EE I/O", a, None);
                 self.io[(off >> 2) as usize]
@@ -422,7 +479,17 @@ impl Hw {
         if matches!(off, 0xE010 | 0xF000 | 0xF010) { self.irq_written = true; }
         match off {
             0x0000..=0x1FFF => self.timers[(off >> 11) as usize].write(off & 0x7FF, v),
-            0x2000..=0x203F => if self.ipu.write(off, v & mask) { self.intc_stat |= INT_IPU; },
+            0x2000..=0x203F => {
+                if crate::common::cpu::r5900::tl_on() {
+                    let pc = crate::common::cpu::r5900::NOW_PC.load(std::sync::atomic::Ordering::Relaxed);
+                    let reg = match off & 0x30 { 0x00 => "CMD", 0x10 => "CTRL", 0x20 => "BP", _ => "TOP" };
+                    crate::common::cpu::r5900::tl(&format!("IPU {reg} = {:08X} (pc {pc:08X}) {}", v & mask, self.ipu.tl_state()));
+                }
+                if self.ipu.write(off, v & mask) {
+                    self.intc_stat |= INT_IPU;
+                    if crate::common::cpu::r5900::tl_on() { crate::common::cpu::r5900::tl(&format!("IPU done at once: {}", self.ipu.tl_state())); }
+                }
+            }
             0x8000..=0xEFFF => self.dmac.write(off, v, mask),
             0xF000 => self.intc_stat &= !(v & mask),
             0xF010 => self.intc_mask ^= v & mask & 0x7FFF,
@@ -437,8 +504,9 @@ impl Hw {
             0x3C10 => { self.vif1.fbrst(v); self.vif_feed(true, &[]); }
             0x3820 => self.vif0.err = v & 7,
             0x3C20 => self.vif1.err = v & 7,
-            0x3830 => self.vif0.mark = v & 0xFFFF,
-            0x3C30 => self.vif1.mark = v & 0xFFFF,
+            // (writing MARK clears STAT.MRK)
+            0x3830 => { self.vif0.mark = v & 0xFFFF; self.vif0.mrk = false; }
+            0x3C30 => { self.vif1.mark = v & 0xFFFF; self.vif1.mrk = false; }
             0xF180 => self.putc(v as u8),
             0xF200 => self.sif.mscom = v,
             0xF220 => self.sif.msflg |= v,
@@ -529,6 +597,7 @@ impl Hw {
             0x1F80_1480..=0x1F80_14AF => self.iop_timers[3 + ((a >> 4) & 3) as usize].read(a & 0xF),
             0x1F80_8200..=0x1F80_82FF => self.sio2.read(a),
             0x1F80_1600..=0x1F80_16FF => self.ohci.read(a),
+            0x1F80_8400..=0x1F80_85FF => self.fw.read(a),
             0x1F90_0000..=0x1F90_07FF => {
                 let o = a & 0x7FC;
                 self.spu2.read16(o) as u32 | (self.spu2.read16(o + 2) as u32) << 16
@@ -550,6 +619,11 @@ impl Hw {
                 // (the command / interrupt registers act on the 1 bits written)
                 let v = if (0x08..=0x14).contains(&(a & 0xFC)) { v & mask } else { (self.ohci.read(a) & !mask) | (v & mask) };
                 self.ohci.write(a, v);
+            }
+            0x1F80_8400..=0x1F80_85FF => {
+                // (interrupt status and PHY access act on the bits written)
+                let v = if matches!(a & 0x1FC, 0x14 | 0x20 | 0x28 | 0x30) { v & mask } else { (self.fw.read(a) & !mask) | (v & mask) };
+                if self.fw.write(a, v) { self.i_stat |= Fw::IRQ; }
             }
             0x1F80_1074 => self.i_mask = (self.i_mask & !mask) | (v & mask),
             0x1F80_1078 => self.i_ctrl = v & 1,
@@ -827,6 +901,7 @@ impl Hw {
             self.vif_feed(true, &[]);
         }
         if self.vif1.flusha_wait && !(running && !self.dmac.gif_hold) {
+            if crate::common::cpu::r5900::tl_on() { crate::common::cpu::r5900::tl("VIF1 FLUSHA wait over"); }
             self.vif1.flusha_wait = false;
             self.vif_feed(true, &[]);
         }
@@ -1138,7 +1213,25 @@ impl R3000Bus for IopView<'_> {
 
 #[cfg(test)]
 mod ohci_tests {
-    use super::Ohci;
+    use super::{Fw, Ohci};
+
+    /// Gran Turismo 3: writes 2 to CTRL2 and waits for SCLK OK (bit 3)
+    #[test]
+    fn ilink_reports_sclk_ok() {
+        let mut f = Fw::default();
+        assert!(!f.write(0x1F80_8410, 2));
+        assert_eq!(f.read(0x1F80_8410) & 8, 8);
+        assert_eq!(f.read(0x1F80_8400), 0xFFC0_0001);
+        // PHY write then read of register 3, RRx interrupt enabled
+        f.write(0x1F80_8414, 0x4000_0300 | 0x5A);
+        assert_eq!(f.read(0x1F80_8414) & 0x4000_FFFF, 0);
+        f.write(0x1F80_8424, 0x4000_0000);
+        assert!(f.write(0x1F80_8414, 0x8300_0000));
+        assert_eq!(f.read(0x1F80_8414) & 0x8000_FFFF, 0x35A);
+        assert_ne!(f.read(0x1F80_8420) & 0x4000_0000, 0);
+        f.write(0x1F80_8420, 0x4000_0000);
+        assert_eq!(f.read(0x1F80_8420), 0);
+    }
 
     #[test]
     fn ohci_reset_completes_at_once() {

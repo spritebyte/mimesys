@@ -45,7 +45,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0362";
+const PATCH: &str = "0393";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -422,6 +422,9 @@ impl Ps2System {
             if h.iop_timers[n].tick(n, iop, hblank) { h.i_stat |= timers::IOP_TIMER_IRQ[n]; }
         }
         lap(0, 0);
+        let room = if dmac::vif1_waits_for_vif() { h.vif1.fifo_room() } else { None };
+        h.dmac.vif1_room = room.unwrap_or(u32::MAX);
+        h.dmac.vif1_blocked = room == Some(0);
         h.dmac.end_tick(ee);
         // DMA can reach VU0's memory (and VU1's while it isn't on its own thread)
         {
@@ -440,7 +443,10 @@ impl Ps2System {
         }
         // the IPU: input from IPU_TO, a command's work, output to IPU_FROM
         if h.ipu.busy || !h.ipu.fifo_out.is_empty() || h.dmac.ch[dmac::IPU_TO].chcr & 0x100 != 0 {
-            if h.ipu.step(&mut h.dmac, &mut h.ram, &mut self.ee.scratch) { h.intc_stat |= hw::INT_IPU; }
+            if h.ipu.step(&mut h.dmac, &mut h.ram, &mut self.ee.scratch) {
+                h.intc_stat |= hw::INT_IPU;
+                if crate::common::cpu::r5900::tl_on() { crate::common::cpu::r5900::tl(&format!("IPU done: {}", h.ipu.tl_state())); }
+            }
         }
         // VIF1: its DIRECT quadwords join the GIF's (PATH2 before PATH3)
         if !h.dmac.vif0_out.is_empty() {
@@ -497,7 +503,7 @@ impl Ps2System {
             if h.iop_dma.step(&mut h.iop_ram, &mut h.sif, &mut h.sio2, &mut h.spu2) { h.i_stat |= hw::IOP_DMA; }
         }
         // a SIF0 transfer may have new data for the EE
-        if h.dmac.ch[dmac::SIF0].chcr & 0x100 != 0 { h.dmac.step(&mut h.ram, &mut self.ee.scratch, &mut h.sif); }
+        if h.dmac.ch[dmac::SIF0].chcr & 0x100 != 0 { h.dmac.step_sif0(&mut h.ram, &mut self.ee.scratch, &mut h.sif); }
         lap(4, 0);
         self.update_irqs();
         if let Some(t0) = t { self.tick_ns[5] += t0.elapsed().as_nanos() as u64; }
@@ -615,7 +621,7 @@ impl Ps2System {
                 ch(dmac::VIF1), ch(dmac::GIF), ch(dmac::SPR_FROM), d.rbor, d.rbsr);
         }
         if crate::common::cpu::r5900::tl_on() {
-            crate::dlog!("PS2:   DMA timeline (PS2_DMA_TL) since the last report, up to 1000 events:");
+            crate::dlog!("PS2:   DMA timeline (PS2_DMA_TL) since the last report (PS2_DMA_TL_N events at most, default 1000):");
             crate::common::cpu::r5900::tl_flush();
         }
         {
@@ -759,6 +765,12 @@ impl Ps2System {
             if self.jit_on { "on" } else { "off" }, self.jit.len(), self.jit.translated, self.jit.stale, self.jit.runs,
             self.jit.linked, if crate::common::cpu::r5900::jit::linking() { "" } else { ", linking off" });
         {
+            let e = self.jit.exits;
+            let back = (e[0] + e[1] + e[2] + e[3]).max(1) as f64;
+            crate::dlog!("PS2:   EE JIT back to the dispatcher {}: slice end {:.0}%, after a pure block {:.0}%, after JR / JALR {:.0}%, other {:.0}% | pure blocks entered {} | interpreted stretches {}",
+                back as u64, 100.0 * e[0] as f64 / back, 100.0 * e[1] as f64 / back, 100.0 * e[2] as f64 / back, 100.0 * e[3] as f64 / back, e[4], e[5]);
+        }
+        {
             let (top, total) = crate::common::cpu::r5900::jit::exec_top(12);
             let t: Vec<String> = top.iter().map(|(k, c)| format!("{k} {:.1}%", 100.0 * *c as f64 / total.max(1) as f64)).collect();
             crate::dlog!("PS2:   EE JIT interpreted inside blocks since the last report: {} ({:.0} k a frame): {}", total, total as f64 / 300e3, t.join(", "));
@@ -812,8 +824,9 @@ impl Ps2System {
         for (n, vu) in [(0, &h.vu0), (1, &h.vu1)] {
             if let Some(j) = vu.jit.0.as_ref() {
                 let (a, b) = (vu.jit_cycles, vu.interp_cycles);
-                crate::dlog!("PS2:   VU{n} JIT: {:.1}% of cycles translated ({} M / {} M interpreted) | {} translated, {} again, {} block runs, {} waiting, epoch {} | hot {:X?}",
-                    100.0 * a as f64 / (a + b).max(1) as f64, a / 1_000_000, b / 1_000_000, j.translated, j.stale, j.runs, j.in_flight(), j.epoch(), j.hot(4));
+                crate::dlog!("PS2:   VU{n} JIT: {:.1}% of cycles translated ({} M / {} M interpreted) | {} translated, {} again, {} block runs, {} waiting, epoch {} | status flag unread (FMACs skip it): {} | hot {:X?}",
+                    100.0 * a as f64 / (a + b).max(1) as f64, a / 1_000_000, b / 1_000_000, j.translated, j.stale, j.runs, j.in_flight(), j.epoch(),
+                    if j.status_skipped() { "yes" } else { "no" }, j.hot(4));
             }
         }
         crate::dlog!("PS2:   VIF I-bit interrupts: VIF0 {} VIF1 {} | stalled {} / {} | waiting words {} / {} | ERR {:X} / {:X}",

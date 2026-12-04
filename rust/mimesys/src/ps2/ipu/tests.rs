@@ -312,6 +312,58 @@ fn tables_build() {
     assert_eq!(t.dct1.bits, 16);
 }
 
+/// FDEC / VDEC with their bits in the FIFO finish within the write (Gran Turismo 3 polls
+/// BUSY after each of ~100 K FDECs a second)
+#[test]
+fn fdec_with_data_in_the_fifo_is_done_at_once() {
+    let mut ipu = Ipu::default();
+    ipu.fifo_write(u128::from_le_bytes([0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0, 1, 2, 3, 4, 5, 6, 7, 8]));
+    assert!(ipu.write(0x00, 0x4000_0000), "an interrupt: done");
+    assert!(!ipu.busy);
+    assert_eq!(ipu.read(0x00), 0x1234_5678);
+    assert!(ipu.write(0x00, 0x4000_0008));
+    assert_eq!(ipu.read(0x00), 0x3456_789A);
+    // past the FIFO's end: waits for more data
+    assert!(ipu.write(0x00, 0x4000_0000 | 63), "bits 71..103: still in the FIFO");
+    assert!(!ipu.write(0x00, 0x4000_0000 | 63), "bits 134..166: past it");
+    assert!(ipu.busy);
+    assert_eq!(ipu.bp, 71, "waiting from where it was");
+}
+
+/// A command short of input with IPU_TO idle has taken in the FIFO: IPU_BP shows IFC 0
+/// (Gran Turismo 3 refills IPU_TO when it sees that while BDEC is busy)
+#[test]
+fn a_starved_command_shows_an_empty_fifo() {
+    let mut ipu = Ipu::default();
+    let mut dmac = Dmac::default();
+    let (mut ram, mut spr) = (vec![0u8; 0x200_0000], vec![0u8; 0x4000]);
+    ipu.write(0x00, 100);                          // BCLR, BP 100
+    ipu.fifo_write(0x55);
+    assert_eq!(ipu.read(0x20), 100 | 1 << 16, "BP 100, IFC 0, FP 1");
+    ipu.write(0x00, 0x4000_0000);                  // FDEC: 32 bits from bit 100 of 128
+    ipu.step(&mut dmac, &mut ram, &mut spr);       // (IPU_TO idle)
+    assert!(ipu.busy);
+    assert_eq!(ipu.read(0x20) >> 8 & 0x3_000F, 0, "IFC 0, FP 0");
+    // more data: it finishes
+    ipu.fifo_write(0x66);
+    ipu.step(&mut dmac, &mut ram, &mut spr);
+    assert!(!ipu.busy);
+    assert_eq!(ipu.read(0x20), 100 | 1 << 8 | 1 << 16);
+}
+
+/// VDEC results as PCSX2 gives them (Gran Turismo 3's decoder depends on these)
+#[test]
+fn vdec_results_match_the_hardware() {
+    use super::vdec_data;
+    assert_eq!(vdec_data(1, 1, 0x0002_0011), 0x11, "I: type bits only");
+    assert_eq!(vdec_data(1, 2, 0x0001_000A), 0x8A, "P, forward motion: frame prediction");
+    assert_eq!(vdec_data(1, 2, 0x0002_0002), 0x02, "P, pattern only");
+    assert_eq!(vdec_data(1, 3, 0x0002_000C), 0x0002_008C, "B: length kept, frame prediction");
+    assert_eq!(vdec_data(2, 2, 0x0003_FFFF), 0xFFFF_FFFF, "motion code -1");
+    assert_eq!(vdec_data(2, 2, 0x0003_0001), 0x0003_0001, "motion code 1");
+    assert_eq!(vdec_data(3, 2, 0x0002_FFFF), 0xFFFF_FFFF, "dmvector -1");
+    assert_eq!(vdec_data(0, 2, 0x000B_0023), 0x000B_0023, "escape");
+}
 
 #[test]
 fn bdec_alternate_scan_field_dct() { check_bdec("x2.m2v", "x2.yuv"); }

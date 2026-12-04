@@ -169,59 +169,70 @@ pub fn xfer_bpp(psm: u32) -> u32 {
     }
 }
 
+/// Where a pixel is: the byte offset of its word / halfword / byte, or for PSMT4 its
+/// nibble offset (for `read_at` / `write_at`)
+#[inline(always)]
+pub fn addr(psm: u32, x: u32, y: u32, bp: u32, bw: u32) -> usize {
+    match psm {
+        PSMZ32 | PSMZ24 => addr32(x, y, bp, bw, true),
+        PSMCT16 => addr16(x, y, bp, bw, false, false),
+        PSMCT16S => addr16(x, y, bp, bw, true, false),
+        PSMZ16 => addr16(x, y, bp, bw, false, true),
+        PSMZ16S => addr16(x, y, bp, bw, true, true),
+        PSMT8 => addr8(x, y, bp, bw),
+        PSMT4 => addr4(x, y, bp, bw),
+        // PSMCT32 / 24, 8H / 4HL / 4HH, and undefined formats (as PSMCT32)
+        _ => addr32(x, y, bp, bw, false),
+    }
+}
+
 /// A pixel's raw value (32-bit formats: the whole word; 24: low 24 bits; 16: the halfword;
 /// 8 / 4: the index, also from the high bits of a 32-bit pixel for 8H / 4HL / 4HH)
 #[inline(always)]
-pub fn read(m: &[u8], psm: u32, x: u32, y: u32, bp: u32, bw: u32) -> u32 {
+pub fn read(m: &[u8], psm: u32, x: u32, y: u32, bp: u32, bw: u32) -> u32 { read_at(m, psm, addr(psm, x, y, bp, bw)) }
+
+/// `read` at an `addr`
+#[inline(always)]
+pub fn read_at(m: &[u8], psm: u32, a: usize) -> u32 {
     match psm {
-        PSMCT32 => rd32(m, addr32(x, y, bp, bw, false)),
-        PSMZ32 => rd32(m, addr32(x, y, bp, bw, true)),
-        PSMCT24 => rd32(m, addr32(x, y, bp, bw, false)) & 0xFF_FFFF,
-        PSMZ24 => rd32(m, addr32(x, y, bp, bw, true)) & 0xFF_FFFF,
-        PSMCT16 => rd16(m, addr16(x, y, bp, bw, false, false)),
-        PSMCT16S => rd16(m, addr16(x, y, bp, bw, true, false)),
-        PSMZ16 => rd16(m, addr16(x, y, bp, bw, false, true)),
-        PSMZ16S => rd16(m, addr16(x, y, bp, bw, true, true)),
-        PSMT8 => m[addr8(x, y, bp, bw)] as u32,
-        PSMT4 => { let n = addr4(x, y, bp, bw); (m[n >> 1] >> ((n & 1) * 4) & 15) as u32 }
-        PSMT8H => rd32(m, addr32(x, y, bp, bw, false)) >> 24,
-        PSMT4HL => rd32(m, addr32(x, y, bp, bw, false)) >> 24 & 15,
-        PSMT4HH => rd32(m, addr32(x, y, bp, bw, false)) >> 28,
-        _ => rd32(m, addr32(x, y, bp, bw, false)),
+        PSMCT24 | PSMZ24 => rd32(m, a) & 0xFF_FFFF,
+        PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S => rd16(m, a),
+        PSMT8 => m[a] as u32,
+        PSMT4 => (m[a >> 1] >> ((a & 1) * 4) & 15) as u32,
+        PSMT8H => rd32(m, a) >> 24,
+        PSMT4HL => rd32(m, a) >> 24 & 15,
+        PSMT4HH => rd32(m, a) >> 28,
+        _ => rd32(m, a),
     }
 }
 
 /// Store a pixel's raw value (the other bits of a shared word are kept)
 #[inline(always)]
-pub fn write(m: &mut [u8], psm: u32, x: u32, y: u32, bp: u32, bw: u32, v: u32) {
+pub fn write(m: &mut [u8], psm: u32, x: u32, y: u32, bp: u32, bw: u32, v: u32) { write_at(m, psm, addr(psm, x, y, bp, bw), v) }
+
+/// `write` at an `addr`
+#[inline(always)]
+pub fn write_at(m: &mut [u8], psm: u32, a: usize, v: u32) {
     match psm {
-        PSMCT32 => wr32(m, addr32(x, y, bp, bw, false), v),
-        PSMZ32 => wr32(m, addr32(x, y, bp, bw, true), v),
         PSMCT24 | PSMZ24 => {
-            let o = addr32(x, y, bp, bw, psm == PSMZ24);
-            let old = rd32(m, o);
-            wr32(m, o, (old & 0xFF00_0000) | (v & 0xFF_FFFF));
+            let old = rd32(m, a);
+            wr32(m, a, (old & 0xFF00_0000) | (v & 0xFF_FFFF));
         }
-        PSMCT16 => wr16(m, addr16(x, y, bp, bw, false, false), v),
-        PSMCT16S => wr16(m, addr16(x, y, bp, bw, true, false), v),
-        PSMZ16 => wr16(m, addr16(x, y, bp, bw, false, true), v),
-        PSMZ16S => wr16(m, addr16(x, y, bp, bw, true, true), v),
-        PSMT8 => m[addr8(x, y, bp, bw)] = v as u8,
+        PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S => wr16(m, a, v),
+        PSMT8 => m[a] = v as u8,
         PSMT4 => {
-            let n = addr4(x, y, bp, bw);
-            let sh = (n & 1) * 4;
-            m[n >> 1] = (m[n >> 1] & !(15 << sh)) | ((v as u8 & 15) << sh);
+            let sh = (a & 1) * 4;
+            m[a >> 1] = (m[a >> 1] & !(15 << sh)) | ((v as u8 & 15) << sh);
         }
         PSMT8H | PSMT4HL | PSMT4HH => {
-            let o = addr32(x, y, bp, bw, false);
-            let old = rd32(m, o);
+            let old = rd32(m, a);
             let new = match psm {
                 PSMT8H => (old & 0x00FF_FFFF) | (v & 0xFF) << 24,
                 PSMT4HL => (old & 0xF0FF_FFFF) | (v & 15) << 24,
                 _ => (old & 0x0FFF_FFFF) | (v & 15) << 28,
             };
-            wr32(m, o, new);
+            wr32(m, a, new);
         }
-        _ => wr32(m, addr32(x, y, bp, bw, false), v),
+        _ => wr32(m, a, v),
     }
 }

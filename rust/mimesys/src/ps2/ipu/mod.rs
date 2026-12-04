@@ -215,6 +215,13 @@ pub struct Ipu {
     pub counts: [u64; 10],
     #[serde(skip)]
     pub errors: u64,
+    /// the running command wants more input than the FIFO and IPU_TO have: on the
+    /// hardware it has taken in the FIFO's quadwords, so IPU_BP / IPU_CTRL show IFC 0
+    #[serde(default)]
+    starved: bool,
+    /// the input FIFO's size when the command starved (no retry until it changes)
+    #[serde(skip)]
+    starved_len: usize,
 }
 
 impl Default for Ipu {
@@ -222,7 +229,7 @@ impl Default for Ipu {
         Self {
             ctrl: 0, busy: false, cmd: 0, data: 0, last: u32::MAX, cbp: 0, iq: vec![16; 64], niq: vec![16; 64],
             vq: vec![0; 16], th0: 0, th1: 0, dc: [128; 3], idec_mbs: 0, idec_qsc: 0, fifo_in: VecDeque::new(), bp: 0,
-            fifo_out: VecDeque::new(), counts: [0; 10], errors: 0,
+            fifo_out: VecDeque::new(), counts: [0; 10], errors: 0, starved: false, starved_len: 0,
         }
     }
 }
@@ -240,6 +247,8 @@ impl Ipu {
 
     /// Input FIFO state: (BP, IFC, FP) as IPU_BP shows it
     fn fifo_state(&self) -> (u32, u32, u32) {
+        // Gran Turismo 3 polls IFC while a BDEC runs and refills IPU_TO at 0
+        if self.busy && self.starved { return (self.bp, 0, 0); }
         let mut ifc = (self.fifo_in.len() as u32).min(8);
         let mut fp = 0;
         if self.bp != 0 && ifc != 0 { fp = 1; ifc -= 1; }
@@ -295,8 +304,20 @@ impl Ipu {
                     _ => {
                         self.cmd = v;
                         self.busy = true;
+                        self.starved = false;
                         self.idec_mbs = 0;
                         self.idec_qsc = v >> 16 & 0x1F;
+                        // FDEC / VDEC take a few cycles on the hardware: done at once when
+                        // the input FIFO holds the bits (else on the next step, which can
+                        // pull from IPU_TO). Gran Turismo 3's decoder issues ~100 K FDECs a
+                        // second and polls BUSY after each; a step per command made its
+                        // opening movie crawl (a picture every few seconds).
+                        if (c == FDEC || c == VDEC) && immediate() {
+                            let mut none = || None;
+                            if self.run(&mut none) { self.busy = false; return true; }
+                            // (IPU_TO may still have the bits: the step pulls them)
+                            self.starved = false;
+                        }
                         false
                     }
                 }
@@ -324,6 +345,12 @@ impl Ipu {
 
     pub fn fifo_in_len(&self) -> usize { self.fifo_in.len() }
 
+    /// Debugging (timeline): the last command, its result, IPU_CTRL, BP and FIFO fill
+    pub fn tl_state(&self) -> String {
+        format!("[cmd {:08X} busy {} data {:08X} ctrl {:08X} bp {} in {} out {}]", self.cmd, self.busy as u8, self.data,
+            self.ctrl, self.bp, self.fifo_in.len(), self.fifo_out.len())
+    }
+
     /// The CPU writing the input FIFO (1000_7010)
     pub fn fifo_write(&mut self, q: u128) { self.fifo_in.push_back(q); }
 
@@ -340,7 +367,10 @@ impl Ipu {
             }
         }
         let mut done = false;
-        if self.busy {
+        // a starved command waits for new input (decoding it again every step cost
+        // Gran Turismo 3 ~30 ms a frame while its decoder waited)
+        let waiting = self.starved && self.fifo_in.len() == self.starved_len && self.fifo_in.len() < 8;
+        if self.busy && !waiting {
             let mut pull = || dmac.ipu_to_pull(ram, spr);
             done = self.run(&mut pull);
             if done { self.busy = false; }
@@ -384,14 +414,18 @@ impl Ipu {
                     VDEC => {
                         b.skip(fb)?;
                         let t = tables();
-                        let table = match v >> 26 & 3 {
+                        let kind = v >> 26 & 3;
+                        let pct = ((self.ctrl >> 24 & 7).max(1)).min(3);
+                        let table = match kind {
                             0 => &t.mbai,
-                            1 => &t.mbtype[(((self.ctrl >> 24 & 7).max(1)) - 1).min(2) as usize],
+                            1 => &t.mbtype[pct as usize - 1],
                             2 => &t.motion,
                             _ => &t.dmv,
                         };
-                        match b.vlc(table) {
-                            Ok((_, val)) => self.data = val as u32,
+                        // macroblock stuffing is MPEG-1 only
+                        let stuffing = kind == 0 && !mode.mpeg1 && b.ensure(11) && b.raw(11) == 0xF;
+                        match if stuffing { Err(Stop::Error) } else { b.vlc(table) } {
+                            Ok((_, val)) => self.data = vdec_data(kind, pct, val as u32),
                             Err(Stop::Error) => { self.data = 0; }
                             Err(e) => return Err(e),
                         }
@@ -452,9 +486,12 @@ impl Ipu {
             None => {
                 // not enough data: try again from the start later
                 self.bp = start;
+                self.starved = true;
+                self.starved_len = self.fifo_in.len();
                 false
             }
             Some((r, pos)) => {
+                self.starved = false;
                 if r == Err(Stop::Error) { self.ctrl |= CTRL_ECD; self.errors += 1; }
                 self.commit(pos);
                 self.fifo_out.extend(out);
@@ -581,6 +618,36 @@ impl Ipu {
 
 /// Eight zero bits next mean a start code follows: skip to it (byte-aligned, past zero
 /// bytes); true when 00 00 01 is there
+/// FDEC / VDEC finish at once when their bits are in the FIFO (`PS2_IPU_NOW=0`: on the
+/// next step as before)
+fn immediate() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("PS2_IPU_NOW").map_or(true, |v| v != "0"))
+}
+
+/// VDEC's result as the hardware (and PCSX2) give it, from a table entry
+/// `(length << 16) | value`:
+/// - macroblock types: I and P pictures give the type bits alone, B pictures keep the
+///   code length; frame prediction (motion type 2, bit 7) is set on P types with forward
+///   motion and on every B type;
+/// - motion codes and dmvectors: negative values are sign-extended over the length.
+/// Gran Turismo 3's own MPEG decoder reads these; with the length on P types and no
+/// motion type its opening movie lost sync after the first picture.
+fn vdec_data(kind: u32, pct: u32, e: u32) -> u32 {
+    match kind {
+        1 => {
+            let modes = e & 0xFFFF;
+            match pct {
+                1 => modes,
+                2 => if modes & 8 != 0 { modes | 0x80 } else { modes },
+                _ => e | 0x80,
+            }
+        }
+        2 | 3 => (e & 0xFFFF) as u16 as i16 as i32 as u32 | (e & 0xFFFF_0000),
+        _ => e,
+    }
+}
+
 fn start_code_after(b: &mut Bits) -> bool {
     if !(b.ensure(8) && b.raw(8) == 0) { return false; }
     b.align();

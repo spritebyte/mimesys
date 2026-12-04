@@ -50,7 +50,10 @@ pub struct Ctx {
     cpu: *mut R5900,
     bus: *mut u8,
     ram: *mut u8,
-    map: *const u32,
+    /// host address of each virtual page loads / stores can use directly (0: not RAM /
+    /// scratchpad, unmapped, or not writable): see `Jit::fill_pages`
+    rd: *const usize,
+    wr: *const usize,
     sp: *mut u8,
     ram_len: u64,
     /// added to by each block: the cycles it took
@@ -65,6 +68,8 @@ pub struct Ctx {
     hops: u32,
     /// the last block run (its index), for filling its link cell
     last: u32,
+    /// set by every block that isn't pure: the run wasn't only pure blocks
+    impure: u32,
     /// SQC2: the VU0 register read
     q: [u64; 2],
 }
@@ -86,6 +91,13 @@ struct Link {
 static ROM_GEN: u32 = 0;
 
 /// PS2_EE_COP1=0: COP1 instructions through the interpreter (debugging)
+/// COP2 moves / VU0 macro ops through `h_cop2` (no interpreter decode; `PS2_EE_COP2=0`:
+/// through the interpreter)
+fn cop2_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("PS2_EE_COP2").is_ok_and(|v| v == "0"))
+}
+
 fn cop1_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var("PS2_EE_COP1").is_ok_and(|v| v == "0"))
@@ -97,8 +109,65 @@ fn mmi_off() -> bool {
     *OFF.get_or_init(|| std::env::var("PS2_EE_MMI").is_ok_and(|v| v == "0"))
 }
 
+/// GPRs kept in host registers within a block (`PS2_EE_REGCACHE=1`; off by default: GTA3
+/// ran slower with it in 0386 — short blocks, and Cranelift spills them around calls)
+fn regcache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_REGCACHE").is_ok_and(|v| v == "1"))
+}
+
+/// The GPRs a block's translated code may read or write (`used`) and write (`written`),
+/// as masks (supersets; never $0). Instructions the interpreter runs see memory, which
+/// is brought up to date around each call.
+fn block_regs(ins: &[u32]) -> (u32, u32) {
+    let (mut used, mut written, mut twice) = (0u32, 0u32, 0u32);
+    for &i in ins {
+        // (the interpreter's instructions work on memory)
+        if matches!(kind(i), K::Exec | K::End) && i >> 26 != 0x11 && i >> 26 != 0x1C { continue; }
+        let (rs, rt, rd) = (1u32 << (i >> 21 & 31), 1u32 << (i >> 16 & 31), 1u32 << (i >> 11 & 31));
+        let (u, w) = match i >> 26 {
+            0x00 | 0x1C => (rs | rt | rd, rd),
+            0x01 => (rs, 1 << 31),
+            0x02 => (0, 0),
+            0x03 => (1 << 31, 1 << 31),
+            0x04..=0x07 | 0x14..=0x17 => (rs | rt, 0),
+            0x11 => (rt, rt),
+            0x12 | 0x13 => (0, 0),
+            // stores (and CACHE / PREF)
+            0x1F | 0x28..=0x2F | 0x33 | 0x38..=0x3F => (rs | rt, 0),
+            // LWC1 / LQC2: rt isn't a GPR
+            0x31 | 0x36 => (rs, 0),
+            _ => (rs | rt, rt),
+        };
+        let m = u | w;
+        twice |= used & m;
+        used |= m;
+        written |= w;
+    }
+    // a register used once gains nothing from a load at entry / store at exit
+    (twice & !1, written & twice & !1)
+}
+
+/// The block at `va` ends with a branch back to its start
+fn loops_to(va: u32, ins: &[u32]) -> bool {
+    let Some(k) = ins.iter().position(|&i| kind(i) == K::Branch) else { return false };
+    let (i, pc) = (ins[k], va.wrapping_add(4 * k as u32));
+    let to = match i >> 26 {
+        0x00 => return false,
+        0x02 | 0x03 => (pc.wrapping_add(4) & 0xF000_0000) | (i & 0x03FF_FFFF) << 2,
+        _ => pc.wrapping_add(4).wrapping_add(((i as i16 as i32) << 2) as u32),
+    };
+    to == va
+}
+
 /// Linking is on (not PS2_EE_LINK=0)
 pub fn linking() -> bool { link_on() }
+
+/// Links from a pure block forward to another (`PS2_EE_LINK_PURE=0`: never to a pure block)
+fn link_pure_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_LINK_PURE").map_or(true, |v| v != "0"))
+}
 
 fn link_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -158,6 +227,8 @@ struct Block {
     /// only ALU instructions, branches and ordinary loads: run again with the same
     /// registers (and the hardware still, as it is within a slice) it does the same
     pure: bool,
+    /// where it starts
+    va: u32,
 }
 
 pub struct Jit {
@@ -173,6 +244,12 @@ pub struct Jit {
     pub hot: u32,
     tlb: u32,
     mem: Option<JitMem>,
+    /// the host page tables (`Ctx::rd` / `wr`), what they were filled for (memory, TLB
+    /// generation, scratchpad) and the page ranges filled
+    rd: Vec<usize>,
+    wr: Vec<usize>,
+    pages_for: Option<(JitMem, u32, usize)>,
+    filled: Vec<(u32, u32)>,
     compiled: usize,
     names: u64,
     /// stats: blocks run, translated, thrown away for changed code
@@ -183,6 +260,9 @@ pub struct Jit {
     pub stale: u64,
     /// cycles skipped in polling loops (taken by the system's speed report)
     pub idle: u64,
+    /// stats: why runs came back to the dispatcher (slice end, the last block was pure,
+    /// it ended in JR / JALR, other) and pure blocks entered / interpreter steps
+    pub exits: [u64; 6],
     /// the polling loop the last run ended in (pc, registers): the next run skips its
     /// wait after one round that changes nothing
     poll: Option<(u32, [u128; 32], u128, u128)>,
@@ -263,6 +343,16 @@ pub fn exec_top(n: usize) -> (Vec<(String, u64)>, u64) {
         _ => format!("COP2 rs {:02X}", k - 416),
     };
     (v.into_iter().map(|(k, c)| (name(k), c)).collect(), total)
+}
+
+/// A COP2 instruction straight to the bus (QMFC2 / CFC2 / QMTC2 / CTC2 / macro ops; COP2
+/// usable already checked): its cycles
+unsafe extern "C" fn h_cop2<B: EeBus>(c: *mut Ctx, op: u32) -> u32 {
+    unsafe {
+        let cpu = &mut *(*c).cpu;
+        let bus = &mut *((*c).bus as *mut B);
+        1 + bus.cop2_op(op, &mut cpu.gpr)
+    }
 }
 
 /// LQC2: VU0 register `reg` = (lo, hi)
@@ -378,7 +468,8 @@ impl Jit {
             module: None, fctx: FunctionBuilderContext::new(),
             slots: vec![(NONE, NONE); SLOTS], index: HashMap::new(), blocks: Vec::new(),
             cold: HashMap::new(), hot: 16, tlb: 0, mem: None, compiled: 0, names: 0,
-            runs: 0, linked: 0, translated: 0, stale: 0, idle: 0, poll: None,
+            rd: Vec::new(), wr: Vec::new(), pages_for: None, filled: Vec::new(),
+            runs: 0, linked: 0, translated: 0, stale: 0, idle: 0, exits: [0; 6], poll: None,
         }
     }
 
@@ -395,6 +486,42 @@ impl Jit {
     }
 
     pub fn len(&self) -> usize { self.index.len() }
+
+    /// The host page tables for `cpu`'s TLB and `mem` (unless already so): RAM through
+    /// KSEG0 / KSEG1, and the TLB's valid pages of RAM or the scratchpad (writable when
+    /// dirty)
+    fn fill_pages(&mut self, cpu: &mut R5900, mem: JitMem) {
+        let key = (mem, cpu.tlb_gen, cpu.scratch.as_ptr() as usize);
+        if self.pages_for == Some(key) { return; }
+        self.pages_for = Some(key);
+        if self.rd.len() != 1 << 20 { self.rd = vec![0; 1 << 20]; self.wr = vec![0; 1 << 20]; self.filled.clear(); }
+        for &(a, b) in &self.filled { self.rd[a as usize..b as usize].fill(0); self.wr[a as usize..b as usize].fill(0); }
+        self.filled.clear();
+        let n = (mem.ram_len >> 12).min(0x2_0000) as u32;
+        for seg in [0x8_0000u32, 0xA_0000] {
+            for p in 0..n {
+                let h = mem.ram as usize + ((p as usize) << 12);
+                self.rd[(seg + p) as usize] = h;
+                self.wr[(seg + p) as usize] = h;
+            }
+            self.filled.push((seg, seg + n));
+        }
+        if cpu.map.len() == 1 << 20 {
+            let sp = cpu.scratch.as_mut_ptr() as usize;
+            for &(a, b) in &cpu.mapped {
+                for v in a..b {
+                    let e = cpu.map[v as usize];
+                    if e & (PG_MAPPED | PG_VALID) != PG_MAPPED | PG_VALID { continue; }
+                    let pa = (e & 0xFFFF_F000) as usize;
+                    let h = if e & PG_SCRATCH != 0 { sp + (e & 0x3000) as usize }
+                        else if pa + 0x1000 <= mem.ram_len { mem.ram as usize + pa } else { continue };
+                    self.rd[v as usize] = h;
+                    if e & PG_DIRTY != 0 { self.wr[v as usize] = h; }
+                }
+                self.filled.push((a, b));
+            }
+        }
+    }
 
     fn module(&mut self) -> &mut JITModule {
         if self.module.is_none() {
@@ -447,12 +574,19 @@ impl Jit {
         Some((b.f?, b.words[0], b.pure, idx))
     }
 
-    /// Block `from` just ended at `pc` and block `to` (not pure) starts there: point `from`'s link
-    /// cell for `pc` at it (not a pure block: polling loops go through the dispatcher)
+    /// Block `from` just ended at `pc` and block `to` starts there: point `from`'s link cell
+    /// for `pc` at it. Not from a pure block back to a pure block at or before it
+    /// (`link_pure_on`; before 0384 never to a pure block): a polling loop still comes back
+    /// to the dispatcher at its backward jump, and blocks that aren't pure mark the run
+    /// (`Ctx::impure`) so the loop check starts over
     #[inline]
     fn link(&mut self, from: u32, pc: u32, to: u32) {
         let Some(t) = self.blocks.get(to as usize) else { return };
-        let (Some(f), false) = (t.f, t.pure) else { return };
+        let Some(f) = t.f else { return };
+        if t.pure {
+            let Some(b) = self.blocks.get(from as usize) else { return };
+            if !link_pure_on() || (b.pure && t.va <= b.va) { return; }
+        }
         let genp: *const u32 = if t.check { PAGE_GEN[t.page as usize & (PAGES - 1)].as_ptr() } else { &ROM_GEN };
         let pgen = t.pgen;
         let Some(b) = self.blocks.get_mut(from as usize) else { return };
@@ -487,7 +621,7 @@ impl Jit {
 
     /// Translate the code at `va` as block number `idx`
     fn translate<B: EeBus>(&mut self, cpu: &R5900, va: u32, idx: u32) -> Block {
-        let none = Block { f: None, page: 0, pgen: 0, src: std::ptr::null(), words: Box::new([]), check: false, pure: false, links: no_links(), dynx: false };
+        let none = Block { f: None, page: 0, pgen: 0, src: std::ptr::null(), words: Box::new([]), check: false, pure: false, links: no_links(), dynx: false, va };
         let Some((src, avail)) = self.code(cpu, va) else { return none };
         let check = self.mem.is_some_and(|m| (src as usize).wrapping_sub(m.ram as usize) < m.ram_len);
         // watch the page for writes from now on, before reading the code
@@ -514,7 +648,7 @@ impl Jit {
             }
         }
         let words: Box<[u32]> = ins.clone().into_boxed_slice();
-        if ins.is_empty() { return Block { f: None, page, pgen, src, words, check, pure: false, links: no_links(), dynx: false }; }
+        if ins.is_empty() { return Block { f: None, page, pgen, src, words, check, pure: false, links: no_links(), dynx: false, va }; }
         let pure = ins.iter().all(|&w| match kind(w) {
             // (not BC1x: it reads FCR31)
             K::Branch => w >> 26 != 0x11,
@@ -527,14 +661,14 @@ impl Jit {
         self.translated += 1;
         self.compiled += 1;
         let mut links = no_links();
-        let (f, targets, dynx) = self.emit::<B>(va, &ins, &links, idx, poll);
+        let (f, targets, dynx) = self.emit::<B>(va, &ins, &links, idx, poll, pure);
         for (k, t) in targets.into_iter().enumerate() { links[k].pc = t; }
-        Block { f: Some(f), page, pgen, src, words, check, pure, links, dynx }
+        Block { f: Some(f), page, pgen, src, words, check, pure, links, dynx, va }
     }
 
     /// The host code for `ins` at `va` (block `idx`, link cells `links`), and the fixed
     /// exits in link cell order
-    fn emit<B: EeBus>(&mut self, va: u32, ins: &[u32], links: &[Link; CELLS], idx: u32, poll: bool) -> (BlockFn, Vec<u32>, bool) {
+    fn emit<B: EeBus>(&mut self, va: u32, ins: &[u32], links: &[Link; CELLS], idx: u32, poll: bool, pure: bool) -> (BlockFn, Vec<u32>, bool) {
         self.names += 1;
         let name = format!("ee{}", self.names);
         let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
@@ -557,15 +691,32 @@ impl Jit {
             let c = b.block_params(entry)[0];
             let fl = MemFlagsData::trusted();
             let cpu = b.ins().load(ptr, fl, c, ctx_off(std::mem::offset_of!(Ctx, cpu)));
+            if !pure {
+                let one = b.ins().iconst(types::I32, 1);
+                b.ins().store(fl, one, c, ctx_off(std::mem::offset_of!(Ctx, impure)));
+            }
             let cyc = b.declare_var(types::I32);
             let z = b.ins().iconst(types::I32, 0);
             b.def_var(cyc, z);
+            let (used, written) = if regcache_on() { block_regs(ins) } else { (0, 0) };
+            let mut rv = [None; 32];
+            for r in 1..32 {
+                if used >> r & 1 != 0 {
+                    let v = b.declare_var(types::I64);
+                    let x = b.ins().load(types::I64, fl, cpu, off_gpr(r));
+                    b.def_var(v, x);
+                    rv[r as usize] = Some(v);
+                }
+            }
             let head = b.create_block();
             b.ins().jump(head, &[]);
             b.switch_to_block(head);
             let mut e = Em { b: &mut b, ptr, fl, ctx: c, cpu, cyc, n: 0, exec: h_exec::<B> as *const () as usize, cc, sig: None, start: va, head,
                 links: links.as_ptr() as usize, targets: Vec::new(), idx, poll, dynx: false,
-                vfw: h_vf_write::<B> as *const () as usize, vfr: h_vf_read::<B> as *const () as usize, cu1: false };
+                vfw: h_vf_write::<B> as *const () as usize, vfr: h_vf_read::<B> as *const () as usize, cu1: false, rv,
+                c2: h_cop2::<B> as *const () as usize, cu2: false,
+                // a block that goes round inside starts a round with any of them changed
+                dirty: if loops_to(va, ins) && !poll { written & used } else { 0 } };
             e.block(va, ins);
             targets = std::mem::take(&mut e.targets);
             dynx = e.dynx;
@@ -577,6 +728,10 @@ impl Jit {
         module.clear_context(&mut ctx);
         module.finalize_definitions().expect("finalize block");
         let code = module.get_finalized_function(id);
+        if let Ok(d) = std::env::var("EE_JIT_DUMP") {
+            let b = unsafe { std::slice::from_raw_parts(code, size) };
+            let _ = std::fs::write(format!("{d}_{va:08x}.bin"), b);
+        }
         crate::common::perf_map::note(code, size, format_args!("ee_{va:08x}"));
         self.fctx = fctx;
         (unsafe { std::mem::transmute::<*const u8, BlockFn>(code) }, targets, dynx)
@@ -614,6 +769,13 @@ struct Em<'a, 'b> {
     vfr: usize,
     /// COP1 usable was checked earlier in this block (it can't change within one)
     cu1: bool,
+    /// `h_cop2`, and COP2 usable checked earlier in this block
+    c2: usize,
+    cu2: bool,
+    /// GPRs held in variables (see `block_regs`), and those that may differ from memory
+    /// on the paths emitted so far (code is emitted in program order)
+    rv: [Option<Variable>; 32],
+    dirty: u32,
 }
 
 impl Em<'_, '_> {
@@ -621,14 +783,37 @@ impl Em<'_, '_> {
     fn c64(&mut self, v: u64) -> Value { self.b.ins().iconst(types::I64, v as i64) }
     fn g64(&mut self, r: u32) -> Value {
         if r == 0 { return self.c64(0); }
+        if let Some(v) = self.rv[r as usize] { return self.b.use_var(v); }
         self.b.ins().load(types::I64, self.fl, self.cpu, off_gpr(r))
     }
     fn g32(&mut self, r: u32) -> Value {
         if r == 0 { return self.c32(0); }
+        if let Some(v) = self.rv[r as usize] { let x = self.b.use_var(v); return self.b.ins().ireduce(types::I32, x); }
         self.b.ins().load(types::I32, self.fl, self.cpu, off_gpr(r))
     }
     fn s64(&mut self, r: u32, v: Value) {
-        if r != 0 { self.b.ins().store(self.fl, v, self.cpu, off_gpr(r)); }
+        if r == 0 { return; }
+        match self.rv[r as usize] {
+            Some(x) => { self.b.def_var(x, v); self.dirty |= 1 << r; }
+            None => { self.b.ins().store(self.fl, v, self.cpu, off_gpr(r)); }
+        }
+    }
+    /// The cached GPRs that may have changed back to memory
+    fn spill(&mut self) {
+        for r in 1..32 {
+            if self.dirty >> r & 1 != 0 {
+                if let Some(x) = self.rv[r] { let v = self.b.use_var(x); self.b.ins().store(self.fl, v, self.cpu, off_gpr(r as u32)); }
+            }
+        }
+    }
+    /// One cached GPR back to memory (before a 128-bit read)
+    fn spill1(&mut self, r: u32) {
+        if self.dirty >> r & 1 != 0 {
+            if let Some(x) = self.rv[r as usize] { let v = self.b.use_var(x); self.b.ins().store(self.fl, v, self.cpu, off_gpr(r)); }
+        }
+    }
+    fn reload1(&mut self, r: u32) {
+        if let Some(x) = self.rv[r as usize] { let v = self.b.ins().load(types::I64, self.fl, self.cpu, off_gpr(r)); self.b.def_var(x, v); }
     }
     /// a 32-bit result, sign-extended to 64
     fn s32(&mut self, r: u32, v: Value) {
@@ -637,7 +822,9 @@ impl Em<'_, '_> {
     fn bool64(&mut self, cc: Value) -> Value { self.b.ins().uextend(types::I64, cc) }
 
     /// The cycles this block took; added to the run's count
+    /// (Every way out of the block comes here first: the GPRs go back to memory.)
     fn count(&mut self) -> Value {
+        self.spill();
         let x = self.b.use_var(self.cyc);
         let x = self.b.ins().iadd_imm_u(x, self.n as i64);
         let o = ctx_off(std::mem::offset_of!(Ctx, cycles));
@@ -789,8 +976,12 @@ impl Em<'_, '_> {
         };
         let f = self.b.ins().iconst(self.ptr, self.exec as i64);
         let (a, b, d) = (self.c32(pc), self.c32(i), self.c32(slot as u32));
+        // all back to memory and read again after: no register value lives across the
+        // call (the host has few registers a call keeps)
+        self.spill();
         let call = self.b.ins().call_indirect(sig, f, &[self.ctx, a, b, expect, d]);
         let r = self.b.inst_results(call)[0];
+        for r in 1..32 { self.reload1(r); }
         let n = self.b.ins().band_imm_u(r, 0xFFFF);
         let n = self.b.ins().iadd_imm_s(n, -1);
         let old = self.b.use_var(self.cyc);
@@ -835,6 +1026,7 @@ impl Em<'_, '_> {
             K::Alu => self.alu(i),
             K::Mem => self.mem(pc, i, expect, slot),
             K::Exec if i >> 26 == 0x11 && !(cop1_off()) => self.cop1(pc, i, expect, slot),
+            K::Exec if i >> 26 == 0x12 && !(cop2_off()) => self.cop2(pc, i, expect, slot),
             K::Exec if i >> 26 == 0x1C && !mmi_off() && self.mmi(i) => {}
             _ => self.exec(pc, i, expect, slot),
         }
@@ -852,6 +1044,7 @@ impl Em<'_, '_> {
     // ---------------------------------------------------------------- MMI (as mmi.rs)
 
     fn gvec(&mut self, r: u32) -> Value {
+        self.spill1(r);
         self.b.ins().load(types::I8X16, self.fl.with_endianness(ir::Endianness::Little), self.cpu, off_gpr(r))
     }
     fn sh(&mut self, a: Value, b: Value, m: [u8; 16]) -> Value {
@@ -935,6 +1128,7 @@ impl Em<'_, '_> {
             }
         };
         self.b.ins().store(self.fl.with_endianness(ir::Endianness::Little), v, self.cpu, off_gpr(rd));
+        self.reload1(rd);
         true
     }
 
@@ -1018,6 +1212,41 @@ impl Em<'_, '_> {
 
     /// A COP1 instruction (not BC1x): the common ones translated, the rest through the
     /// interpreter; COP1 usable checked first (once a block)
+    /// COP2 moves and VU0 macro ops (not VCALLMS / VCALLMSR) through `h_cop2`
+    fn cop2(&mut self, pc: u32, i: u32, expect: Value, slot: bool) {
+        let rs = i >> 21 & 31;
+        let handled = matches!(rs, 1 | 2 | 5 | 6) || (rs >= 0x10 && !matches!(i & 0x3F, 0x38 | 0x39));
+        if !handled { self.exec(pc, i, expect, slot); return; }
+        if !self.cu2 {
+            let st = self.b.ins().load(types::I32, self.fl, self.cpu, off_status());
+            let cu = self.b.ins().band_imm_u(st, 1 << 30);
+            let (no, go) = (self.b.create_block(), self.b.create_block());
+            self.b.set_cold_block(no);
+            self.b.ins().brif(cu, go, &[], no, &[]);
+            self.b.switch_to_block(no);
+            self.exec(pc, i, expect, slot);
+            self.ret();
+            self.b.switch_to_block(go);
+            self.cu2 = true;
+        }
+        let mut s = ir::Signature::new(self.cc);
+        s.params.push(AbiParam::new(self.ptr));
+        s.params.push(AbiParam::new(types::I32));
+        s.returns.push(AbiParam::new(types::I32));
+        let sr = self.b.import_signature(s);
+        let fv = self.b.ins().iconst(self.ptr, self.c2 as i64);
+        let op = self.c32(i);
+        // (QMFC2 / CFC2 write GPR rt, QMTC2 / CTC2 read it)
+        self.spill();
+        let call = self.b.ins().call_indirect(sr, fv, &[self.ctx, op]);
+        let n = self.b.inst_results(call)[0];
+        self.reload1(i >> 16 & 31);
+        let n = self.b.ins().iadd_imm_s(n, -1);
+        let old = self.b.use_var(self.cyc);
+        let sum = self.b.ins().iadd(old, n);
+        self.b.def_var(self.cyc, sum);
+    }
+
     fn cop1(&mut self, pc: u32, i: u32, expect: Value, slot: bool) {
         let (rs, rt, fs, fd) = (i >> 21 & 31, i >> 16 & 31, i >> 11 & 31, i >> 6 & 31);
         let f = i & 0x3F;
@@ -1206,34 +1435,15 @@ impl Em<'_, '_> {
         if n == 16 { va = self.b.ins().band_imm_u(va, 0xFFFF_FFF0u32 as i64); }
         if unal { va = self.b.ins().band_imm_u(va, 0xFFFF_FFF8u32 as i64); }
         let fl = self.fl;
-        // the page table entry
+        // the host page (0: the interpreter)
         let idx = self.b.ins().ushr_imm_u(va, 12);
         let idx = self.b.ins().uextend(types::I64, idx);
-        let idx = self.b.ins().ishl_imm_u(idx, 2);
-        let map = self.b.ins().load(self.ptr, fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, map)));
-        let ea = self.b.ins().iadd(map, idx);
-        let e = self.b.ins().load(types::I32, fl, ea, 0);
-        // KSEG0 / KSEG1: unmapped
-        let t = self.b.ins().iadd_imm_u(va, 0x8000_0000);
-        let k = self.b.ins().icmp_imm_u(IntCC::UnsignedLessThan, t, 0x4000_0000);
-        let pak = self.b.ins().band_imm_u(va, 0x1FFF_FFFF);
-        let need = PG_MAPPED | PG_VALID | if store { PG_DIRTY } else { 0 };
-        let em = self.b.ins().band_imm_u(e, need as i64);
-        let okm = self.b.ins().icmp_imm_u(IntCC::Equal, em, need as i64);
-        let ph = self.b.ins().band_imm_u(e, 0xFFFF_F000u32 as i64);
-        let pl = self.b.ins().band_imm_u(va, 0xFFF);
-        let pam = self.b.ins().bor(ph, pl);
-        let pa = self.b.ins().select(k, pak, pam);
-        let spf = self.b.ins().band_imm_u(e, PG_SCRATCH as i64);
-        let spb = self.b.ins().icmp_imm_u(IntCC::NotEqual, spf, 0);
-        let nk = self.b.ins().bxor_imm_u(k, 1);
-        let is_sp = self.b.ins().band(spb, nk);
-        let pa64 = self.b.ins().uextend(types::I64, pa);
-        let len = self.b.ins().load(types::I64, fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, ram_len)));
-        let inram = self.b.ins().icmp(IntCC::UnsignedLessThan, pa64, len);
-        let rng = self.b.ins().bor(is_sp, inram);
-        let mapok = self.b.ins().bor(k, okm);
-        let mut ok = self.b.ins().band(mapok, rng);
+        let idx = self.b.ins().ishl_imm_u(idx, 3);
+        let to = if store { std::mem::offset_of!(Ctx, wr) } else { std::mem::offset_of!(Ctx, rd) };
+        let tbl = self.b.ins().load(self.ptr, fl, self.ctx, ctx_off(to));
+        let ea = self.b.ins().iadd(tbl, idx);
+        let hp = self.b.ins().load(self.ptr, fl, ea, 0);
+        let mut ok = self.b.ins().icmp_imm_u(IntCC::NotEqual, hp, 0);
         if n > 1 && n < 16 {
             let lo = self.b.ins().band_imm_u(va, n as i64 - 1);
             let al = self.b.ins().icmp_imm_u(IntCC::Equal, lo, 0);
@@ -1250,21 +1460,22 @@ impl Em<'_, '_> {
         self.b.ins().brif(ok, fast, &[], slow, &[]);
 
         self.b.switch_to_block(fast);
-        let ram = self.b.ins().load(self.ptr, fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, ram)));
-        let sp = self.b.ins().load(self.ptr, fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, sp)));
-        let hb = self.b.ins().select(is_sp, sp, ram);
-        let h = self.b.ins().iadd(hb, pa64);
+        let off = self.b.ins().band_imm_u(va, 0xFFF);
+        let off = self.b.ins().uextend(types::I64, off);
+        let h = self.b.ins().iadd(hp, off);
         if store {
             // a page with translated code: bump its generation (RAM only)
-            let p = self.b.ins().ushr_imm_u(pa, 12);
+            let ram = self.b.ins().load(self.ptr, fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, ram)));
+            let rel = self.b.ins().isub(h, ram);
+            let len = self.b.ins().load(types::I64, fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, ram_len)));
+            let inram = self.b.ins().icmp(IntCC::UnsignedLessThan, rel, len);
+            let inram = self.b.ins().uextend(types::I32, inram);
+            let p = self.b.ins().ushr_imm_u(rel, 12);
             let p = self.b.ins().band_imm_u(p, PAGES as i64 - 1);
-            let p = self.b.ins().uextend(types::I64, p);
             let cp = self.b.ins().iconst(self.ptr, CODE_PAGE.as_ptr() as i64);
             let fa = self.b.ins().iadd(cp, p);
             let flag = self.b.ins().uload8(types::I32, fl, fa, 0);
-            let nsp = self.b.ins().icmp_imm_u(IntCC::Equal, is_sp, 0);
-            let nsp = self.b.ins().uextend(types::I32, nsp);
-            let hit = self.b.ins().band(flag, nsp);
+            let hit = self.b.ins().band(flag, inram);
             let (bump, go) = (self.b.create_block(), self.b.create_block());
             self.b.ins().brif(hit, bump, &[], go, &[]);
             self.b.switch_to_block(bump);
@@ -1499,8 +1710,8 @@ impl R5900 {
         }
         let mut ctx = Ctx {
             cpu: std::ptr::null_mut(), bus: std::ptr::null_mut(), ram: mem.ram,
-            map: self.map.as_ptr(), sp: self.scratch.as_mut_ptr(), ram_len: mem.ram_len as u64, cycles: 0, budget: 0,
-            chain: 0, nochain: 0, hops: 0, last: NONE, q: [0; 2],
+            rd: std::ptr::null(), wr: std::ptr::null(), sp: self.scratch.as_mut_ptr(), ram_len: mem.ram_len as u64, cycles: 0, budget: 0,
+            chain: 0, nochain: 0, hops: 0, last: NONE, impure: 0, q: [0; 2],
         };
         // the block that ran last (for linking it to the next one)
         let mut prev = NONE;
@@ -1529,7 +1740,7 @@ impl R5900 {
             let pc = self.pc;
             match jit.get::<B>(self, pc) {
                 Some((f, w, pure, idx)) => {
-                    if prev != NONE && !pure && link_on() { jit.link(prev, pc, idx); }
+                    if prev != NONE && link_on() { jit.link(prev, pc, idx); }
                     if !pure {
                         pure_run = 0;
                     } else if pure_run % 4 == 0 && pure_run > 0
@@ -1555,7 +1766,10 @@ impl R5900 {
                     }
                     ctx.cpu = self as *mut R5900;
                     ctx.bus = bus as *mut B as *mut u8;
-                    ctx.map = self.map.as_ptr();
+                    jit.fill_pages(self, mem);
+                    ctx.rd = jit.rd.as_ptr();
+                    ctx.wr = jit.wr.as_ptr();
+                    ctx.sp = self.scratch.as_mut_ptr();
                     ctx.cycles = 0;
                     ctx.budget = target - c;
                     // links stop at the COP0 timer's Compare, so it fires where it would have
@@ -1563,6 +1777,7 @@ impl R5900 {
                     ctx.chain = if to_cmp == 0 { ctx.budget } else { ctx.budget.min(to_cmp) };
                     ctx.nochain = 0;
                     ctx.hops = 0;
+                    ctx.impure = 0;
                     ctx.last = idx;
                     let mut f = f;
                     loop {
@@ -1572,13 +1787,22 @@ impl R5900 {
                     }
                     jit.runs += 1 + ctx.hops as u64;
                     jit.linked += ctx.hops as u64;
-                    if ctx.hops > 0 { pure_run = 0; }
+                    // (a run through links with a block that isn't pure)
+                    if ctx.hops > 0 && ctx.impure != 0 { pure_run = 0; }
                     prev = ctx.last;
                     let n = ctx.cycles;
+                    {
+                        let lb = jit.blocks.get(ctx.last as usize);
+                        let why = if c + n >= target { 0 } else if lb.is_some_and(|b| b.pure) { 1 }
+                            else if lb.is_some_and(|b| b.dynx) { 2 } else { 3 };
+                        jit.exits[why] += 1;
+                        if pure { jit.exits[4] += 1; }
+                    }
                     self.advance(n);
                     c += n;
                 }
                 None => {
+                    jit.exits[5] += 1;
                     pure_run = 0;
                     prev = NONE;
                     // the interpreter, to the end of the next branch's delay slot
@@ -1751,6 +1975,86 @@ mod tests {
         (c, ram)
     }
 
+    #[test]
+    #[ignore]
+    fn dump_copy_loop() {
+        let code = [i(0x23, 9, 3, 0), i(0x09, 9, 9, 4), i(0x2B, 10, 3, 0), i(0x09, 10, 10, 4), i(0x09, 2, 2, 0xFFFF), i(0x05, 2, 0, 0xFFFA), 0, 2 << 26 | ((BASE + 28) >> 2 & 0x03FF_FFFF), 0];
+        let mut ram = Ram(vec![0; 0x40_0000]);
+        for (k, w) in code.iter().enumerate() { ram.write32(0x1000 + 4 * k as u32, *w); }
+        let mut c = R5900::new();
+        c.jump(BASE);
+        c.gpr[2] = 200_000; c.gpr[9] = 0x8010_0000; c.gpr[10] = 0x8020_0000;
+        let mut jit = Jit::new();
+        jit.hot = 1;
+        let end = BASE + 28;
+        let t = std::time::Instant::now();
+        while c.pc != end { c.run_jit(&mut ram, &mut jit, 256); }
+        println!("copy loop {:?}", t.elapsed());
+    }
+    #[test]
+    #[ignore]
+    fn bench_random_loops() {
+        let n: u64 = std::env::var("RB_N").map_or(40, |v| v.parse().unwrap());
+        let mut runs = 0;
+        for seed in 1..n {
+            let mut g = Rng(seed * 0x9E37_79B9_7F4A_7C15 | 1);
+            let len = 8 + g.below(40) as usize;
+            let mut code = program(&mut g, len);
+            code.truncate(len);
+            code.extend([i(0x09, 20, 20, 0xFFFF), i(0x05, 20, 0, (-(len as i32) - 2) as u32), 0]);
+            let end = BASE + 4 * (len as u32 + 3);
+            code.extend([2 << 26 | (end >> 2 & 0x03FF_FFFF), 0]);
+            let mut g2 = Rng(seed);
+            let (mut b, mut rb) = setup(&mut g2, &code);
+            b.gpr[20] = 20000;
+            let mut jit = Jit::new();
+            jit.hot = 1;
+            let mut k = 0;
+            while b.pc != end && k < 10_000_000 { b.run_jit(&mut rb, &mut jit, 256); k += 1; }
+            runs += jit.runs;
+        }
+        println!("runs {runs}");
+    }
+    #[test]
+    fn tlb_pages_match_the_interpreter() {
+        // r9: a TLB-mapped RAM page (writable, or read-only: TLB Mod), r10: the scratchpad
+        let mut faults = 0;
+        for seed in 1..400u64 {
+            let mut g = Rng(seed * 0x9E37_79B9_7F4A_7C15 | 1);
+            let len = 8 + g.below(40) as usize;
+            let code = program(&mut g, len);
+            let end = BASE + 4 * (len as u32 + 2);
+            let prep = |c: &mut R5900, r: &mut Ram| {
+                r.write32(0x180, 2 << 26 | (0x8000_0180u32 >> 2 & 0x03FF_FFFF));
+                c.tlb[0] = TlbEntry { mask: 0x6000, hi: 0x0001_0000, lo0: 0x100 << 6 | 7, lo1: 0x104 << 6 | 7 };
+                c.tlb[1] = TlbEntry { mask: 0, hi: 0x7000_0000, lo0: 0x8000_0007, lo1: 1 };
+                c.tlb[2] = TlbEntry { mask: 0x6000, hi: 0x0004_0000, lo0: 0x110 << 6 | 3, lo1: 0x114 << 6 | 3 };
+                c.rebuild_tlb();
+                c.gpr[9] = if seed % 2 == 0 { 0x0001_0000 } else { 0x0004_0000 };
+                c.gpr[10] = 0x7000_0000;
+            };
+            let mut g2 = Rng(seed);
+            let (mut a, mut ra) = setup(&mut g2, &code);
+            prep(&mut a, &mut ra);
+            let mut g2 = Rng(seed);
+            let (mut b, mut rb) = setup(&mut g2, &code);
+            prep(&mut b, &mut rb);
+            let mut k = 0;
+            while a.pc != end && a.pc != 0x8000_0180 && k < 10_000 { a.step(&mut ra); k += 1; }
+            let mut jit = Jit::new();
+            jit.hot = 1;
+            let mut k = 0;
+            while b.pc != end && b.pc != 0x8000_0180 && k < 10_000 { b.run_jit(&mut rb, &mut jit, 1); k += 1; }
+            let ctx = format!("seed {seed}: {:08X?}", code);
+            assert_eq!(a.pc, b.pc, "{ctx}");
+            if a.pc != end { faults += 1; }
+            for r in 0..32 { assert_eq!(a.gpr[r], b.gpr[r], "r{r} {ctx}"); }
+            assert_eq!((a.fpr, a.cop0[EPC], a.cop0[CAUSE]), (b.fpr, b.cop0[EPC], b.cop0[CAUSE]), "{ctx}");
+            assert!(a.scratch == b.scratch, "scratchpad {ctx}");
+            assert!(ra.0 == rb.0, "memory {ctx}");
+        }
+        assert!(faults > 20 && faults < 380, "{faults} faulted");
+    }
     #[test]
     fn jit_matches_the_interpreter() {
         for seed in 1..300u64 {

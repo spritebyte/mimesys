@@ -118,6 +118,12 @@ static func create_system(system_id: String, data: PackedByteArray, name: String
 			if bios.is_empty() and data.size() != 0x400000:
 				OS.alert("PlayStation 2 needs its BIOS: put a 4 MB BIOS dump (e.g. scph39001.bin) or OpenPS2BIOS in the BIOS folder.")
 				return null
+		"3do":
+			bios = threedo_bios()
+			# the BIOS file itself starts the console with no disc
+			if bios.is_empty() and data.size() != 0x100000:
+				OS.alert("3DO needs its BIOS: put a 1 MB BIOS dump (e.g. panafz1.bin) in the BIOS folder.")
+				return null
 		"saturn":
 			bios = saturn_bios()
 			# the BIOS file itself starts the console with no disc
@@ -331,6 +337,24 @@ static func ps2_bios() -> PackedByteArray:
 			return data
 	return PackedByteArray()
 
+static func threedo_bios() -> PackedByteArray:
+	var chosen := AppSettings.bios_path("3do", "")
+	if chosen != "" and FileAccess.file_exists(chosen):
+		return load_bios(chosen)
+	var dir := DirAccess.open(BIOS_DIR)
+	if dir == null:
+		return PackedByteArray()
+	var files := dir.get_files()
+	files.sort()
+	for file in files:
+		var low := file.to_lower()
+		if not (low.begins_with("panafz") or "3do" in low):
+			continue
+		var data := load_bios(BIOS_DIR.path_join(file))
+		if data.size() == 0x100000:
+			print("3DO BIOS: %s" % file)
+			return data
+	return PackedByteArray()
 
 ## The Saturn BIOS: System Options' choice, else the first 512 KB file in the BIOS folder
 ## named like one (sega_1*, sega1*, mpr-1793*, mpr-1694*, *saturn*).

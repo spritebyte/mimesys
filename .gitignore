@@ -7,3 +7,5 @@ godot/*.log
 *.translation
 .DS_Store
 Thumbs.db
+rust/mimesys/output.txt
+rust/mimesys/3do.ppm

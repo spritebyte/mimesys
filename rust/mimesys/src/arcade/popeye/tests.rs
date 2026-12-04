@@ -1,6 +1,6 @@
 use super::popeye_system::{PopeyeSystem, decrypt_tpp2, bitswap};
 use super::popeye_video::{self, PopeyeVideo, SCREEN_W};
-use crate::arcade::ay8910::Ay8910;
+use crate::common::audio::ay8910::Ay8910;
 use crate::common::cpu::z80::Bus;
 use crate::common::system::System;
 use std::collections::HashMap;
