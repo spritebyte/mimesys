@@ -443,7 +443,22 @@ fn dead_pushes_global(code: &[u8], start: u32, words: &[u64]) -> (Vec<bool>, Vec
         let w = words[i];
         let (lo, hi) = (w as u32, (w >> 32) as u32);
         if hi & (1 << 30) != 0 || (hi & (1 << 31) == 0 && is_branch(lo)) { continue; }
-        dead[i] = walk(a.wrapping_add(8), None, &mut budget, &at, &mut foot, &push, &touch);
+        // in a delay slot, the next pair is where the branch goes (Katamari Damacy: a
+        // push in B's delay slot, FMAND at the target); after an E bit nothing follows
+        let p = at(a.wrapping_sub(8));
+        foot.insert(a.wrapping_sub(8), p);
+        let (plo, phi) = (p as u32, (p >> 32) as u32);
+        if phi & (1 << 30) != 0 { continue; }
+        dead[i] = if phi & (1 << 31) == 0 && is_branch(plo) {
+            if matches!(plo >> 25, 0x24 | 0x25) { false } else {
+                let imm11 = ((plo as i32) << 21 >> 21) as u32;
+                let t = a.wrapping_add(imm11.wrapping_mul(8));
+                let taken = walk(t, None, &mut budget, &at, &mut foot, &push, &touch);
+                taken && (matches!(plo >> 25, 0x20 | 0x21) || walk(a.wrapping_add(8), None, &mut budget, &at, &mut foot, &push, &touch))
+            }
+        } else {
+            walk(a.wrapping_add(8), None, &mut budget, &at, &mut foot, &push, &touch)
+        };
     }
     let mut f: Vec<(u32, u64)> = foot.into_iter().collect();
     f.sort_unstable();
@@ -792,9 +807,10 @@ struct Em<'a, 'b> {
 /// and spill)
 /// Lanes reversed (x into the top lane: MAC's x is bit 3 of each group)
 const REV4: [u8; 16] = [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3];
-const K32: [u32; 21] = [0, 0x7F80_0000, 0x7F00_0000, 0x7FF, 0x7FFF_FFFF, 0x7F_FFFF, 0x8000_0000, 1, 2, 255, 896, 897, 254, u32::MAX,
+const K32: [u32; 23] = [0, 0x7F80_0000, 0x7F00_0000, 0x7FF, 0x7FFF_FFFF, 0x7F_FFFF, 0x8000_0000, 1, 2, 255, 896, 897, 254, u32::MAX,
     0x3F80_0000, 0x4180_0000, 0x4580_0000, 0x4700_0000,        // (f32 1, 16, 4096, 32768)
-    0x7F7F_FFFF, 52 << 23, 104 << 23];                         // (f32 max; `add_bad`)
+    0x7F7F_FFFF, 52 << 23, 104 << 23,                          // (f32 max; `add_bad`)
+    0x3F00_0000, 24 << 23];                                  // (`add_mask_v`)
 const K64: [u64; 8] = [0xFFFF_FFFF_E000_0000, 896 << 52, 0x4330_0000_0000_0000, 0x4330_0000_8000_0000,
     0x3FF0_0000_0000_0000, 0x3FB0_0000_0000_0000, 0x3F30_0000_0000_0000, 0x3F00_0000_0000_0000];  // (f64 2^52+2^31, 1, 1/16, 1/4096, 1/32768)
 #[repr(C, align(16))]
@@ -993,6 +1009,8 @@ impl Em<'_, '_> {
             }
             // WAITQ stalls the whole pair (the upper half reads the new Q)
             if lower && super::vu::is_waitq(lo) { self.call(h_wait_q as *const () as usize, &[], false); }
+            // so does a DIV / SQRT / RSQRT while the last one is still running
+            if lower && super::vu::is_qop(lo) && super::vu::qop_waits() { self.wait_running_q(); }
             // Q / P due: landed only where read (Q-source FMACs, status reads, the
             // handlers), as the cycle only grows (`VU_JIT_LAND_EVERY=1`: every pair)
             if land_every() || !inline_on() {
@@ -1424,6 +1442,36 @@ impl Em<'_, '_> {
         match a { Some(a) => self.b.ins().bor(a, b), None => b }
     }
 
+    /// `fpu::add_mask` on four fields; `ea` / `eb` = the exponent fields (x & 0x7F80_0000).
+    /// The smaller operand's mask for an exponent lead d (units of 1 << 23): sign only if
+    /// d ≥ 25, else !0 << (d − 1) = −2^(d−1), with 2^(d−1) made as the float whose
+    /// exponent field is d + 126 (converted with cvttps2dq)
+    fn add_mask_v(&mut self, a: Value, b: Value, ea: Value, eb: Value) -> (Value, Value) {
+        let d = self.b.ins().isub(ea, eb);
+        let ad = self.b.ins().iabs(d);
+        let half = self.sp32(0x3F00_0000);
+        let p = self.b.ins().iadd(ad, half);
+        let pf = self.cast(types::F32X4, p);
+        #[cfg(target_arch = "x86_64")]
+        let pi = self.b.ins().x86_cvtt2dq(types::I32X4, pf);
+        #[cfg(not(target_arch = "x86_64"))]
+        let pi = self.b.ins().fcvt_to_sint_sat(types::I32X4, pf);
+        let zero = self.sp32(0);
+        let m = self.b.ins().isub(zero, pi);
+        // (m < 0 always; 25+ apart: keep only its sign bit)
+        let t = self.sp32(24 << 23);
+        let far = self.b.ins().icmp(IntCC::SignedGreaterThan, ad, t);
+        let low = self.sp32(0x7FFF_FFFF);
+        let far = self.b.ins().band(far, low);
+        let m = self.b.ins().band_not(m, far);
+        // x & !(lead & !m): the masked operand is the one behind
+        let bs = self.b.ins().icmp(IntCC::SignedGreaterThan, d, zero);
+        let as_ = self.b.ins().icmp(IntCC::SignedGreaterThan, zero, d);
+        let cb = self.b.ins().band_not(bs, m);
+        let ca = self.b.ins().band_not(as_, m);
+        (self.b.ins().band_not(a, ca), self.b.ins().band_not(b, cb))
+    }
+
     fn fmac_rz(&mut self, k: u8, s: Value, bv: Value, av: Option<Value>) -> (Value, Value) {
         let (slow, join) = (self.b.create_block(), self.b.create_block());
         self.b.set_cold_block(slow);
@@ -1443,6 +1491,8 @@ impl Em<'_, '_> {
             let bad = self.b.ins().bor(b1, b2);
             (sa, sb, ea, eb, Some(bad))
         };
+        let mask = crate::common::cpu::r5900::fpu::vu_add_mask();
+        let (sa, sb) = if mask && matches!(k, ADD | SUB) { self.add_mask_v(sa, sb, ea, eb) } else { (sa, sb) };
         let fa = self.cast(types::F32X4, sa);
         let fb = self.cast(types::F32X4, sb);
         let r = match k {
@@ -1476,6 +1526,10 @@ impl Em<'_, '_> {
                 bad = Some(self.orv(bad, x));
                 let em = self.sp32(0x7F80_0000);
                 let emm = self.b.ins().band(mi, em);
+                let (sc, m) = if mask {
+                    let (c, p) = self.add_mask_v(sc, mi, ec, emm);
+                    (c, self.cast(types::F32X4, p))
+                } else { (sc, m) };
                 let fc = self.cast(types::F32X4, sc);
                 let r = if k == MADD { self.b.ins().fadd(fc, m) } else { self.b.ins().fsub(fc, m) };
                 let ri = self.cast(types::I32X4, r);
@@ -2092,7 +2146,7 @@ impl Em<'_, '_> {
             Some(b) => {
                 let now = self.vi(vt);
                 let ch = self.b.ins().icmp(IntCC::NotEqual, now, b);
-                let h = self.b.ins().bor_imm_u(b, super::vu::hist(vt, 0, (0x10..=0x1C).contains(&key)) as i64);
+                let h = self.b.ins().bor_imm_u(b, super::vu::hist(vt, 0, super::vu::vi_late(op)) as i64);
                 let z = self.c32(0);
                 self.b.ins().select(ch, h, z)
             }
@@ -2109,6 +2163,29 @@ impl Em<'_, '_> {
     /// `start_q` / `land_q`); exponent-255 operands, a largest-finite result (overflow or the
     /// real value) go to `h_qop`. Results below the normal range are ±0 (as `from_f64`).
     /// Starts Q as `start_q`: q_pend = (cycle + 7 / 13, value, D / I bits)
+    /// The cycle moves on to a running DIV / SQRT / RSQRT's end (`Vu::wait_q`)
+    fn wait_running_q(&mut self) {
+        let o = self.o;
+        let Some(((qtag, qf), _)) = super::vu::pend_layouts() else {
+            self.call(h_wait_q as *const () as usize, &[], false);
+            return;
+        };
+        let mut q_some = self.b.ins().iconst(types::I8, 1);
+        for &(off, _, mask, some, _) in &qtag {
+            if mask == 0 { continue; }
+            let w = self.ld(types::I64, o.q_pend + off);
+            let w = self.b.ins().band_imm_u(w, mask as i64);
+            let e = self.b.ins().icmp_imm_s(IntCC::Equal, w, some as i64);
+            q_some = self.b.ins().band(q_some, e);
+        }
+        let q_at = self.ld(types::I64, o.q_pend + qf[0]);
+        let cyc = self.cyc();
+        let later = self.b.ins().icmp(IntCC::UnsignedGreaterThan, q_at, cyc);
+        let w = self.b.ins().band(q_some, later);
+        let c2 = self.b.ins().select(w, q_at, cyc);
+        self.set_cyc(c2);
+    }
+
     fn qop_fast(&mut self, op: u32, sn: u32) -> bool {
         if !rz_on() || !daz_on() || std::env::var_os("VU_JIT_QOP_HELPER").is_some() { return false; }
         let Some(((qtag, qf), (ptag, _))) = super::vu::pend_layouts() else { return false };

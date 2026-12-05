@@ -199,7 +199,8 @@ pub(crate) fn branch_vi_on() -> bool {
     *ON.get_or_init(|| std::env::var("PS2_VU_BRANCH_VI").map_or(true, |v| v != "0"))
 }
 
-/// A `vi_hist` entry: VI `r` was written (it held `old`), by a flag read when `flag`
+/// A `vi_hist` entry: VI `r` was written (it held `old`), by a flag read or a load
+/// (`vi_late`) when `flag`
 pub(crate) fn hist(r: usize, old: u16, flag: bool) -> u32 { 1 << 31 | (flag as u32) << 24 | (r as u32) << 16 | old as u32 }
 
 /// The VU JIT's translations (not copied with the VU)
@@ -416,6 +417,8 @@ impl Vu {
             self.kick_on = self.kick.is_some();
             self.recalc_due();
             let mut j = self.jit.0.take().unwrap_or_default();
+            // (the EE reads VU0's status / MAC with CFC2: no flag shortcuts there)
+            if !self.vu1 { j.flags_always = true; }
             let mut ctx = super::vu_jit::Ctx::new(self as *mut Vu, data, path1 as *mut _);
             ctx.limit = start + MAX_CYCLES;
             let mut tk = 0;
@@ -520,8 +523,10 @@ impl Vu {
         self.br_stalled = ready > self.cycle;
         self.cycle = self.cycle.max(ready);
         // WAITQ stalls the whole pair: the upper half reads the new Q (DDS's city: MULq
-        // beside WAITQ after DIV used the previous vertex's Q)
-        if hi & (1 << 31) == 0 && is_waitq(lo) { self.wait_q(); }
+        // beside WAITQ after DIV used the previous vertex's Q). So does a DIV / SQRT /
+        // RSQRT while the last one is still running (Katamari's clipper: MULq beside the
+        // next vertex's DIV must read this vertex's 1/w)
+        if hi & (1 << 31) == 0 && (is_waitq(lo) || (is_qop(lo) && qop_waits())) { self.wait_q(); }
         self.land_flags();
         self.land_q();
         self.land_p();
@@ -581,9 +586,9 @@ impl Vu {
     }
     pub(crate) fn jit_upper_fn(hi: u32) -> usize { up_handler(hi) as usize }
     pub(crate) fn jit_lower_fn(lo: u32) -> usize { lo_handler(lo) as usize }
-    /// The VI the lower half may write, and bit 8: it's a flag read
+    /// The VI the lower half may write, and bit 8: a flag read or ILW / ILWR (`vi_late`)
     pub(crate) fn jit_vit(lo: u32) -> u32 {
-        lower_vi_target(lo) as u32 | ((0x10..=0x1C).contains(&(lo >> 25)) as u32) << 8
+        lower_vi_target(lo) as u32 | (vi_late(lo) as u32) << 8
     }
     pub(crate) fn jit_land(&mut self) {
         self.land_flags();
@@ -1071,6 +1076,16 @@ fn imm12(op: u32) -> u32 { (op >> 10 & 0x800) | (op & 0x7FF) }
 /// WAITQ (lower 40h, special 3BFh)
 pub(crate) fn is_waitq(lo: u32) -> bool { lo >> 25 == 0x40 && lo & 0x7FF == 0x3BF }
 
+/// DIV / SQRT / RSQRT (lower 40h, special 3BCh-3BEh)
+pub(crate) fn is_qop(lo: u32) -> bool { lo >> 25 == 0x40 && matches!(lo & 0x7FF, 0x3BC..=0x3BE) }
+
+/// A DIV / SQRT / RSQRT waits for a running one before its pair (PS2_VU_QOP_WAIT=0: in
+/// the lower half, after the upper half read Q, as before 0397)
+pub(crate) fn qop_waits() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PS2_VU_QOP_WAIT").map_or(true, |v| v != "0"))
+}
+
 /// DIV: x / y with the I (0 / 0) and D (x / 0) status bits
 fn vu_div(x: u32, y: u32) -> (u32, u32) {
     // by zero: ±0x7F7FFFFF (the largest IEEE single, as PCSX2), not the PS2's 0x7FFFFFFF.
@@ -1161,7 +1176,7 @@ impl Dec {
         }
         if lower {
             d.vit = lower_vi_target(lo) as u8;
-            d.vflag = (0x10..=0x1C).contains(&(lo >> 25));
+            d.vflag = vi_late(lo);
         }
         d
     }
@@ -1424,6 +1439,20 @@ fn lo_handler(op: u32) -> LoH {
         }
     }
     lo_any
+}
+
+/// A lower instruction whose VI result a branch right after it reads as written,
+/// not a stage early (`bvi`): flag reads, and ILW / ILWR. A load's VI lands 4 cycles
+/// later, so the branch stalls for it and then sees the loaded value (PCSX2's
+/// mVU_ILW: VI latency 4, and analyzeBranchVI skips a stalled branch). Splinter Cell's
+/// VU1 dispatcher: `ILW.z vi2, 23(vi0)` / `IBNE vi2, vi0, 2960` read the old vi2 (the
+/// command number, 2) and took the no-clip path for every mesh: the screen-covering
+/// triangles. PS2_VU_ILW_BRANCH=0: loads as other writes (the old behaviour)
+pub(crate) fn vi_late(op: u32) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let load = op >> 25 == 0x04 || (op >> 25 == 0x40 && op & 0x7FF == 0x3FE);
+    (0x10..=0x1C).contains(&(op >> 25))
+        || (load && *ON.get_or_init(|| std::env::var("PS2_VU_ILW_BRANCH").map_or(true, |v| v != "0")))
 }
 
 /// The VI register a lower instruction may write (0: none)

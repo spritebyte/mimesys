@@ -381,6 +381,31 @@ fn vu_runs_a_loop_with_branch_delay_slots() {
     assert_eq!(vu.illegal, 0);
 }
 
+/// A branch right after ILW sees the loaded VI (the load stalls it), not the value from
+/// before: Splinter Cell's VU1 dispatcher `ILW.z vi2, 23(vi0)` / `IBNE vi2, vi0, ...`
+/// with vi2 = 2 (the command) and a 0 in memory must not branch (0400)
+#[test]
+fn vu_branch_after_ilw_sees_the_loaded_value() {
+    let mut vu = super::vu::Vu::new(true);
+    let (mut code, mut data) = (vec![0u8; 0x4000], vec![0u8; 0x4000]);
+    vu.vi[2] = 2;
+    load_prog(&mut code, &[
+        (UNOP, lo(0x04, 0x2 << 21 | 2 << 16 | 23)),              // ILW.z vi2, 23(vi0)
+        (UNOP, lo(0x29, 2 << 11 | 4)),                           // IBNE vi2, vi0, +4
+        (UNOP, LNOP),                                            // delay slot
+        (UNOP, lo(0x08, 9 << 16 | 1)),                           // IADDIU vi9, vi0, 1 (not taken)
+        (UNOP | EBIT, LNOP),
+        (UNOP, LNOP),
+        (UNOP | EBIT, lo(0x08, 9 << 16 | 7)),                    // taken: IADDIU vi9, vi0, 7
+        (UNOP, LNOP),
+    ]);
+    let mut p1 = Vec::new();
+    vu.start(0);
+    vu.run(&code, &mut data, &mut p1);
+    assert_eq!(vu.vi[2], 0);
+    assert_eq!(vu.vi[9], 1, "IBNE read the loaded 0: no branch");
+}
+
 /// MAC flags arrive 4 cycles after the FMAC; Q waits for WAITQ; I-bit immediates; XGKICK
 #[test]
 fn vu_flags_q_and_xgkick() {

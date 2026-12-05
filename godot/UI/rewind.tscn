@@ -8,6 +8,7 @@ atlas = ExtResource("2_od15e")
 region = Rect2(80.576584, 144.57378, 13.950867, 14.880936)
 
 [node name="FrameControl" type="HBoxContainer" unique_id=1672217986]
+visible = false
 anchors_preset = 15
 anchor_right = 1.0
 anchor_bottom = 1.0
@@ -17,25 +18,30 @@ script = ExtResource("1_s54d4")
 
 [node name="Rewind" type="Button" parent="." unique_id=252905880]
 unique_name_in_owner = true
+visible = false
 layout_mode = 2
 focus_mode = 0
 
 [node name="Play" type="TextureButton" parent="." unique_id=52823298]
 unique_name_in_owner = true
+visible = false
 layout_mode = 2
 focus_mode = 0
 texture_normal = SubResource("AtlasTexture_od15e")
 
 [node name="Forward" type="TextureButton" parent="." unique_id=525291]
 unique_name_in_owner = true
+visible = false
 layout_mode = 2
 focus_mode = 0
 
 [node name="FrameLabel" type="Label" parent="." unique_id=257973892]
 unique_name_in_owner = true
+visible = false
 layout_mode = 2
 
 [node name="btnDebug" type="Button" parent="." unique_id=535190199]
+visible = false
 layout_mode = 2
 focus_mode = 0
 text = "Debug Window"

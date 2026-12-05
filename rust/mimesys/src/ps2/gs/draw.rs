@@ -161,7 +161,16 @@ impl Gs {
             Kind::Tri(a, b, d) => ([*a, *b, *d], 3),
         };
         let (mut x0, mut x1, mut y0, mut y1) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
-        for v in &vs[..nv] { x0 = x0.min(v.x >> 4); x1 = x1.max((v.x + 15) >> 4); y0 = y0.min(v.y >> 4); y1 = y1.max((v.y + 15) >> 4); }
+        for v in &vs[..nv] { x0 = x0.min(v.x); x1 = x1.max(v.x); y0 = y0.min(v.y); y1 = y1.max(v.y); }
+        // the pixels it can touch, by the rasterizer's own rules (`exact_bounds`): sprites
+        // cover ceil(min) .. ceil(max) - 1, triangles ceil(min) .. floor(max); points and
+        // lines floor(min) .. ceil(max). (Splinter Cell's 8-pixel bloom columns over rows
+        // 0 .. 448: row 448 is its Z buffer's first page, so every column was drawn alone)
+        let (x0, x1, y0, y1) = match (&k, exact_bounds()) {
+            (Kind::Sprite(..), true) => ((x0 + 15) >> 4, ((x1 + 15) >> 4) - 1, (y0 + 15) >> 4, ((y1 + 15) >> 4) - 1),
+            (Kind::Tri(..), true) => ((x0 + 15) >> 4, x1 >> 4, (y0 + 15) >> 4, y1 >> 4),
+            _ => (x0 >> 4, (x1 + 15) >> 4, y0 >> 4, (y1 + 15) >> 4),
+        };
         let y0 = y0.max(c.sc[2]).max(0);
         let y1 = y1.min(c.sc[3]);
         let x0 = x0.max(c.sc[0]).max(0);
@@ -1116,4 +1125,10 @@ fn tex_coord(c: &Ctx, s: f32, t: f32, q: f32, u: u32, v: u32) -> (i32, i32) {
         let q = if q == 0.0 { 1.0 } else { q };
         (ffloor(s / q * (c.tw * 16) as f32), ffloor(t / q * (c.th * 16) as f32))
     }
+}
+
+/// PS2_GS_EXACT_BOUNDS=0: a primitive's batch bounds widened by a pixel each way (old)
+fn exact_bounds() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_GS_EXACT_BOUNDS").map_or(true, |v| v != "0"))
 }

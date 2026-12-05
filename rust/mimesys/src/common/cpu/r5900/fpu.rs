@@ -47,12 +47,73 @@ pub fn from_f64(v: f64) -> (u32, u32) {
     (sign | (e as u32) << 23 | (bits >> 29 & 0x7F_FFFF) as u32, 0)
 }
 
+/// The PS2 adder (EE FPU and VUs) aligns the smaller operand first and drops its bits
+/// below the larger operand's last mantissa bit, keeping one guard bit; 25+ exponents
+/// apart nothing but its sign is left. Then the exact sum is rounded toward zero. So
+/// a − (something tiny) stays a (exact-then-chop would give the float below a).
+/// (Hardware behaviour as modelled by LRPS2's ps2float, from PCSX2's soft-float work;
+/// Katamari's stray triangles need it.)
+#[inline(always)]
+pub fn add_mask(a: u32, b: u32) -> (u32, u32) {
+    let (ea, eb) = ((a >> 23 & 0xFF) as i32, (b >> 23 & 0xFF) as i32);
+    let m = |d: i32, x: u32| if d >= 25 { x & 0x8000_0000 } else if d > 0 { x & (u32::MAX << (d - 1)) } else { x };
+    if ea >= eb { (a, m(ea - eb, b)) } else { (m(eb - ea, a), b) }
+}
+
+/// `add_mask` for the EE FPU (PS2_EE_ADD_MASK=0: plain exact-then-chop)
+pub fn ee_add_mask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_ADD_MASK").map_or(true, |v| v != "0"))
+}
+
+/// `add_mask` for the VUs: off by default (PS2_VU_ADD_MASK=1 on): ~30% slower VU JIT
+/// and no game known to need it yet (Katamari's bug was 0397's)
+pub fn vu_add_mask() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_VU_ADD_MASK").is_ok_and(|v| v != "0"))
+}
+
 #[inline]
-pub fn ps2_add(a: u32, b: u32) -> (u32, u32) { from_f64(to_f64(a) + to_f64(b)) }
+pub fn ps2_add_m(a: u32, b: u32, mask: bool) -> (u32, u32) {
+    let (a, b) = if mask { add_mask(a, b) } else { (a, b) };
+    from_f64(to_f64(a) + to_f64(b))
+}
 #[inline]
-pub fn ps2_sub(a: u32, b: u32) -> (u32, u32) { from_f64(to_f64(a) - to_f64(b)) }
+pub fn ps2_sub_m(a: u32, b: u32, mask: bool) -> (u32, u32) {
+    let (a, b) = if mask { add_mask(a, b) } else { (a, b) };
+    from_f64(to_f64(a) - to_f64(b))
+}
+/// EE FPU ADD.S
+#[inline]
+pub fn ps2_add(a: u32, b: u32) -> (u32, u32) { ps2_add_m(a, b, ee_add_mask()) }
+/// EE FPU SUB.S
+#[inline]
+pub fn ps2_sub(a: u32, b: u32) -> (u32, u32) { ps2_sub_m(a, b, ee_add_mask()) }
 #[inline]
 pub fn ps2_mul(a: u32, b: u32) -> (u32, u32) { from_f64(to_f64(a) * to_f64(b)) }
+
+/// Back to a PS2 float rounding to nearest (ties to even): the EE FPU's DIV / SQRT /
+/// RSQRT (ps2autotests ee_fpu: 1 / 1.9999999 = 0x3F000001, sqrt(2 − ulp) = 0x3FB504F3)
+#[inline]
+pub fn from_f64_nearest(v: f64) -> (u32, u32) {
+    let bits = v.to_bits();
+    let r = bits.wrapping_add((1 << 28) - 1 + (bits >> 29 & 1));
+    from_f64(f64::from_bits(r))
+}
+
+/// The order PS2 floats compare in for MAX / MIN (sign-magnitude integers: −0 < +0)
+#[inline]
+pub fn fkey(x: u32) -> i32 { let m = (x & 0x7FFF_FFFF) as i32; if x >> 31 != 0 { -m - 1 } else { m } }
+
+/// EE FPU DIV: as `ps2_div`, rounded to nearest
+pub fn ee_div(a: u32, b: u32) -> (u32, u32) {
+    let (x, y) = (to_f64(a), to_f64(b));
+    if y == 0.0 {
+        let flag = if x == 0.0 { F_I } else { F_D };
+        return (((a ^ b) & 0x8000_0000) | FMAX, flag);
+    }
+    from_f64_nearest(x / y)
+}
 
 /// a / b; dividing by zero gives ±Fmax with D (or I for 0 / 0)
 pub fn ps2_div(a: u32, b: u32) -> (u32, u32) {
@@ -109,12 +170,12 @@ impl R5900 {
                 0x00 => self.fset(fd, ps2_add(a, b)),
                 0x01 => self.fset(fd, ps2_sub(a, b)),
                 0x02 => self.fset(fd, ps2_mul(a, b)),
-                0x03 => { self.fset_div(fd, ps2_div(a, b)); return Ok(7); }
+                0x03 => { self.fset_div(fd, ee_div(a, b)); return Ok(7); }
                 0x04 => {
                     // SQRT ft: the root of |ft|, I for a negative one
                     let x = to_f64(b);
                     let flag = if x < 0.0 { F_I } else { 0 };
-                    let (v, _) = from_f64(x.abs().sqrt());
+                    let (v, _) = from_f64_nearest(x.abs().sqrt());
                     self.fset_div(fd, (v, flag));
                     return Ok(7);
                 }
@@ -127,7 +188,10 @@ impl R5900 {
                     let r = if y == 0.0 {
                         ((a & 0x8000_0000) | FMAX, F_D)
                     } else {
-                        let (v, _) = from_f64(to_f64(a) / y.abs().sqrt());
+                        // (the root rounded to nearest first, then the quotient chopped:
+                        // matches all ps2autotests rsqrt results)
+                        let (r, _) = from_f64_nearest(y.abs().sqrt());
+                        let (v, _) = from_f64(to_f64(a) / to_f64(r));
                         (v, if y < 0.0 { F_I } else { 0 })
                     };
                     self.fset_div(fd, r);
@@ -140,6 +204,8 @@ impl R5900 {
                     // MADD / MSUB (to fd), MADDA / MSUBA (to ACC): ACC ± fs * ft
                     let (p, pf) = ps2_mul(a, b);
                     let (v, f) = if i & 1 == 0 { ps2_add(self.acc, p) } else { ps2_sub(self.acc, p) };
+                    // an overflowing product wins: ±Fmax (ps2autotests ee_fpu madd / msub)
+                    let v = if pf & F_O != 0 { p ^ (i & 1) << 31 } else { v };
                     if i & 2 == 0 { self.fset(fd, (v, f | pf)); } else { self.fset_acc((v, f | pf)); }
                 }
                 0x24 => {
@@ -148,8 +214,8 @@ impl R5900 {
                     self.fpr[fd as usize] = if x >= 2147483648.0 { 0x7FFF_FFFF }
                         else if x < -2147483648.0 { 0x8000_0000 } else { x as i32 as u32 };
                 }
-                0x28 => { self.fpr[fd as usize] = if to_f64(a) >= to_f64(b) { a } else { b }; self.fcr31 &= !(F_O | F_U); }
-                0x29 => { self.fpr[fd as usize] = if to_f64(a) <= to_f64(b) { a } else { b }; self.fcr31 &= !(F_O | F_U); }
+                0x28 => { self.fpr[fd as usize] = if fkey(a) >= fkey(b) { a } else { b }; self.fcr31 &= !(F_O | F_U); }
+                0x29 => { self.fpr[fd as usize] = if fkey(a) <= fkey(b) { a } else { b }; self.fcr31 &= !(F_O | F_U); }
                 0x30 | 0x32 | 0x34 | 0x36 => {
                     let (x, y) = (to_f64(a), to_f64(b));
                     let c = match i & 0x3F { 0x30 => false, 0x32 => x == y, 0x34 => x < y, _ => x <= y };
@@ -164,5 +230,28 @@ impl R5900 {
             _ => return Err(self.fault(EXC_RI)),
         }
         Ok(1)
+    }
+}
+
+#[cfg(test)]
+mod add_tests {
+    use super::*;
+
+    /// The PS2 adder drops the smaller operand's low bits before adding: 1 − (tiny) stays 1
+    /// (exact-then-chop would give 0x3F7FFFFF), and same-sign sums don't change
+    #[test]
+    fn adder_drops_the_smaller_operands_low_bits() {
+        let one = 0x3F80_0000;
+        let tiny = 0xB080_0000;                     // −2^−30 (30 binades below)
+        assert_eq!(ps2_add_m(one, tiny, true).0, one);
+        assert_eq!(ps2_add_m(one, tiny, false).0, 0x3F7F_FFFF);
+        // 2 binades apart: b = −(0.25 + 2^−25) loses its last bit (one guard bit kept)
+        let b = 0xBE80_0001;
+        assert_eq!(ps2_add_m(one, b, true).0, 0x3F40_0000);   // 0.75
+        assert_eq!(ps2_add_m(one, b, false).0, 0x3F3F_FFFF);
+        // same sign: no difference
+        assert_eq!(ps2_add_m(one, b & 0x7FFF_FFFF, true), ps2_add_m(one, b & 0x7FFF_FFFF, false));
+        // symmetric
+        assert_eq!(add_mask(b, one), (0xBE80_0000, one));
     }
 }

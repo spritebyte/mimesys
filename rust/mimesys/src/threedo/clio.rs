@@ -63,6 +63,8 @@ pub struct Clio {
     pub framebuffer: Vec<u8>,
     #[serde(skip)]
     audio_out: Vec<f32>,
+    #[serde(skip)]
+    pub irq_clears: u32,
 }
 
 impl Clio {
@@ -92,6 +94,7 @@ impl Clio {
             bg_color: [0, 0, 0, 255],
             framebuffer: blank_fb(),
             audio_out: Vec::with_capacity(2048),
+            irq_clears: 0,
         };
         c.reset_clut();
         c
@@ -174,7 +177,7 @@ impl Clio {
                     prev_underflow = true;
                     // Odd timers (1, 3, ..., 15) raise INT0 bits 3..10
                     if i & 1 == 1 {
-                        self.irq0_bits |= IRQ0_TIMER_BASE << (i >> 1);
+                        self.irq0_bits |= 1u32 << (10 - (i / 2));
                     }
                     if flags & 2 != 0 {
                         self.timers[i].count = self.timers[i].backup;
@@ -245,7 +248,7 @@ impl Clio {
             0x002C => {} // WATCHDOG reset
             0x0038 => self.rng = val,
             0x0040 => self.irq0_bits |= val,
-            0x0044 => self.irq0_bits &= !val,
+            0x0044 => { self.irq0_bits &= !val; self.irq_clears += 1; },
             0x0048 => self.irq0_mask |= val,
             0x004C => self.irq0_mask &= !val,
             0x0060 => self.irq1_bits |= val,
@@ -270,7 +273,12 @@ impl Clio {
             0x0220 => self.timer_prescale = val & 0xFF,
             0x0304 => self.dma_enable |= val,
             0x0308 => self.dma_enable &= !val,
-            0x0400..=0x05FF => xbus.write32(addr, val),
+            0x0400..=0x05FF => {
+                xbus.write32(addr, val);
+                if xbus.take_irq() {
+                    self.irq0_bits |= IRQ0_EXP;
+                }
+            }
             0x1700..=0x3FFF => {}   // DSPP registers & RAM
             0xC000..=0xC0FF => {}   // Uncle / FMV probe
             _ => return false,

@@ -228,8 +228,10 @@ fn fpu(a: u32, b: u32, funct: u32) -> R5900 {
 fn the_fpu_truncates_and_clamps_instead_of_ieee() {
     let f = |x: f32| x.to_bits();
     assert_eq!(fpu(f(1.5), f(2.25), 0).fpr[3], f(3.75), "ADD");
-    // 1/3: IEEE rounds the last bit up (3EAAAAAB); the PS2 truncates
-    assert_eq!(fpu(f(1.0), f(3.0), 3).fpr[3], 0x3EAA_AAAA, "DIV rounds toward zero");
+    // DIV rounds to nearest (ps2autotests ee_fpu: 1 / 1.9999999 = 3F000001), unlike
+    // ADD / MUL: 1/3 = 3EAAAAAB
+    assert_eq!(fpu(f(1.0), f(3.0), 3).fpr[3], 0x3EAA_AAAB, "DIV rounds to nearest");
+    assert_eq!(fpu(f(1.0), 0x3FFF_FFFF, 3).fpr[3], 0x3F00_0001, "ps2autotests");
     // exponent 255 is a number: Fmax * 2 overflows to Fmax with O set
     let c = fpu(0x7FFF_FFFF, f(2.0), 2);
     assert_eq!(c.fpr[3], 0x7FFF_FFFF);
@@ -479,4 +481,77 @@ fn perf_counter_counts_cycles() {
     // counting off: PCR1 (event 0) stays 0
     let (c, _) = run(&[r(0x10, 0, 6, 25, 0, 3)], 1);
     assert_eq!(reg(&c, 6), 0);
+}
+
+/// Debugging: FPU_CASES=file (ps2autotests ee_fpu results, one "op a b acc result acc'"
+/// per line, hex) against the interpreter; prints the mismatches
+#[test]
+#[ignore]
+fn fpu_hardware_cases() {
+    let text = std::fs::read_to_string(std::env::var("FPU_CASES").unwrap()).unwrap();
+    let (mut bad, mut n) = (0, 0);
+    for ln in text.lines() {
+        let p: Vec<&str> = ln.split_whitespace().collect();
+        if p.len() < 6 { continue; }
+        let h = |s: &str| u32::from_str_radix(s, 16).unwrap();
+        let (op, a, b, acc, r, racc) = (p[0], h(p[1]), h(p[2]), h(p[3]), h(p[4]), h(p[5]));
+        // (instruction, result kind: 0 fd, 1 acc, 2 condition, 3 fd + acc kept)
+        let (ins, kind) = match op {
+            "abs" => (cop1(0x10, 0, 1, 3, 0x05), 0), "mov" => (cop1(0x10, 0, 1, 3, 0x06), 0),
+            "neg" => (cop1(0x10, 0, 1, 3, 0x07), 0),
+            "add" => (cop1(0x10, 2, 1, 3, 0x00), 0), "sub" => (cop1(0x10, 2, 1, 3, 0x01), 0),
+            "mul" => (cop1(0x10, 2, 1, 3, 0x02), 0), "div" => (cop1(0x10, 2, 1, 3, 0x03), 0),
+            "sqrt" => (cop1(0x10, 1, 0, 3, 0x04), 0), "rsqrt" => (cop1(0x10, 2, 1, 3, 0x16), 0),
+            "max" => (cop1(0x10, 2, 1, 3, 0x28), 0), "min" => (cop1(0x10, 2, 1, 3, 0x29), 0),
+            "adda" => (cop1(0x10, 2, 1, 0, 0x18), 1), "suba" => (cop1(0x10, 2, 1, 0, 0x19), 1),
+            "mula" => (cop1(0x10, 2, 1, 0, 0x1A), 1),
+            "madd" => (cop1(0x10, 2, 1, 3, 0x1C), 3), "msub" => (cop1(0x10, 2, 1, 3, 0x1D), 3),
+            "madda" => (cop1(0x10, 2, 1, 0, 0x1E), 1), "msuba" => (cop1(0x10, 2, 1, 0, 0x1F), 1),
+            "f" => (cop1(0x10, 2, 1, 0, 0x30), 2), "eq" => (cop1(0x10, 2, 1, 0, 0x32), 2),
+            "lt" => (cop1(0x10, 2, 1, 0, 0x34), 2), "le" => (cop1(0x10, 2, 1, 0, 0x36), 2),
+            "cvt.w.s" => (cop1(0x10, 0, 1, 3, 0x24), 0), "cvt.s.w" => (cop1(0x14, 0, 1, 3, 0x20), 0),
+            _ => continue,
+        };
+        let mut ram = Ram(vec![0; 0x40_0000]);
+        ram.write32(0x1000, ins);
+        let mut c = R5900::new();
+        c.cop0[STATUS] = ST_CU1 | 1 << 30;
+        c.jump(BASE);
+        c.fpr[1] = a; c.fpr[2] = b; c.acc = acc;
+        c.step(&mut ram);
+        n += 1;
+        let (got, want) = match kind {
+            0 => ((c.fpr[3], 0), (r, 0)),
+            1 => ((c.acc, 0), (r, 0)),
+            2 => (((c.fcr31 >> 23) & 1, 0), (r, 0)),
+            _ => ((c.fpr[3], c.acc), (r, racc)),
+        };
+        if got != want {
+            bad += 1;
+            if bad <= 60 { println!("{op} {a:08x} {b:08x} acc {acc:08x}: got {:08x} {:08x} want {:08x} {:08x}", got.0, got.1, want.0, want.1); }
+        }
+    }
+    println!("{bad} of {n} differ");
+}
+
+/// ps2autotests ee_fpu results (real hardware): MAX / MIN order −0 below +0, an
+/// overflowing MADD / MSUB product gives ±Fmax, SQRT rounds to nearest, RSQRT rounds
+/// the root to nearest and chops the quotient
+#[test]
+fn fpu_matches_hardware_test_results() {
+    assert_eq!(fpu(0x8000_0000, 0, 0x28).fpr[3], 0, "MAX(-0, +0)");
+    assert_eq!(fpu(0, 0x8000_0000, 0x29).fpr[3], 0x8000_0000, "MIN(+0, -0)");
+    let sqrt = |x: u32| { let mut ram = Ram(vec![0; 0x40_0000]); ram.write32(0x1000, cop1(0x10, 1, 0, 3, 0x04));
+        let mut c = R5900::new(); c.cop0[STATUS] = ST_CU1; c.jump(BASE); c.fpr[1] = x; c.step(&mut ram); c.fpr[3] };
+    assert_eq!(sqrt(0x3FFF_FFFF), 0x3FB5_04F3);
+    assert_eq!(fpu(0x3F80_0000, 0x3FFF_FFFF, 0x16).fpr[3], 0x3F35_04F3, "RSQRT");
+    assert_eq!(fpu(0x4040_0000, 0x4040_0000, 0x16).fpr[3], 0x3FDD_B3D7, "RSQRT 3 / sqrt 3");
+    let mut ram = Ram(vec![0; 0x40_0000]);
+    ram.write32(0x1000, cop1(0x10, 2, 1, 3, 0x1C));            // MADD
+    let mut c = R5900::new();
+    c.cop0[STATUS] = ST_CU1;
+    c.jump(BASE);
+    c.fpr[1] = 0x7FFF_FFFF; c.fpr[2] = 0x7FFF_FFFF; c.acc = 0xFFFF_FFFF;
+    c.step(&mut ram);
+    assert_eq!(c.fpr[3], 0x7FFF_FFFF, "Fmax * Fmax - Fmax");
 }

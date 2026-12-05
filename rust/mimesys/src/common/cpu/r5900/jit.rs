@@ -1205,9 +1205,36 @@ impl Em<'_, '_> {
         self.b.ins().store(self.fl, c, self.cpu, off_fcr31());
     }
     fn arith(&mut self, op: u32, a: Value, b: Value) -> (Value, Value) {
+        let (a, b) = if op < 2 && super::fpu::ee_add_mask() { self.add_mask(a, b) } else { (a, b) };
         let (x, y) = (self.to_f64(a), self.to_f64(b));
         let v = match op { 0 => self.b.ins().fadd(x, y), 1 => self.b.ins().fsub(x, y), _ => self.b.ins().fmul(x, y) };
         self.from_f64(v)
+    }
+
+    /// `fpu::add_mask` on two PS2 floats
+    fn add_mask(&mut self, a: Value, b: Value) -> (Value, Value) {
+        let ea = self.b.ins().ushr_imm(a, 23);
+        let ea = self.b.ins().band_imm_u(ea, 0xFF);
+        let eb = self.b.ins().ushr_imm(b, 23);
+        let eb = self.b.ins().band_imm_u(eb, 0xFF);
+        let d = self.b.ins().isub(ea, eb);
+        let nd = self.b.ins().isub(eb, ea);
+        let mb = self.mask_for(d);
+        let ma = self.mask_for(nd);
+        (self.b.ins().band(a, ma), self.b.ins().band(b, mb))
+    }
+    /// The smaller operand's mask for an exponent lead `d`: all ones if d ≤ 0, sign only
+    /// if d ≥ 25, else !0 << (d − 1)
+    fn mask_for(&mut self, d: Value) -> Value {
+        let k = self.b.ins().iadd_imm(d, -1);
+        let k = self.b.ins().band_imm_u(k, 31);
+        let ones = self.b.ins().iconst(types::I32, -1);
+        let m = self.b.ins().ishl(ones, k);
+        let gt0 = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, d, 0);
+        let m = self.b.ins().select(gt0, m, ones);
+        let far = self.b.ins().icmp_imm(IntCC::SignedGreaterThan, d, 24);
+        let sign = self.b.ins().iconst(types::I32, i32::MIN as i64);
+        self.b.ins().select(far, sign, m)
     }
 
     /// A COP1 instruction (not BC1x): the common ones translated, the rest through the
@@ -1291,6 +1318,10 @@ impl Em<'_, '_> {
                         let (p, pf) = self.arith(2, a, b);
                         let acc = self.b.ins().load(types::I32, self.fl, self.cpu, Self::off_acc());
                         let (v, vf) = self.arith(if f & 1 == 0 { 0 } else { 1 }, acc, p);
+                        // an overflowing product wins (±Fmax)
+                        let po = self.b.ins().band_imm_u(pf, super::fpu::F_O as i64);
+                        let pv = if f & 1 == 0 { p } else { self.b.ins().bxor_imm_u(p, 0x8000_0000u32 as i64) };
+                        let v = self.b.ins().select(po, pv, v);
                         let fl = self.b.ins().bor(vf, pf);
                         if f & 2 == 0 { self.set_fpr(fd, v); } else { self.b.ins().store(self.fl, v, self.cpu, Self::off_acc()); }
                         self.fset_flags(fl);
@@ -1304,8 +1335,15 @@ impl Em<'_, '_> {
                         self.set_fpr(fd, v);
                     }
                     0x28 | 0x29 => {
-                        let (x, y) = (self.to_f64(a), self.to_f64(b));
-                        let c = self.b.ins().fcmp(if f == 0x28 { FloatCC::GreaterThanOrEqual } else { FloatCC::LessThanOrEqual }, x, y);
+                        // (as sign-magnitude integers: `fpu::fkey`)
+                        let key = |e: &mut Self, v: Value| {
+                            let m = e.b.ins().band_imm_u(v, 0x7FFF_FFFF);
+                            let n = e.b.ins().bnot(m);
+                            let neg = e.b.ins().icmp_imm(IntCC::SignedLessThan, v, 0);
+                            e.b.ins().select(neg, n, m)
+                        };
+                        let (x, y) = (key(self, a), key(self, b));
+                        let c = self.b.ins().icmp(if f == 0x28 { IntCC::SignedGreaterThanOrEqual } else { IntCC::SignedLessThanOrEqual }, x, y);
                         let v = self.b.ins().select(c, a, b);
                         self.set_fpr(fd, v);
                         self.clear_ou();

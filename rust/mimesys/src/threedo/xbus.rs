@@ -26,6 +26,11 @@ pub struct Xbus {
     pub current_lba: u32,
     #[serde(skip)]
     pub log: Vec<String>,
+    pub irq_pending: bool,
+    #[serde(skip)]
+    pub cmd_log: Vec<String>,
+    #[serde(skip)]
+    pub reg_log: Vec<String>,
 }
 
 impl Xbus {
@@ -39,6 +44,8 @@ impl Xbus {
             data_fifo: VecDeque::new(),
             current_lba: 0,
             log: Vec::new(),
+            irq_pending: false,
+            cmd_log: Vec::new(), reg_log: Vec::new(),
         }
     }
 
@@ -49,6 +56,11 @@ impl Xbus {
         self.status_fifo.clear();
         self.data_fifo.clear();
         self.current_lba = 0;
+        self.irq_pending = false;
+    }
+
+    pub fn take_irq(&mut self) -> bool {
+        std::mem::take(&mut self.irq_pending)
     }
 
     /// 3DO Opera filesystem signature in sector 0 (`0x01, 0x5A x5, 0x01`).
@@ -67,7 +79,7 @@ impl Xbus {
     fn poll_byte(&self) -> u8 {
         match self.selected_dev {
             0x00 => {
-                let mut p = 0u8;
+                let mut p = self.poll_ctrl & 0x0F;
                 if !self.status_fifo.is_empty() {
                     p |= POL_STAT_VALID | POL_NEW_STATUS;
                 }
@@ -82,48 +94,69 @@ impl Xbus {
     }
 
     pub fn read32(&mut self, addr: u32) -> u32 {
+        let mut res = 0;
         match addr & 0x1C0 {
-            0x000 => 0x80 | (self.selected_dev as u32 & 0x0F),
-            0x100 => self.selected_dev as u32,
-            0x140 => self.poll_byte() as u32,
+            0x000 => res = 0x80 | (self.selected_dev as u32 & 0x0F),
+            0x100 => res = self.selected_dev as u32,
+            0x140 => res = self.poll_byte() as u32,
             0x180 => {
                 if self.selected_dev == 0x00 {
-                    self.status_fifo.pop_front().unwrap_or(0) as u32
+                    res = self.status_fifo.pop_front().unwrap_or(0) as u32
                 } else {
-                    0xFF
+                    res = 0xFF
                 }
             }
             0x1C0 => {
                 if self.selected_dev == 0x00 {
-                    self.data_fifo.pop_front().unwrap_or(0) as u32
+                    res = self.data_fifo.pop_front().unwrap_or(0) as u32
                 } else {
-                    0xFF
+                    res = 0xFF
                 }
             }
-            _ => 0,
+            _ => res = 0,
         }
+        if self.cmd_log.len() >= 2 && self.reg_log.len() < 40 {
+    self.reg_log.push(format!(
+        "R +{:03X} -> {:02X} (sel={:02X} poll={:02X} stat={})",
+        addr & 0x1FF, res & 0xFF, self.selected_dev, self.poll_ctrl, self.status_fifo.len()
+    ));
+}
+        res
     }
 
     pub fn write32(&mut self, addr: u32, val: u32) {
+        let reg = addr & 0x1C0;
+if self.cmd_log.len() >= 2 && self.reg_log.len() < 40 {
+    self.reg_log.push(format!(
+        "W +{:03X} val={:02X} (sel={:02X} poll={:02X} stat={})",
+        addr & 0x1FF, val & 0xFF, self.selected_dev, self.poll_ctrl, self.status_fifo.len()
+    ));
+}
+
         if self.log.len() < 80 {
             self.log.push(format!("W 0x{addr:08X} = 0x{val:02X} (sel={:02X})", self.selected_dev));
         }
         let byte = (val & 0xFF) as u8;
         match addr & 0x1C0 {
-            // 0x0340_0500: XBSEL — select XBUS device (0 = internal CD-ROM)
             0x100 => {
                 self.selected_dev = byte;
                 self.cmd_buf.clear();
             }
-            // 0x0340_0540: XBPOLL control
-            0x140 => self.poll_ctrl = byte,
-            // 0x0340_0580: Command FIFO (7-byte CR-560 packets)
+            0x140 => {
+                if self.selected_dev == 0x00 {
+                    self.poll_ctrl = (val as u8) & 0x0F;
+                    if ((self.poll_ctrl & 0x01) != 0 && !self.status_fifo.is_empty())
+                        || ((self.poll_ctrl & 0x02) != 0 && !self.data_fifo.is_empty())
+                    {
+                        self.irq_pending = true;
+                    }
+                }
+            }
             0x180 => {
                 if (self.selected_dev & 0x0F) == 0 {
                     self.push_cd_cmd_byte(byte);
                 }
             }
-            // 0x0340_05C0: Data FIFO write
             0x1C0 => self.data_fifo.push_back(byte),
             _ => {}
         }
@@ -163,50 +196,69 @@ impl Xbus {
                         }
                     }
                 }
-                self.status_fifo.push_back(st);
+                self.status_fifo.extend([0x10, st]);
             }
-            // 0x81: Read Status / Error (8 bytes + status)
+            // 0x81: Read Status (echo + status = 2 bytes)
             0x81 => {
-                self.status_fifo.extend([0, 0, 0, 0, 0, 0, 0, 0, st]);
+                self.status_fifo.extend([0x81, st]);
             }
-            // 0x82: Read Disc Info (first/last track + leadout MSF + status)
+            // 0x82: Read Error (echo + 8 error bytes + status = 10 bytes)
             0x82 => {
-                if let Some(disc) = &self.disc {
-                    let first = disc.tracks.first().map_or(1, |t| t.number);
-                    let last = disc.tracks.last().map_or(1, |t| t.number);
-                    let (m, s, f) = lba_to_msf(disc.leadout);
-                    self.status_fifo.extend([0x00, first, last, m, s, f, st]);
-                } else {
-                    self.status_fifo.extend([0, 0, 0, 0, 0, 0, st]);
-                }
+                self.status_fifo.extend([0x82, 0, 0, 0, 0, 0, 0, 0, 0, st]);
             }
-            // 0x83: Read Device ID (echo 0x83 + 10-byte Panasonic CR-560 ID + status = 12 bytes)
+            // 0x83: Read Device ID (echo + 10-byte CR-560 ID + status = 12 bytes)
             0x83 => {
                 self.status_fifo.extend([
                     0x83,
-                    0x00, 0x10, // Mfg ID: Matsushita
-                    0x01, 0x00, // Device ID: CR-560
+                    0x00, 0x10, // Mfg ID: Matsushita / MEI
+                    0x00, 0x01, // Device ID: CR-560
                     0x00, 0x01, // Revision
                     0x00, 0x00, // Flags
                     0x00, 0x00, // Driver size
                     st,
                 ]);
             }
-            // 0x86 / 0x87: Read TOC entry for track cmd[2]
-            0x86 | 0x87 => {
+            // 0x8B: Read Disc Info (echo + disc_id + first/last track + leadout MSF + status = 8 bytes)
+            0x8B => {
+                if let Some(disc) = &self.disc {
+                    let first = disc.tracks.first().map_or(1, |t| t.number);
+                    let last = disc.tracks.last().map_or(1, |t| t.number);
+                    let (m, s, f) = lba_to_msf(disc.leadout);
+                    self.status_fifo.extend([0x8B, 0x00, first, last, m, s, f, st]);
+                } else {
+                    self.status_fifo.extend([0x8B, 0, 0, 0, 0, 0, 0, st]);
+                }
+            }
+            // 0x8C: Read TOC entry for track cmd[2] (echo + 8 bytes + status = 10 bytes)
+            0x8C => {
                 let trk_num = cmd[2];
                 if let Some(t) = self.disc.as_ref().and_then(|d| d.tracks.iter().find(|t| t.number == trk_num)) {
                     let (m, s, f) = lba_to_msf(t.start);
                     let ctrl = if t.is_audio() { 0x00 } else { 0x40 };
-                    self.status_fifo.extend([0x00, ctrl, t.number, 0x00, m, s, f, 0x00, st]);
+                    self.status_fifo.extend([0x8C, 0x00, ctrl, t.number, 0x00, m, s, f, 0x00, st]);
                 } else {
-                    self.status_fifo.extend([0, 0, 0, 0, 0, 0, 0, 0, st]);
+                    self.status_fifo.extend([0x8C, 0, 0, 0, 0, 0, 0, 0, 0, st]);
                 }
             }
-            // Seek / Spin / Pause / Stop / Door commands: acknowledge with status byte
-            _ => {
-                self.status_fifo.push_back(st);
+            // 0x8D: Read Session Info (echo + 6 bytes + status = 8 bytes)
+            0x8D => {
+                self.status_fifo.extend([0x8D, 0, 0, 0, 0, 0, 0, st]);
             }
+            // Seek / Spin / Pause / Stop / Door / Mode commands: echo + status
+            op => {
+                self.status_fifo.extend([op, st]);
+            }
+        }
+        if ((self.poll_ctrl & 0x01) != 0 && !self.status_fifo.is_empty())
+            || ((self.poll_ctrl & 0x02) != 0 && !self.data_fifo.is_empty())
+        {
+            self.irq_pending = true;
+        }
+        if self.cmd_log.len() < 40 {
+            self.cmd_log.push(format!(
+                "dev={:02X} cmd={:02X?} -> stat={} data={}",
+                self.selected_dev, cmd, self.status_fifo.len(), self.data_fifo.len()
+            ));
         }
     }
 }

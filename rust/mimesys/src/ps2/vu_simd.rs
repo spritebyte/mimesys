@@ -1,8 +1,9 @@
 //! The VU's FMAC on all four fields at once (SSE2 on x86-64, else one field at a time).
 //! Same arithmetic as `fpu::ps2_add` / `ps2_sub` / `ps2_mul` (exact via f64, round toward
-//! zero, no denormals / NaN / Inf): results are bit-identical to the scalar path.
+//! zero, no denormals / NaN / Inf; the adder drops the smaller operand's low bits first:
+//! `fpu::add_mask`): results are bit-identical to the scalar path.
 
-use crate::common::cpu::r5900::fpu::{ps2_add, ps2_mul, ps2_sub, F_O, F_U};
+use crate::common::cpu::r5900::fpu::{add_mask, ps2_add_m, ps2_mul, ps2_sub_m, vu_add_mask, F_O, F_U};
 
 pub const ADD: u8 = 0;
 pub const SUB: u8 = 1;
@@ -30,7 +31,21 @@ pub fn fmac4<const K: u8>(a: [u32; 4], b: [u32; 4], acc: [u32; 4]) -> ([u32; 4],
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is part of the x86-64 baseline
-        unsafe { sse::fmac4::<K>(a, b, acc) }
+        unsafe {
+            if vu_add_mask() {
+                return match K {
+                    ADD | SUB => { let (a, b) = mask4(a, b); sse::fmac4::<K>(a, b, acc) }
+                    MUL => sse::fmac4::<K>(a, b, acc),
+                    _ => {
+                        let (m, f1) = sse::fmac4::<MUL>(a, b, acc);
+                        let (c, m) = mask4(acc, m);
+                        let (v, f2) = if K == MADD { sse::fmac4::<ADD>(c, m, acc) } else { sse::fmac4::<SUB>(c, m, acc) };
+                        (v, std::array::from_fn(|i| f1[i] | f2[i]))
+                    }
+                };
+            }
+            sse::fmac4::<K>(a, b, acc)
+        }
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -38,18 +53,29 @@ pub fn fmac4<const K: u8>(a: [u32; 4], b: [u32; 4], acc: [u32; 4]) -> ([u32; 4],
     }
 }
 
+/// `add_mask` on four fields
+#[inline(always)]
+#[allow(dead_code)]
+fn mask4(a: [u32; 4], b: [u32; 4]) -> ([u32; 4], [u32; 4]) {
+    let mut x = a;
+    let mut y = b;
+    for i in 0..4 { (x[i], y[i]) = add_mask(a[i], b[i]); }
+    (x, y)
+}
+
 #[allow(dead_code)]
 #[inline(always)]
 pub fn scalar<const K: u8>(a: [u32; 4], b: [u32; 4], acc: [u32; 4]) -> ([u32; 4], [u32; 4]) {
     let mut out = [0; 4];
     let mut fl = [0; 4];
+    let mk = vu_add_mask();
     for i in 0..4 {
         let (v, f) = match K {
-            ADD => ps2_add(a[i], b[i]),
-            SUB => ps2_sub(a[i], b[i]),
+            ADD => ps2_add_m(a[i], b[i], mk),
+            SUB => ps2_sub_m(a[i], b[i], mk),
             MUL => ps2_mul(a[i], b[i]),
-            MADD => { let (m, f1) = ps2_mul(a[i], b[i]); let (v, f2) = ps2_add(acc[i], m); (v, f1 | f2) }
-            _ => { let (m, f1) = ps2_mul(a[i], b[i]); let (v, f2) = ps2_sub(acc[i], m); (v, f1 | f2) }
+            MADD => { let (m, f1) = ps2_mul(a[i], b[i]); let (v, f2) = ps2_add_m(acc[i], m, mk); (v, f1 | f2) }
+            _ => { let (m, f1) = ps2_mul(a[i], b[i]); let (v, f2) = ps2_sub_m(acc[i], m, mk); (v, f1 | f2) }
         };
         out[i] = v;
         fl[i] = (f & F_U != 0) as u32 | ((f & F_O != 0) as u32) << 1;

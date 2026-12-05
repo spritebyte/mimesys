@@ -381,6 +381,12 @@ fn gs_frame_replay() {
 fn gs_frame_vram_dump() {
     let file = std::fs::read(std::env::var("PS2_GS_FRAME").unwrap()).unwrap();
     let mut gs = super::replay(&file).unwrap();
+    // GS_FEED_FILE=f (with GS_NOFEED=1): feed these GIF quadwords instead (e.g. a VIF1
+    // replay's VIF_OUT) on top of the recorded start state
+    if let Ok(f) = std::env::var("GS_FEED_FILE") {
+        let d = std::fs::read(f).unwrap();
+        for c in d.chunks_exact(16) { gs.feed(u128::from_le_bytes(c.try_into().unwrap())); }
+    }
     gs.flush();
     let a: Vec<String> = std::env::var("GS_DUMP").unwrap().split(',').map(|s| s.to_string()).collect();
     let n = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
@@ -399,6 +405,29 @@ fn gs_frame_vram_dump() {
         }
     }
     std::fs::write(&a[5], ppm).unwrap();
+}
+
+/// A sprite reaching y = 448.0 covers rows 0 .. 447 only: it must not count as touching
+/// a Z buffer that starts at row 448's page. Splinter Cell's bloom columns (8 x 448
+/// sprites, Z test ALWAYS) were each drawn alone on one thread (0401)
+#[test]
+fn a_sprite_ending_on_a_page_edge_shares_its_batch() {
+    let mut gs = Gs::new();
+    gs.write_reg(FRAME_1, 10 << 16);                            // FBP 0, 640 wide, CT32
+    gs.write_reg(ZBUF_1, 140);                                 // Z32 right after 448 rows
+    gs.write_reg(SCISSOR_1, 639 << 16 | 511 << 48);         // (the game's scissor reaches past 448)
+    gs.write_reg(TEST_1, 1 << 16 | 1 << 17);                   // ZTE, ALWAYS
+    gs.flush();
+    let f0 = gs.flushes;
+    for k in 0..8u64 {
+        gs.write_reg(PRIM, 6);
+        gs.write_reg(RGBAQ, 0x80);
+        gs.write_reg(XYZ2, (k * 8 * 16) | 0 << 16 | 1 << 32);
+        gs.write_reg(XYZ2, ((k + 1) * 8 * 16) | (448 * 16) << 16 | 1 << 32);
+    }
+    gs.flush();
+    assert_eq!(gs.flushes - f0, 1, "the 8 columns share one batch");
+    assert_eq!(mem::read(&gs.vram, PSMCT32, 5, 447, 0, 10) & 0xFF, 0x80, "row 447 drawn");
 }
 
 /// Persona 3 FES draws its text twice at Z FFFF with ZTST GEQUAL: a Z equal at all three

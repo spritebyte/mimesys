@@ -21,6 +21,7 @@ struct ThreeDoState<C, B> {
     frame: u64,
 }
 
+#[derive(Serialize, Deserialize)]
 pub struct ThreeDoSystem {
     pub cpu: Arm7tdmi,
     pub bus: ThreeDoBus,
@@ -29,6 +30,10 @@ pub struct ThreeDoSystem {
     save_battery_path: String,
     save_state_path: String,
     rate_adjust: f32,
+    #[serde(skip)]
+    vec_hits: [u32; 8],
+    #[serde(skip)]
+    pub swi_log: Vec<String>,
 }
 
 impl ThreeDoSystem {
@@ -77,6 +82,8 @@ impl ThreeDoSystem {
             save_battery_path: "user://GD_EMU/3DO/Save".to_string(),
             save_state_path: "user://GD_EMU/3DO/State".to_string(),
             rate_adjust: 1.0,
+            vec_hits: [0; 8],
+            swi_log: Vec::new(),
         };
         sys.reset();
         Ok(sys)
@@ -112,6 +119,30 @@ impl System for ThreeDoSystem {
                 self.cpu.fiq_line = self.bus.clio.fiq_pending();
                 let before = self.bus.cycles;
                 self.cpu.step(&mut self.bus);
+let pc = self.cpu.pc();
+if pc <= 0x1C && (pc & 3) == 0 {
+    self.vec_hits[(pc / 4) as usize] += 1;
+    if matches!(pc, 0x04 | 0x0C | 0x10) {
+        let lr = self.cpu.r[14];
+        let fault_pc = lr.saturating_sub(if pc == 0x10 { 8 } else { 4 });
+        let insn = self.bus.read32_peek(fault_pc);
+        println!(
+            "EXCEP vec=0x{pc:02X} lr={lr:08X} fault_pc={fault_pc:08X} insn={insn:08X} cpsr={:08X} r0={:08X} r1={:08X}",
+            self.cpu.cpsr, self.cpu.r[0], self.cpu.r[1]
+        );
+    } else if pc == 0x08 {
+        let lr = self.cpu.r[14];
+        let swi_pc = lr.saturating_sub(4);
+        let insn = self.bus.read32_peek(swi_pc);
+        if self.swi_log.len() == 20 {
+            self.swi_log.remove(0);
+        }
+        self.swi_log.push(format!(
+            "SWI #{:06X} @ {swi_pc:08X} r0={:08X} r1={:08X}",
+            insn & 0x00FF_FFFF, self.cpu.r[0], self.cpu.r[1]
+        ));
+    }
+}
                 if self.bus.cycles == before {
                     self.bus.cycles += 1;
                 }
@@ -274,6 +305,20 @@ mod tests {
         println!("R0-R7 : {:08X?}", &sys.cpu.r[0..8]);
         println!("R8-R15: {:08X?}", &sys.cpu.r[8..16]);
 
+    println!("--- XBUS reg writes ({}) ---", sys.bus.xbus.reg_log.len());
+for l in &sys.bus.xbus.reg_log {
+    println!("  {l}");
+}
+        println!(
+    "Vectors: RST={} UND={} SWI={} PABT={} DABT={} IRQ={} FIQ={}",
+    sys.vec_hits[0], sys.vec_hits[1], sys.vec_hits[2],
+    sys.vec_hits[3], sys.vec_hits[4], sys.vec_hits[6], sys.vec_hits[7],
+);
+println!(
+    "MADAM: mctl={:08X} vdl_cur={:08X} vdl_next={:08X} | CLIO: vint0={} vint1={}",
+    sys.bus.madam.mctl, sys.bus.madam.vdl_cur, sys.bus.madam.vdl_next,
+    sys.bus.clio.vint0, sys.bus.clio.vint1,
+);
 println!(
     "CLIO: dma_en={:08X} IRQ0={:08X}/{:08X} IRQ1={:08X}/{:08X}",
     sys.bus.clio.dma_enable,
@@ -285,12 +330,55 @@ for l in &sys.bus.madam.dma_log {
     println!("  {l}");
 }
 
-let pc = sys.cpu.pc();
-println!("--- Code around PC ({pc:08X}) ---");
-let start = pc.saturating_sub(24) & !3;
-for i in 0..16u32 {
-    let a = start.wrapping_add(i * 4);
-    println!("  {a:08X}: {:08X}{}", sys.bus.read32_peek(a), if a == pc { "  <-- PC" } else { "" });
+println!("--- XBUS commands ({}) ---", sys.bus.xbus.cmd_log.len());
+for l in &sys.bus.xbus.cmd_log {
+    println!("  {l}");
+}
+
+println!("CLIO prescale={}", sys.bus.clio.timer_prescale);
+for (i, t) in sys.bus.clio.timers.iter().enumerate() {
+    if t.count != 0 || t.backup != 0 || t.flags != 0 {
+        println!("  T{i:02}: count={:04X} backup={:04X} flags={:X}", t.count, t.backup, t.flags);
+    }
+}
+
+println!("CLIO irq_clears={}", sys.bus.clio.irq_clears);
+println!("--- Last {} SWIs ---", sys.swi_log.len());
+for s in &sys.swi_log {
+    println!("  {s}");
+}
+
+println!("status_fifo len: {:04X}", sys.bus.xbus.status_fifo.len());
+let read_cstr = |bus: &crate::threedo::threedo_bus::ThreeDoBus, mut addr: u32| -> String {
+    let mut s = String::new();
+    if addr == 0 || addr >= 0x0310_0000 { return s; }
+    for _ in 0..32 {
+        let w = bus.read32_peek(addr & !3);
+        let b = w.to_be_bytes()[(addr & 3) as usize];
+        if b == 0 { break; }
+        s.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' });
+        addr += 1;
+    }
+    s
+};
+
+let kb_ptr = sys.bus.read32_peek(0x0002_C7E0);
+let kb = sys.bus.read32_peek(kb_ptr);
+let dev_list = sys.bus.read32_peek(kb + 0x84);
+let tail = dev_list + 0x18;
+let mut node = sys.bus.read32_peek(dev_list + 0x14);
+println!("--- Devices in [KB+0x84] (KB={kb:08X}, list={dev_list:08X}) ---");
+for _ in 0..32 {
+    if node == 0 || node == tail { break; }
+    let item = sys.bus.read32_peek(node + 0x14);
+    let name_ptr = sys.bus.read32_peek(node + 0x10);
+    println!("  node={node:08X} item={item:08X} name=\"{}\"", read_cstr(&sys.bus, name_ptr));
+    node = sys.bus.read32_peek(node);
+}
+
+println!("--- XBUS unit 0 struct @ 0x001FE920 ---");
+for a in (0x001F_E920u32..0x001F_E954).step_by(4) {
+    println!("  +{:02X}: {:08X}", a - 0x001F_E920, sys.bus.read32_peek(a));
 }
 
         println!("Unhandled MMIO ({} unique):", sys.bus.unhandled_mmio.len());
