@@ -364,6 +364,18 @@ pub const EXC_TLBS: u32 = 3;
 pub const EXC_ADEL: u32 = 4;
 pub const EXC_ADES: u32 = 5;
 pub const EXC_SYSCALL: u32 = 8;
+
+/// EE syscalls by number (v1 + 128), for the speed report (`syscall_top`)
+static SYSCALLS: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+
+/// The most frequent syscalls since the last call: (number, count), and the total
+pub fn syscall_top(n: usize) -> (Vec<(i32, u64)>, u64) {
+    let mut v: Vec<(i32, u64)> = (0..256).map(|k| (k as i32 - 128, SYSCALLS[k].swap(0, std::sync::atomic::Ordering::Relaxed))).filter(|x| x.1 > 0).collect();
+    let total = v.iter().map(|x| x.1).sum();
+    v.sort_by_key(|x| std::cmp::Reverse(x.1));
+    v.truncate(n);
+    (v, total)
+}
 pub const EXC_BREAK: u32 = 9;
 pub const EXC_RI: u32 = 10;
 pub const EXC_CPU: u32 = 11;
@@ -448,6 +460,13 @@ pub struct R5900 {
     /// straight before an ERET does nothing (as PCSX2's recompiler).
     #[serde(default)]
     pub(crate) di_at: Option<u32>,
+    /// RotateThreadReadyQueue (syscall 2Bh, a yield) in a tight loop: the pc and cycle of
+    /// the last one, how many came in a row; `yield_now` once that's a spin (the JIT then
+    /// lets a few slices pass: `Jit::yield_skip`)
+    #[serde(skip)]
+    pub(crate) yield_at: (u32, u64, u32),
+    #[serde(skip)]
+    pub(crate) yield_now: bool,
     #[serde(skip)]
     trace: Vec<(u32, u32, u32, u32)>,
     #[serde(skip)]
@@ -487,7 +506,7 @@ impl R5900 {
             cop0: [0; 32], fpr: [0; 32], acc: 0, fcr31: 0,
             tlb: vec![TlbEntry::default(); 48],
             map: vec![0; 1 << 20], mapped: Vec::new(),
-            scratch: vec![0; 0x4000], irq: 0, cycles: 0, pccr: 0, pcr: [0; 2], pc_sync: 0, di_at: None,
+            scratch: vec![0; 0x4000], irq: 0, cycles: 0, pccr: 0, pcr: [0; 2], pc_sync: 0, di_at: None, yield_at: (0, 0, 0), yield_now: false,
             trace: Vec::new(), trace_pos: 0, trace_dumped: false, last_exception: None, tlb_gen: 0,
         };
         c.reset();
@@ -554,6 +573,22 @@ impl R5900 {
 
     /// A level 1 exception (`refill`: a TLB miss, which has its own vector unless EXL)
     pub fn exception_l1(&mut self, code: u32, refill: bool) {
+        if code == EXC_SYSCALL {
+            // a yield from the same place, soon after the last one: a spin (any other
+            // syscall breaks the run)
+            if self.gpr[3] as u32 == 0x2B {
+                let (pc, cyc, n) = self.yield_at;
+                let n = if pc == self.cur_pc && self.cycles.wrapping_sub(cyc) < 4000 { n + 1 } else { 1 };
+                self.yield_at = (self.cur_pc, self.cycles, n);
+                if n >= 3 { self.yield_now = true; }
+            } else {
+                self.yield_at.2 = 0;
+            }
+            // (speed report: syscalls by number, v1 -128..127)
+            let k = ((self.gpr[3] as u32 as i32).clamp(-128, 127) + 128) as usize;
+            let c = &SYSCALLS[k];
+            c.store(c.load(std::sync::atomic::Ordering::Relaxed) + 1, std::sync::atomic::Ordering::Relaxed);
+        }
         if code == EXC_SYSCALL && tl_on() {
             let r = &self.gpr;
             tl(&format!("EE syscall {:X} a0 {:X} a1 {:X} a2 {:X} (pc {:08X} ra {:08X})", r[3] as u32 as i32, r[4] as u32, r[5] as u32, r[6] as u32, self.cur_pc, r[31] as u32));

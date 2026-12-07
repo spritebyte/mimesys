@@ -26,13 +26,16 @@ pub struct Ctx {
     // the texture
     tbp: u32, tbw: u32, tpsm: u32, tcc: bool, tfx: u32,
     cpsm: u32, clut_base: u32,
-    wms: u32, wmt: u32, minu: u32, maxu: u32, minv: u32, maxv: u32,
+    /// the wrap modes as (lo, hi, and, or): `wrap_k`
+    wu: Wrap, wv: Wrap,
     ta0: i32, ta1: i32, aem: bool,
     tw: u32, th: u32,
     /// bilinear texture filtering (TEX1 MMAG / MMIN; no mipmaps: the MIPMAP_LINEAR
     /// minifying modes filter level 0)
     linear: bool,
     fogcol: [i32; 3],
+    /// frame, Z and texture addressing split into row and column parts (`Swz`)
+    fsw: Swz, zsw: Swz, tsw: Swz,
 }
 
 /// A pixel's colour (RGB) and alpha from a stored value (display and blending)
@@ -134,13 +137,16 @@ impl Gs {
             tcc: tex0 >> 34 & 1 != 0, tfx: bits(tex0, 35, 2),
             // CPSM 1 (CT24) is a 32-bit CLUT too (PCSX2; KH1's logo screens use it)
             cpsm: if cpsm == 1 { 0 } else { cpsm }, clut_base: if cpsm <= 1 { (csa & 15) * 16 } else { csa * 16 },
-            wms: bits(cl, 0, 2), wmt: bits(cl, 2, 2),
-            minu: bits(cl, 4, 10), maxu: bits(cl, 14, 10), minv: bits(cl, 24, 10), maxv: bits(cl, 34, 10),
+            wu: Wrap::new(bits(cl, 0, 2), 1 << bits(tex0, 26, 4).min(10), bits(cl, 4, 10), bits(cl, 14, 10)),
+            wv: Wrap::new(bits(cl, 2, 2), 1 << bits(tex0, 30, 4).min(10), bits(cl, 24, 10), bits(cl, 34, 10)),
             ta0: bits(texa, 0, 8) as i32, ta1: bits(texa, 32, 8) as i32, aem: texa >> 15 & 1 != 0,
             tw: 1 << bits(tex0, 26, 4).min(10),
             th: 1 << bits(tex0, 30, 4).min(10),
             linear: self.tex_linear(k).0,
             fogcol: [bits(fog, 0, 8) as i32, bits(fog, 8, 8) as i32, bits(fog, 16, 8) as i32],
+            fsw: Swz::new(fpsm, bits(frame, 0, 9) * 32, bits(frame, 16, 6)),
+            zsw: Swz::new(zpsm, bits(zbuf, 0, 9) * 32, bits(frame, 16, 6)),
+            tsw: Swz::new(bits(tex0, 20, 6), bits(tex0, 0, 14), bits(tex0, 14, 6)),
         }
     }
 
@@ -183,8 +189,21 @@ impl Gs {
         let zr = c.zte.then(|| Target { bp: c.zbp, bw: c.fbw, psm: c.zpsm, pages: pages_of(c.zbp, c.fbw, ph(c.zpsm), y0, y1) });
         let zalone = zr.as_ref().is_some_and(|z| z.pages.overlaps(&fr.pages));
         let mut alone = zalone;
+        // (pixels in order, one at a time: its frame, Z or texture share pages)
+        let mut seq = zalone;
         let clash = |t: &Target, b: &Batch| b.targets.iter().any(|e| (e.bp, e.bw, e.psm) != (t.bp, t.bw, t.psm) && e.pages.overlaps(&t.pages));
         if clash(&fr, &self.batch) || zr.as_ref().is_some_and(|z| clash(z, &self.batch)) { self.flush_with(0); }
+        // writing pages a row-local sprite read through another layout (rows would differ)
+        if let Some((bp, bw, psm, p)) = self.batch.rl {
+            if [Some(&fr), zr.as_ref()].into_iter().flatten().any(|t| (t.bp, t.bw, t.psm) != (bp, bw, psm) && t.pages.overlaps(&p)) { self.flush_with(0); }
+        }
+        // a sprite reading its own frame buffer, each pixel row only that row (DQ8's in-place
+        // blur columns): not alone, and with others like it in a batch (`Batch::rl`)
+        let rowlocal = match &k {
+            Kind::Sprite(a, b) if c.tme && !zalone && (c.tbp, c.tbw, c.tpsm) == (c.fbp, c.fbw, c.fpsm) && row_local_on() => sprite_rows_local(&c, a, b, y0, y1) && sprite_cols_inside(&c, a, b, x0, x1),
+            _ => false,
+        };
+        if rowlocal && self.batch.rl.is_some_and(|(bp, bw, psm, _)| (bp, bw, psm) != (c.fbp, c.fbw, c.fpsm)) { self.flush_with(0); }
         let own = fr.pages | zr.as_ref().map_or(Pages::default(), |z| z.pages);
         // drawing over pages an earlier primitive of the batch reads as a texture: another
         // thread's band could overwrite texels before that primitive's band has read them
@@ -194,18 +213,46 @@ impl Gs {
         let area = ((x1 - x0 + 1) as u64) * ((y1 - y0 + 1) as u64);
         let mut snap = None;
         if c.tme {
-            let tex = pages_of(c.tbp, c.tbw, ph(c.tpsm), 0, c.th as i32 - 1);
-            if tex.overlaps(&self.batch.written) { self.flush_with(0); }
+            // the texture rows it can read: a sprite's own (DQ8 copies a 512x448 picture from a
+            // 512x512 texture in 16-pixel columns; rows 448+ are the frame's first pages, so
+            // with the texture's whole height every column was drawn alone); else all
+            let (r0, r1) = match &k {
+                Kind::Sprite(a, b) if exact_bounds() && tex_rows_on() => sprite_tex_rows(&c, a, b, y0, y1).unwrap_or((0, c.th as i32 - 1)),
+                _ => (0, c.th as i32 - 1),
+            };
+            let tex = pages_of(c.tbp, c.tbw, ph(c.tpsm), r0, r1);
+            if rowlocal {
+                // (its own buffer's earlier writes are by the same rows' threads: only other
+                // layouts' writes there flush)
+                let other = self.batch.targets.iter().filter(|e| (e.bp, e.bw, e.psm) != (c.fbp, c.fbw, c.fpsm)).fold(Pages::default(), |p, e| p | e.pages);
+                if tex.overlaps(&other) { self.flush_with(0); }
+            } else if tex.overlaps(&self.batch.written) { self.flush_with(0); }
             let talone = tex.overlaps(&own);
-            if talone && !zalone && area >= SNAP_AREA && snap_on() {
+            if rowlocal {
+                seq |= talone;
+                let p = self.batch.rl.map_or(Pages::default(), |r| r.3) | tex;
+                self.batch.rl = Some((c.fbp, c.fbw, c.fpsm, p));
+            } else if talone && !zalone && area >= SNAP_AREA && snap_on() {
                 // reading pages it draws to, but big: drawn by all threads in a batch of its
                 // own, every texel read from a copy of the texture taken at its turn
                 self.flush_with(0);
                 snap = Some(tex);
             } else {
                 alone |= talone;
+                seq |= talone;
             }
-            self.batch.read = self.batch.read | tex;
+            // (debug, PS2_GS_ALONE_LOG=1: why a primitive is drawn alone)
+            if (talone || zalone) && alone_log() {
+                if let Kind::Sprite(a, b) = &k {
+                    crate::dlog!("GS alone sprite: xy {},{} - {},{} uv {},{} - {},{} st {},{} - {},{} q {} fst {} linear {} wrap {:?} {:?} tex rows {:?}",
+                        a.x as f32 / 16.0, a.y as f32 / 16.0, b.x as f32 / 16.0, b.y as f32 / 16.0, a.u as f32 / 16.0, a.v as f32 / 16.0, b.u as f32 / 16.0, b.v as f32 / 16.0,
+                        a.s, a.t, b.s, b.t, b.q, c.fst as u8, c.linear as u8, (c.wu.lo, c.wu.hi, c.wu.and, c.wu.or), (c.wv.lo, c.wv.hi, c.wv.and, c.wv.or), sprite_tex_rows(&c, a, b, y0, y1));
+                }
+                crate::dlog!("GS alone: Z {} texture {} area {area} rows {y0}..{y1} x {x0}..{x1} fbp {:X} fbw {} fpsm {:X} zbp {:X} zpsm {:X} zte {} tbp {:X} tbw {} tpsm {:X} tw {} th {} kind {}",
+                    zalone as u8, talone as u8, c.fbp, c.fbw, c.fpsm, c.zbp, c.zpsm, c.zte as u8, c.tbp, c.tbw, c.tpsm, c.tw, c.th,
+                    match k { Kind::Point(..) => 'P', Kind::Line(..) => 'L', Kind::Sprite(..) => 'S', Kind::Tri(..) => 'T' });
+            }
+            if !rowlocal { self.batch.read = self.batch.read | tex; }
         }
         self.batch.written = self.batch.written | own;
         for t in [Some(fr), zr].into_iter().flatten() {
@@ -222,7 +269,7 @@ impl Gs {
             self.batch.last_gen = cg;
         }
         let ci = (self.batch.ctxs.len() - 1) as u32;
-        self.batch.cmds.push(Cmd { ci, k, y0, y1 });
+        self.batch.cmds.push(Cmd { ci, k, y0, y1, seq });
         if let Some(t) = snap {
             self.batch.snap = Some(t);
             self.flush_with(0);
@@ -277,7 +324,8 @@ impl Gs {
     }
 
     /// Queue work that touches VRAM (or the drawing side's CLUT), after what's queued
-    pub(super) fn queue_task(&mut self, f: impl FnOnce(&mut [u8], &mut [u32]) + Send + 'static) {
+    /// (`kind` for the speed report: `TASK_*`)
+    pub(super) fn queue_task(&mut self, kind: usize, f: impl FnOnce(&mut [u8], &mut [u32]) + Send + 'static) {
         self.pend_start();
         let (vram, clut) = (VramPtr(self.vram.as_mut_ptr()), self.pend.clut.clone());
         let task: Box<dyn FnOnce() + Send> = Box::new(move || {
@@ -285,7 +333,7 @@ impl Gs {
             let mem = unsafe { std::slice::from_raw_parts_mut(vram.ptr(), mem::VRAM_SIZE) };
             f(mem, &mut clut.lock().unwrap());
         });
-        dispatcher().send(Op::Task(task, self.pend.done.clone())).expect("GS dispatcher");
+        dispatcher().send(Op::Task(task, kind, self.pend.done.clone())).expect("GS dispatcher");
         self.pend.submitted += 1;
     }
 
@@ -313,13 +361,15 @@ impl Gs {
         // 16-row bands handed out as threads finish; each band runs every primitive that
         // reaches it, in order, so every pixel sees the same sequence as one thread would
         let (lo, hi) = batch.cmds.iter().fold((i32::MAX, i32::MIN), |(l, h), c| (l.min(c.y0), h.max(c.y1)));
-        let nb = ((hi - lo) / BAND + 1) as usize;
+        let band = band_rows();
+        let nb = ((hi - lo) / band + 1) as usize;
         let single = n <= 1;
         let job = std::sync::Arc::new(Job {
             cmds: batch.cmds, ctxs: batch.ctxs, clut: Default::default(), pclut: self.pend.clut.clone(),
-            vram: VramPtr(self.vram.as_mut_ptr()), snap: batch.snap, lo, nb, single,
+            vram: VramPtr(self.vram.as_mut_ptr()), snap: batch.snap, lo, nb, band, single,
             threads: if single { 1 } else { n.min(nb) },
             next: Default::default(), total: Default::default(), busy: Default::default(),
+            t_sub: Default::default(), lag: Default::default(),
             area: batch.area, alone: threads == 1,
         });
         dispatcher().send(Op::Draw(job.clone(), self.pend.done.clone())).expect("GS dispatcher");
@@ -330,7 +380,13 @@ impl Gs {
     }
 }
 
-const BAND: i32 = 16;
+/// Rows a band (PS2_GS_BAND=n overrides; 16 before 0406). Smaller bands even out the
+/// threads' shares (the last bands decide a batch's end) for a little more setup per band:
+/// Splinter Cell's level simulated with 8 threads, 16 rows: 5.3 threads busy, 8: 6.0
+fn band_rows() -> i32 {
+    static N: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PS2_GS_BAND").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(8).clamp(1, 2048))
+}
 
 /// PS2_GS_CTX_CACHE=0: the drawing settings worked out for every primitive
 fn cache_on() -> bool {
@@ -358,11 +414,12 @@ fn snap_buf() -> &'static VramPtr {
     B.get_or_init(|| VramPtr(Box::leak(vec![0u8; mem::VRAM_SIZE].into_boxed_slice()).as_mut_ptr()))
 }
 
-/// Bounding-box area a drawing thread gets per batch (PS2_GS_SPLIT=n overrides; before
-/// 0340: batches under 40 000 ran on one thread, bigger ones on all)
+/// Bounding-box area a drawing thread gets per batch (PS2_GS_SPLIT=n overrides; 8000 before
+/// 0413, where Greg's DQ8 / Splinter Cell runs had 2000 and 500 a little better or the same;
+/// before 0340: batches under 40 000 ran on one thread, bigger ones on all)
 fn split_area() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *N.get_or_init(|| std::env::var("PS2_GS_SPLIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(8_000).max(1))
+    *N.get_or_init(|| std::env::var("PS2_GS_SPLIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1_000).max(1))
 }
 
 /// Work handed to the drawing side and not yet waited for
@@ -389,7 +446,7 @@ struct Done { m: std::sync::Mutex<u64>, cv: std::sync::Condvar }
 
 enum Op {
     Draw(std::sync::Arc<Job>, std::sync::Arc<Done>),
-    Task(Box<dyn FnOnce() + Send>, std::sync::Arc<Done>),
+    Task(Box<dyn FnOnce() + Send>, usize, std::sync::Arc<Done>),
 }
 
 /// One thread that takes the queued work in order: batches run on the pool, the rest here
@@ -401,6 +458,7 @@ fn dispatcher() -> &'static std::sync::mpsc::Sender<Op> {
             while let Ok(op) = rx.recv() {
                 let done = match op {
                     Op::Draw(job, done) => {
+                        let t0 = std::time::Instant::now();
                         let _ = job.clut.set(job.pclut.lock().unwrap().clone());
                         if let Some(p) = &job.snap {
                             // SAFETY: earlier work is done and this batch hasn't started
@@ -411,11 +469,28 @@ fn dispatcher() -> &'static std::sync::mpsc::Sender<Op> {
                                 }
                             }
                         }
+                        let t1 = std::time::Instant::now();
+                        let _ = job.t_sub.set(t1);
                         pool().submit(job.threads, &job);
                         pool().wait();
+                        use std::sync::atomic::Ordering::Relaxed;
+                        DSTAT.snap_ns.fetch_add((t1 - t0).as_nanos() as u64, Relaxed);
+                        DSTAT.batch_ns.fetch_add(t1.elapsed().as_nanos() as u64, Relaxed);
+                        DSTAT.batch_slots.fetch_add(t1.elapsed().as_nanos() as u64 * job.threads as u64, Relaxed);
+                        DSTAT.batch_busy.fetch_add(job.busy.load(Relaxed), Relaxed);
+                        DSTAT.lag_ns.fetch_add(job.lag.load(Relaxed), Relaxed);
+                        DSTAT.starts.fetch_add(job.threads as u64, Relaxed);
                         done
                     }
-                    Op::Task(f, done) => { f(); done }
+                    Op::Task(f, kind, done) => {
+                        let t0 = std::time::Instant::now();
+                        f();
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        DSTAT.task_ns.fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                        DSTAT.task_k[kind.min(3)].fetch_add(ns, std::sync::atomic::Ordering::Relaxed);
+                        DSTAT.task_n[kind.min(3)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        done
+                    }
                 };
                 *done.m.lock().unwrap() += 1;
                 done.cv.notify_all();
@@ -425,7 +500,41 @@ fn dispatcher() -> &'static std::sync::mpsc::Sender<Op> {
     })
 }
 
+/// The dispatcher's time (speed report, `dispatch_stats`): batches (wall, wall × their
+/// threads, threads' busy time), texture snapshot copies, other tasks (uploads, display
+/// readout), and how long threads took to start after a batch was handed over
+#[derive(Default)]
+pub struct DispatchStats {
+    pub batch_ns: std::sync::atomic::AtomicU64,
+    pub batch_slots: std::sync::atomic::AtomicU64,
+    pub batch_busy: std::sync::atomic::AtomicU64,
+    pub snap_ns: std::sync::atomic::AtomicU64,
+    pub task_ns: std::sync::atomic::AtomicU64,
+    pub lag_ns: std::sync::atomic::AtomicU64,
+    pub starts: std::sync::atomic::AtomicU64,
+    /// tasks by kind (`TASK_*`): ns, count
+    pub task_k: [std::sync::atomic::AtomicU64; 4],
+    pub task_n: [std::sync::atomic::AtomicU64; 4],
+}
+
+/// Dispatcher task kinds: local -> local copy, host -> local upload, CLUT load, display readout
+pub const TASK_COPY: usize = 0;
+pub const TASK_UPLOAD: usize = 1;
+pub const TASK_CLUT: usize = 2;
+pub const TASK_DISPLAY: usize = 3;
+pub static DSTAT: DispatchStats = DispatchStats {
+    batch_ns: std::sync::atomic::AtomicU64::new(0), batch_slots: std::sync::atomic::AtomicU64::new(0),
+    batch_busy: std::sync::atomic::AtomicU64::new(0), snap_ns: std::sync::atomic::AtomicU64::new(0),
+    task_ns: std::sync::atomic::AtomicU64::new(0), lag_ns: std::sync::atomic::AtomicU64::new(0),
+    starts: std::sync::atomic::AtomicU64::new(0),
+    task_k: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
+    task_n: [const { std::sync::atomic::AtomicU64::new(0) }; 4],
+};
+
 struct Job {
+    /// when the dispatcher handed it to the pool, and the threads' summed start delays
+    t_sub: std::sync::OnceLock<std::time::Instant>,
+    lag: std::sync::atomic::AtomicU64,
     cmds: Vec<Cmd>,
     ctxs: Vec<Ctx>,
     /// the CLUT as it is when the batch's turn comes
@@ -436,6 +545,8 @@ struct Job {
     snap: Option<Pages>,
     lo: i32,
     nb: usize,
+    /// rows a band
+    band: i32,
     single: bool,
     threads: usize,
     next: std::sync::atomic::AtomicUsize,
@@ -444,6 +555,13 @@ struct Job {
     /// for `batch_stats`: bounding-box area, drawn alone, 16-row bands
     area: u64,
     alone: bool,
+}
+
+/// PS2_GS_BANDS=n (debug, replay with one thread): each batch's band times and the thread
+/// count it would get with n threads
+pub fn band_stats() -> Option<&'static (std::sync::Mutex<Vec<(usize, Vec<u64>)>>, usize)> {
+    static S: std::sync::OnceLock<Option<(std::sync::Mutex<Vec<(usize, Vec<u64>)>>, usize)>> = std::sync::OnceLock::new();
+    S.get_or_init(|| std::env::var("PS2_GS_BANDS").ok().and_then(|v| v.parse().ok()).map(|n| (std::sync::Mutex::new(Vec::new()), n))).as_ref()
 }
 
 /// PS2_GS_BSTATS=1 (debug): per batch (area, alone, bands, prims, pixels, drawing ns)
@@ -456,6 +574,7 @@ impl Job {
     fn work(&self) {
         use std::sync::atomic::Ordering::Relaxed;
         let t0 = std::time::Instant::now();
+        if let Some(t) = self.t_sub.get() { self.lag.fetch_add(t0.saturating_duration_since(*t).as_nanos() as u64, Relaxed); }
         // SAFETY: the GS doesn't touch the pages a batch uses until it has been waited
         // for (`sync`); bands are disjoint rows, so no two threads touch one pixel of a
         // frame or Z buffer; textures a batch reads aren't written in it (before or after
@@ -465,15 +584,27 @@ impl Job {
         let clut: &[u32; 512] = self.clut.get().expect("CLUT").as_slice().try_into().expect("CLUT size");
         // textures: the copy for a snapshot batch, else VRAM itself
         let tex = if self.snap.is_some() { snap_buf().ptr() as *const u8 } else { self.vram.ptr() as *const u8 };
-        let mut r = Raster { vram: mem, tex, clut, y0: 0, y1: 2048, pixels: 0 };
-        if self.single {
+        let mut r = Raster { vram: mem, tex, clut, y0: 0, y1: 2048, pixels: 0, sp: None };
+        if let Some(bs) = band_stats() {
+            // (debug) every band in turn, timed, with the thread count `flush_with` would give
+            let mut v = Vec::new();
+            for k in 0..self.nb {
+                let t = std::time::Instant::now();
+                r.y0 = self.lo + k as i32 * self.band;
+                r.y1 = r.y0 + self.band;
+                for cmd in &self.cmds { if cmd.y1 >= r.y0 && cmd.y0 < r.y1 { r.draw(&self.ctxs[cmd.ci as usize], cmd); } }
+                v.push(t.elapsed().as_nanos() as u64);
+            }
+            let n = if self.alone { 1 } else { ((self.area / split_area()) as usize).clamp(1, bs.1) };
+            bs.0.lock().unwrap().push((n, v));
+        } else if self.single {
             for cmd in &self.cmds { r.draw(&self.ctxs[cmd.ci as usize], cmd); }
         } else {
             loop {
                 let k = self.next.fetch_add(1, Relaxed);
                 if k >= self.nb { break; }
-                r.y0 = self.lo + k as i32 * BAND;
-                r.y1 = r.y0 + BAND;
+                r.y0 = self.lo + k as i32 * self.band;
+                r.y1 = r.y0 + self.band;
                 for cmd in &self.cmds { if cmd.y1 >= r.y0 && cmd.y0 < r.y1 { r.draw(&self.ctxs[cmd.ci as usize], cmd); } }
             }
         }
@@ -490,6 +621,16 @@ struct Pool {
     /// one per thread: a batch wakes only the threads it uses
     go: Vec<std::sync::Condvar>,
     done: std::sync::Condvar,
+    /// `round` and whether threads are still at work, readable without the lock (spinning)
+    round_a: std::sync::atomic::AtomicU64,
+    left_a: std::sync::atomic::AtomicU64,
+}
+
+/// PS2_GS_SPIN=µs: idle drawing threads (and the dispatcher waiting for a batch's end)
+/// spin that long before sleeping (default 0: sleep at once)
+fn spin_ns() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PS2_GS_SPIN").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(100_000) * 1000)
 }
 struct PoolState { round: u64, want: usize, left: usize, job: Option<JobPtr> }
 #[derive(Clone, Copy)]
@@ -503,6 +644,7 @@ fn pool() -> &'static Pool {
         let p: &'static Pool = Box::leak(Box::new(Pool {
             m: std::sync::Mutex::new(PoolState { round: 0, want: 0, left: 0, job: None }),
             go: (0..draw_threads().max(1)).map(|_| std::sync::Condvar::new()).collect(), done: std::sync::Condvar::new(),
+            round_a: Default::default(), left_a: Default::default(),
         }));
         for id in 0..draw_threads().max(1) {
             std::thread::Builder::new().name(format!("gs-draw-{id}")).spawn(move || {
@@ -510,8 +652,18 @@ fn pool() -> &'static Pool {
                 loop {
                     let job = {
                         let mut g = p.m.lock().unwrap();
+                        let mut spun = false;
                         loop {
                             if g.round != seen { seen = g.round; if id < g.want { break; } }
+                            // (PS2_GS_SPIN: watch for the next batch a while before sleeping)
+                            if !spun && spin_ns() > 0 {
+                                drop(g);
+                                let t = std::time::Instant::now();
+                                while p.round_a.load(std::sync::atomic::Ordering::Acquire) == seen && (t.elapsed().as_nanos() as u64) < spin_ns() { std::hint::spin_loop(); }
+                                spun = true;
+                                g = p.m.lock().unwrap();
+                                continue;
+                            }
                             g = p.go[id].wait(g).unwrap();
                         }
                         g.job.unwrap()
@@ -520,7 +672,7 @@ fn pool() -> &'static Pool {
                     unsafe { (*job.0).work() };
                     let mut g = p.m.lock().unwrap();
                     g.left -= 1;
-                    if g.left == 0 { p.done.notify_all(); }
+                    if g.left == 0 { p.left_a.store(0, std::sync::atomic::Ordering::Release); p.done.notify_all(); }
                 }
             }).expect("GS draw thread");
         }
@@ -536,11 +688,17 @@ impl Pool {
         // one GS at a time (tests run several): the slot frees when its owner waits
         while g.job.is_some() { g = self.done.wait(g).unwrap(); }
         g.round += 1; g.want = n; g.left = n; g.job = Some(JobPtr(job));
+        self.left_a.store(n as u64, std::sync::atomic::Ordering::Release);
+        self.round_a.store(g.round, std::sync::atomic::Ordering::Release);
         drop(g);
         for c in &self.go[..n] { c.notify_one(); }
     }
 
     fn wait(&self) {
+        if spin_ns() > 0 {
+            let t = std::time::Instant::now();
+            while self.left_a.load(std::sync::atomic::Ordering::Acquire) != 0 && (t.elapsed().as_nanos() as u64) < spin_ns() { std::hint::spin_loop(); }
+        }
         let mut g = self.m.lock().unwrap();
         while g.left > 0 { g = self.done.wait(g).unwrap(); }
         g.job = None;
@@ -561,7 +719,10 @@ pub fn draw_threads() -> usize {
     *N.get_or_init(|| {
         // PS2_GS_THREADS=n overrides (testing)
         if let Some(n) = std::env::var("PS2_GS_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { return n.clamp(1, 32); }
-        std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(1).clamp(1, 12)
+        // half the logical CPUs (about one a core): Splinter Cell's level on a 16-thread
+        // Ryzen ran the same speed with 6, 8, 10 or 12 (27 / 30 / 35 / 38 ns a pixel: SMT
+        // siblings share a core) while fewer left the EE more room (0402)
+        (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).clamp(1, 12)
     })
 }
 
@@ -571,11 +732,18 @@ pub enum Kind { Point(Vertex), Line(Vertex, Vertex), Sprite(Vertex, Vertex), Tri
 
 #[derive(Clone, Copy)]
 /// A queued primitive: its settings (`ci` into the batch's `ctxs`), shape and rows
-pub struct Cmd { ci: u32, k: Kind, y0: i32, y1: i32 }
+///
+/// `seq`: its frame, Z buffer or texture share pages, so a pixel's writes can change what
+/// the next pixel reads: spans of one pixel (`Span`)
+pub struct Cmd { ci: u32, k: Kind, y0: i32, y1: i32, seq: bool }
 
 /// The queue (not saved: it's empty between frames)
 #[derive(Default)]
-pub struct Batch { cmds: Vec<Cmd>, ctxs: Vec<Ctx>, last_gen: u64, area: u64, written: Pages, read: Pages, targets: Vec<Target>, snap: Option<Pages> }
+///
+/// `rl`: pages row-local sprites read from their own frame buffer (bp, bw, psm): each pixel
+/// row reads only itself, so the thread drawing that row keeps every read in order
+pub struct Batch { cmds: Vec<Cmd>, ctxs: Vec<Ctx>, last_gen: u64, area: u64, written: Pages, read: Pages, targets: Vec<Target>, snap: Option<Pages>,
+    rl: Option<(u32, u32, u32, Pages)> }
 
 /// A buffer the batch draws to
 #[derive(Clone, Copy)]
@@ -624,6 +792,8 @@ struct Raster<'a> {
     y0: i32,
     y1: i32,
     pixels: u64,
+    /// the span buffer, kept between primitives
+    sp: Option<Box<Span>>,
 }
 
 /// Frame formats with their own copy of the pixel pipeline (the rest share F_ANY's)
@@ -638,6 +808,154 @@ const T_8: u8 = 2;
 const T_4: u8 = 3;
 const T_ANY: u8 = 4;
 
+/// Z formats likewise (for the Z buffer's reads and writes): Z32, Z24, Z16, Z16S, any
+const Z_32: u8 = 0;
+const Z_24: u8 = 1;
+const Z_16: u8 = 2;
+const Z_16S: u8 = 3;
+const Z_ANY: u8 = 4;
+
+#[inline(always)]
+fn zpsm_of<const Z: u8>(c: &Ctx) -> u32 { match Z { Z_32 => PSMZ32, Z_24 => PSMZ24, Z_16 => PSMZ16, Z_16S => PSMZ16S, _ => c.zpsm } }
+
+/// Pixels a span holds (`Span`)
+const SPAN: usize = 64;
+
+/// Up to SPAN pixels of a row between the pipeline's stages, so that each stage's settings
+/// are looked at once a span. The pixels don't touch each other's bytes (one row; a
+/// primitive whose buffers share pages takes spans of one: `Cmd::seq`), so their order
+/// between stages doesn't matter
+struct Span {
+    n: usize,
+    /// each kept pixel's place in the span as it came
+    idx: [u16; SPAN],
+    fa: [usize; SPAN], za: [usize; SPAN],
+    zin: [u32; SPAN], z: [u32; SPAN], dst: [u32; SPAN],
+    /// colour and texel as RGBA8 (R in the low byte: every channel is 0..=255 until blending)
+    col: [u32; SPAN], tx: [u32; SPAN], fog: [i32; SPAN],
+    flags: [u8; SPAN],
+}
+
+impl Span {
+    fn new() -> Self {
+        Span { n: 0, idx: [0; SPAN], fa: [0; SPAN], za: [0; SPAN], zin: [0; SPAN], z: [0; SPAN], dst: [0; SPAN],
+            col: [0; SPAN], tx: [0; SPAN], fog: [0; SPAN], flags: [0; SPAN] }
+    }
+}
+
+/// The texture function over a span
+#[inline(always)]
+fn tfx_span<const TFX: u8, const TCC: bool>(sp: &mut Span) {
+    for k in 0..sp.n.min(SPAN) { sp.col[k] = tfx_px::<TFX, TCC>(sp.tx[k], sp.col[k]); }
+}
+
+/// The texture function for one pixel (texel `t`, colour `f`; RGBA8 both):
+/// m(t, f) = min((t f) >> 7, 255)
+#[inline(always)]
+fn tfx_px<const TFX: u8, const TCC: bool>(t: u32, f: u32) -> u32 {
+    let (ta, fa) = (t >> 24, f >> 24);
+    let m = |t: u32, f: u32| ((t * f) >> 7).min(255);
+    #[cfg(target_arch = "x86_64")]
+    let (mul, add) = unsafe {
+        use std::arch::x86_64::*;
+        let z = _mm_setzero_si128();
+        let (tv, fv) = (_mm_unpacklo_epi8(_mm_cvtsi32_si128(t as i32), z), _mm_unpacklo_epi8(_mm_cvtsi32_si128(f as i32), z));
+        let c255 = _mm_set1_epi16(255);
+        // (t f <= 65025: exact in a 16-bit lane, shifted as unsigned)
+        let mv = _mm_min_epi16(_mm_srli_epi16(_mm_mullo_epi16(tv, fv), 7), c255);
+        let av = _mm_min_epi16(_mm_add_epi16(mv, _mm_set1_epi16(fa as i16)), c255);
+        (_mm_cvtsi128_si32(_mm_packus_epi16(mv, z)) as u32, _mm_cvtsi128_si32(_mm_packus_epi16(av, z)) as u32)
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    let (mul, add) = {
+        let ch = |k: u32| m(t >> k & 255, f >> k & 255);
+        let (r, g, b) = (ch(0), ch(8), ch(16));
+        (r | g << 8 | b << 16, (r + fa).min(255) | (g + fa).min(255) << 8 | (b + fa).min(255) << 16)
+    };
+    let (rgb, a) = match TFX {
+        0 => (mul, if TCC { m(ta, fa) } else { fa }),
+        1 => (t, if TCC { ta } else { fa }),
+        2 => (add, if TCC { (ta + fa).min(255) } else { fa }),
+        _ => (add, if TCC { ta } else { fa }),
+    };
+    rgb & 0xFF_FFFF | a << 24
+}
+
+/// Fog for one pixel: (fog c + (255 - fog) fogcol) >> 8 (<= 65025 before the shift)
+#[inline(always)]
+fn fog_px(col: u32, fog: i32, fc: [i32; 3]) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let z = _mm_setzero_si128();
+        let cv = _mm_unpacklo_epi8(_mm_cvtsi32_si128(col as i32), z);
+        let fcv = _mm_set_epi16(0, 0, 0, 0, 0, fc[2] as i16, fc[1] as i16, fc[0] as i16);
+        let v = _mm_add_epi16(_mm_mullo_epi16(cv, _mm_set1_epi16(fog as i16)), _mm_mullo_epi16(fcv, _mm_set1_epi16((255 - fog) as i16)));
+        let rgb = _mm_cvtsi128_si32(_mm_packus_epi16(_mm_srli_epi16(v, 8), z)) as u32;
+        rgb & 0xFF_FFFF | col & 0xFF00_0000
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let ch = |k: u32, j: usize| (((fog * (col >> k & 255) as i32 + (255 - fog) * fc[j]) >> 8) as u32) << k;
+        ch(0, 0) | ch(8, 1) | ch(16, 2) | col & 0xFF00_0000
+    }
+}
+
+/// Blending's operand choices as lane masks: A, B, D each the source colour, the
+/// destination's or 0 (`(s, d)`: all ones for the one chosen)
+#[derive(Clone, Copy)]
+struct BlendSel { a: (u64, u64), b: (u64, u64), d: (u64, u64) }
+
+impl BlendSel {
+    fn new(asel: [u32; 3]) -> Self {
+        let m = |sel: u32| (if sel & 3 == 0 { !0u64 } else { 0 }, if sel & 3 == 1 { !0u64 } else { 0 });
+        BlendSel { a: m(asel[0]), b: m(asel[1]), d: m(asel[2]) }
+    }
+}
+
+/// ((A - B) C >> 7) + D for R, G, B (source `cs`, destination `cd`, RGBA8), clamped to
+/// 0..=255 or wrapped (& 255): the RGB bytes of the result (top byte: garbage)
+#[inline(always)]
+fn blend_px(cs: u32, cd: u32, cc: i32, sel: &BlendSel, clamp: bool) -> u32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use std::arch::x86_64::*;
+        let z = _mm_setzero_si128();
+        let (sv, dv) = (_mm_unpacklo_epi8(_mm_cvtsi32_si128(cs as i32), z), _mm_unpacklo_epi8(_mm_cvtsi32_si128(cd as i32), z));
+        let pick = |m: (u64, u64)| _mm_or_si128(_mm_and_si128(sv, _mm_cvtsi64_si128(m.0 as i64)), _mm_and_si128(dv, _mm_cvtsi64_si128(m.1 as i64)));
+        let (a, b, d) = (pick(sel.a), pick(sel.b), pick(sel.d));
+        // (A - B) C: -65025..=65025, so the 16-bit lanes' low and high halves make 32
+        let (diff, c) = (_mm_sub_epi16(a, b), _mm_set1_epi16(cc as i16));
+        let p = _mm_unpacklo_epi16(_mm_mullo_epi16(diff, c), _mm_mulhi_epi16(diff, c));
+        let mut r = _mm_add_epi32(_mm_srai_epi32(p, 7), _mm_unpacklo_epi16(d, z));
+        if !clamp { r = _mm_and_si128(r, _mm_set1_epi32(255)); }
+        // (saturating packs: the clamp to 0..=255)
+        let r = _mm_packs_epi32(r, r);
+        _mm_cvtsi128_si32(_mm_packus_epi16(r, r)) as u32
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let pick = |m: (u64, u64), k: u32| ((cs >> k & 255) as i32 & m.0 as i32) | ((cd >> k & 255) as i32 & m.1 as i32);
+        let mut o = 0;
+        for (j, k) in [0u32, 8, 16].into_iter().enumerate() {
+            let v = (((pick(sel.a, k) - pick(sel.b, k)) * cc) >> 7) + pick(sel.d, k);
+            let v = if clamp { v.clamp(0, 255) } else { v & 255 };
+            o |= (v as u32) << (8 * j);
+        }
+        o
+    }
+}
+
+/// The alpha test over a span: a failing pixel's writes become `fail`
+#[inline(always)]
+fn atest_span(sp: &mut Span, fail: u8, pass: impl Fn(i32) -> bool) {
+    for k in 0..sp.n.min(SPAN) { if !pass((sp.col[k] >> 24) as i32) { sp.flags[k] = fail; } }
+}
+
+/// RGBA8 from four channels in 0..=255
+#[inline(always)]
+fn pack4(c: [i32; 4]) -> u32 { c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16 | (c[3] as u32) << 24 }
+
 #[inline(always)]
 fn fpsm_of<const F: u8>(c: &Ctx) -> u32 { match F { F_32 => PSMCT32, F_24 => PSMCT24, F_16 => PSMCT16, _ => c.fpsm } }
 #[inline(always)]
@@ -645,7 +963,103 @@ fn f16_of<const F: u8>(c: &Ctx) -> bool { match F { F_32 | F_24 => false, F_16 =
 #[inline(always)]
 fn tpsm_of<const T: u8>(c: &Ctx) -> u32 { match T { T_32 => PSMCT32, T_8 => PSMT8, T_4 => PSMT4, _ => c.tpsm } }
 
-/// A texture coordinate (whole texels) after the wrap mode
+/// A texture coordinate (whole texels) after the wrap mode, as one formula:: `(p.max(lo).min(hi) as u32 & and) | or`
+#[derive(Clone, Copy, Debug)]
+struct Wrap { lo: i32, hi: i32, and: u32, or: u32 }
+
+impl Wrap {
+    fn new(mode: u32, size: u32, min: u32, max: u32) -> Self {
+        match mode {
+            0 => Wrap { lo: i32::MIN, hi: i32::MAX, and: size.wrapping_sub(1), or: 0 },
+            1 => Wrap { lo: 0, hi: size as i32 - 1, and: !0, or: 0 },
+            // MINU above MAXU: MAX wins (both are 10-bit, so never below 0)
+            2 => Wrap { lo: min as i32, hi: max as i32, and: !0, or: 0 },
+            _ => Wrap { lo: i32::MIN, hi: i32::MAX, and: min, or: max },
+        }
+    }
+    #[inline(always)]
+    fn at(&self, p: i32) -> u32 { (p.max(self.lo).min(self.hi) as u32 & self.and) | self.or }
+    /// Where coordinates lo..=hi land, as one range, when it is one: clamping keeps order;
+    /// repeat inside the texture (and below `and`) changes nothing; else None
+    fn range(&self, lo: i32, hi: i32, size: u32) -> Option<(u32, u32)> {
+        if self.and == !0 && self.or == 0 { return Some((self.at(lo), self.at(hi))); }
+        (self.or == 0 && lo >= self.lo && hi <= self.hi && lo >= 0 && (hi as u32) <= self.and && (hi as u32) < size).then_some((lo as u32, hi as u32))
+    }
+}
+
+/// The texel rows (wrapped) a sprite's pixel rows y0..=y1 read, as `draw_sprite` works
+/// them out: V is linear in the row, so the ends bound it. None when the wrap mode can
+/// scatter them (region repeat, or repeat beyond the texture)
+fn sprite_tex_rows(c: &Ctx, a: &Vertex, b: &Vertex, y0: i32, y1: i32) -> Option<(i32, i32)> {
+    let (mut p, mut q) = (*a, *b);
+    if p.y > q.y { std::mem::swap(&mut p.y, &mut q.y); std::mem::swap(&mut p.v, &mut q.v); std::mem::swap(&mut p.t, &mut q.t); }
+    let h = ((q.y - p.y) as f32).max(1.0);
+    let v_at = |y: i32| {
+        let ky = ((y * 16 - p.y) as f32 / h).clamp(0.0, 1.0);
+        let tt = p.t + (q.t - p.t) * ky;
+        let vv = p.v as f32 + (q.v as f32 - p.v as f32) * ky;
+        tex_coord1(c, tt, b.q, vv as u32, c.th)
+    };
+    // rows read at one end: point: v >> 4; bilinear: (v - 8) >> 4, and the next if weighted
+    let rows = |v: i32| if c.linear { let v = v - 8; (v >> 4, (v >> 4) + (v & 15 != 0) as i32) } else { (v >> 4, v >> 4) };
+    let (e0, e1) = (rows(v_at(y0)), rows(v_at(y1)));
+    let (lo, hi) = (e0.0.min(e1.0), e0.1.max(e1.1));
+    c.wv.range(lo, hi, c.th).map(|(a, b)| (a as i32, b as i32))
+}
+
+fn alone_log() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var_os("PS2_GS_ALONE_LOG").is_some())
+}
+
+/// A sprite whose pixel rows y0..=y1 each read only the same texel row (wrapped; bilinear
+/// with no vertical weight): checked row by row, as `draw_sprite` works V out
+fn sprite_rows_local(c: &Ctx, a: &Vertex, b: &Vertex, y0: i32, y1: i32) -> bool {
+    let (mut p, mut q) = (*a, *b);
+    if p.y > q.y { std::mem::swap(&mut p.y, &mut q.y); std::mem::swap(&mut p.v, &mut q.v); std::mem::swap(&mut p.t, &mut q.t); }
+    let h = ((q.y - p.y) as f32).max(1.0);
+    (y0..=y1).all(|y| {
+        let ky = ((y * 16 - p.y) as f32 / h).clamp(0.0, 1.0);
+        let tt = p.t + (q.t - p.t) * ky;
+        let vv = p.v as f32 + (q.v as f32 - p.v as f32) * ky;
+        let v = tex_coord1(c, tt, b.q, vv as u32, c.th);
+        let (r0, r1) = if c.linear { let v = v - 8; (v >> 4, (v >> 4) + (v & 15 != 0) as i32) } else { (v >> 4, v >> 4) };
+        c.wv.at(r0) == y as u32 && c.wv.at(r1) == y as u32
+    })
+}
+
+/// The texel columns a sprite's pixel columns x0..=x1 read (U is linear in the column, so
+/// the ends bound it) stay inside its frame's width: past it, an address lands in another
+/// page row, 32 or more rows away (DQ8's last blur column reads column 192 of a 192-wide
+/// buffer)
+fn sprite_cols_inside(c: &Ctx, a: &Vertex, b: &Vertex, x0: i32, x1: i32) -> bool {
+    let (mut p, mut q) = (*a, *b);
+    if p.x > q.x { std::mem::swap(&mut p.x, &mut q.x); std::mem::swap(&mut p.u, &mut q.u); std::mem::swap(&mut p.s, &mut q.s); }
+    let w = ((q.x - p.x) as f32).max(1.0);
+    let u_at = |x: i32| {
+        let kx = ((x * 16 - p.x) as f32 / w).clamp(0.0, 1.0);
+        let (s, uu) = (p.s + (q.s - p.s) * kx, p.u as f32 + (q.u as f32 - p.u as f32) * kx);
+        tex_coord1(c, s, b.q, uu as u32, c.tw)
+    };
+    let cols = |u: i32| if c.linear { let u = u - 8; (u >> 4, (u >> 4) + (u & 15 != 0) as i32) } else { (u >> 4, u >> 4) };
+    let (e0, e1) = (cols(u_at(x0)), cols(u_at(x1)));
+    c.wu.range(e0.0.min(e1.0), e0.1.max(e1.1), c.tw).is_some_and(|(lo, hi)| lo < (c.fbw.max(1) * 64) && hi < c.fbw.max(1) * 64)
+}
+
+/// PS2_GS_ROW_LOCAL=0: row-local self-reading sprites drawn alone (before 0414)
+fn row_local_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_ROW_LOCAL").map_or(true, |v| v != "0"))
+}
+
+/// PS2_GS_TEX_ROWS=0: a sprite's texture pages from the texture's whole height (before 0413)
+fn tex_rows_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_TEX_ROWS").map_or(true, |v| v != "0"))
+}
+
+/// (the same as a `match`; kept for reference)
+#[allow(dead_code)]
 #[inline(always)]
 fn wrap(p: i32, size: u32, mode: u32, min: u32, max: u32) -> u32 {
     match mode {
@@ -683,8 +1097,8 @@ impl Raster<'_> {
         match &cmd.k {
             Kind::Point(v) => self.draw_point::<F, T>(c, v),
             Kind::Line(a, b) => self.draw_line::<F, T>(c, a, b),
-            Kind::Sprite(a, b) => self.draw_sprite::<F, T>(c, a, b),
-            Kind::Tri(a, b, d) => self.draw_triangle::<F, T>(c, a, b, d),
+            Kind::Sprite(a, b) => self.draw_sprite::<F, T>(c, a, b, cmd.seq),
+            Kind::Tri(a, b, d) => self.draw_triangle::<F, T>(c, a, b, d, cmd.seq),
         }
     }
 
@@ -720,7 +1134,7 @@ impl Raster<'_> {
 
     /// Sprites: an axis-aligned rectangle; colour and Z from the second vertex,
     /// texture coordinates interpolated corner to corner
-    fn draw_sprite<const F: u8, const T: u8>(&mut self, c: &Ctx, a: &Vertex, b: &Vertex) {
+    fn draw_sprite<const F: u8, const T: u8>(&mut self, c: &Ctx, a: &Vertex, b: &Vertex, seq: bool) {
         let c = *c;
         let (mut p, mut q) = (*a, *b);
         if p.x > q.x { std::mem::swap(&mut p.x, &mut q.x); std::mem::swap(&mut p.u, &mut q.u); std::mem::swap(&mut p.s, &mut q.s); }
@@ -730,33 +1144,85 @@ impl Raster<'_> {
         let y0 = ((p.y + 15) >> 4).max(c.sc[2]).max(0).max(self.y0);
         let y1 = ((q.y + 15) >> 4).min(c.sc[3] + 1).min(self.y1);
         if x0 >= x1 || y0 >= y1 { return; }
+        // no texture, blending or test that can vary: every pixel gets the same value
+        if T == T_NONE && !c.abe && !c.date && (!c.ate || c.atst == 1) && (!c.zte || c.ztst == 1) {
+            return self.fill_sprite::<F>(&c, x0, x1, y0, y1, b);
+        }
         let (w, h) = (((q.x - p.x) as f32).max(1.0), ((q.y - p.y) as f32).max(1.0));
         let rgba = b.rgba.map(|x| x as i32);
-        // the column parts of the texture coordinates, once per sprite
-        let cols: Vec<(f32, f32)> = if T != T_NONE {
+        let fog = b.f as i32;
+        // everything that depends on the column alone, once per sprite: the frame's and
+        // Z's address parts, and the texture's columns (S or U only varies across, T or V
+        // only down: `tex_coord` splits) with their bilinear weight
+        let n = (x1 - x0) as usize;
+        let span = if seq { 1 } else { SPAN };
+        let mut sp = self.sp.take().unwrap_or_else(|| Box::new(Span::new()));
+        let fcols: Vec<(usize, u32)> = (x0..x1).map(|x| c.fsw.col(x as u32)).collect();
+        let zcols: Vec<(usize, u32)> = if c.zte { (x0..x1).map(|x| c.zsw.col(x as u32)).collect() } else { Vec::new() };
+        let tcols: Vec<TexCol> = if T != T_NONE {
             (x0..x1).map(|x| {
                 let kx = ((x * 16 - p.x) as f32 / w).clamp(0.0, 1.0);
-                (p.s + (q.s - p.s) * kx, p.u as f32 + (q.u as f32 - p.u as f32) * kx)
+                let (s, uu) = (p.s + (q.s - p.s) * kx, p.u as f32 + (q.u as f32 - p.u as f32) * kx);
+                let u = tex_coord1(&c, s, b.q, uu as u32, c.tw);
+                TexCol::new(&c, u)
             }).collect()
         } else { Vec::new() };
         for y in y0..y1 {
-            let ky = ((y * 16 - p.y) as f32 / h).clamp(0.0, 1.0);
-            let tt = p.t + (q.t - p.t) * ky;
-            let vv = p.v as f32 + (q.v as f32 - p.v as f32) * ky;
-            for x in x0..x1 {
-                let Some((dst, z)) = self.depth::<F>(&c, x, y, b.z) else { continue };
-                let (u, t) = if T != T_NONE {
-                    let (s, uu) = cols[(x - x0) as usize];
-                    tex_coord(&c, s, tt, b.q, uu as u32, vv as u32)
-                } else { (0, 0) };
-                self.shade::<F, T>(&c, x, y, z, dst, rgba, u, t, b.f as i32);
+            let fr = c.fsw.row(y as u32);
+            let zr = c.zsw.row(y as u32);
+            let trow = if T != T_NONE {
+                let ky = ((y * 16 - p.y) as f32 / h).clamp(0.0, 1.0);
+                let tt = p.t + (q.t - p.t) * ky;
+                let vv = p.v as f32 + (q.v as f32 - p.v as f32) * ky;
+                TexRow::new(&c, tex_coord1(&c, tt, b.q, vv as u32, c.th))
+            } else { TexRow::default() };
+            let mut i0 = 0;
+            while i0 < n {
+                let m = (n - i0).min(span).min(SPAN);
+                for j in 0..m {
+                    sp.fa[j] = c.fsw.at(fr, fcols[i0 + j]);
+                    sp.za[j] = if c.zte { c.zsw.at(zr, zcols[i0 + j]) } else { 0 };
+                    sp.zin[j] = b.z;
+                }
+                self.span_depth::<F>(&c, &mut sp, m);
+                let rgba = pack4(rgba);
+                for k in 0..sp.n.min(SPAN) {
+                    sp.col[k] = rgba;
+                    sp.fog[k] = fog;
+                    if T != T_NONE { sp.tx[k] = self.sample_split::<T>(&c, &trow, &tcols[i0 + sp.idx[k] as usize]); }
+                }
+                self.span_shade::<F, T>(&c, &mut sp);
+                i0 += m;
             }
+        }
+        self.sp = Some(sp);
+    }
+
+    /// A sprite whose pixels all come out the same (`draw_sprite`): the pipeline worked
+    /// out once, then stores (pixel by pixel, frame then Z, as `shade`)
+    fn fill_sprite<const F: u8>(&mut self, c: &Ctx, x0: i32, x1: i32, y0: i32, y1: i32, b: &Vertex) {
+        let (fpsm, f16) = (fpsm_of::<F>(c), f16_of::<F>(c));
+        let mut col = pack4(b.rgba.map(|x| x as i32));
+        if c.fge { col = fog_px(col, b.f as i32, c.fogcol); }
+        let a = if c.fba { col >> 24 | 0x80 } else { col >> 24 };
+        let mut new = col & 0xFF_FFFF | a << 24;
+        if f16 { new = pack16(new); }
+        let (mask, wz, z) = (c.fmask, c.zte && !c.zmsk, b.z.min(c.zmax));
+        for y in y0..y1 {
+            let (fr, zr) = (c.fsw.row(y as u32), c.zsw.row(y as u32));
+            for x in x0..x1 {
+                let fa = c.fsw.at(fr, c.fsw.col_as(fpsm, x as u32));
+                let out = if mask == 0 { new } else { (new & !mask) | (mem::read_at(self.vram, fpsm, fa) & mask) };
+                mem::write_at(self.vram, fpsm, fa, out);
+                if wz { mem::write_at(self.vram, c.zpsm, c.zsw.at(zr, c.zsw.col(x as u32)), z); }
+            }
+            self.pixels += (x1 - x0) as u64;
         }
     }
 
     /// Triangles: edge functions in exact integers on the 12.4 grid (top-left rule), one
     /// span per row; attributes from barycentric weights (w / area, as before)
-    fn draw_triangle<const F: u8, const T: u8>(&mut self, c: &Ctx, a: &Vertex, b: &Vertex, v2: &Vertex) {
+    fn draw_triangle<const F: u8, const T: u8>(&mut self, c: &Ctx, a: &Vertex, b: &Vertex, v2: &Vertex, seq: bool) {
         let c = *c;
         let vs = [a, b, v2];
         let px: [i64; 3] = vs.map(|v| v.x as i64);
@@ -793,7 +1259,12 @@ impl Raster<'_> {
         let stq = Stq::new(&fs, &ft, &c);
         let (fu, fv) = (vs.map(|v| v.u as f64), vs.map(|v| v.v as f64));
         let ff = vs.map(|v| v.f as f64);
+        let span = if seq { 1 } else { SPAN };
+        let mut sp = self.sp.take().unwrap_or_else(|| Box::new(Span::new()));
+        let mut ls = [[0f64; 2]; SPAN];
         for y in miny..=maxy {
+            let fr = c.fsw.row(y as u32);
+            let zr = c.zsw.row(y as u32);
             let w0 = [at(0, minx, y), at(1, minx, y), at(2, minx, y)];
             // the row's span from the edge equations: pixel n (from minx) is inside edge k
             // when w0 + n * step > 0 (>= 0 on a top / left edge)
@@ -810,45 +1281,54 @@ impl Raster<'_> {
                 }
             }
             if lo > hi { continue; }
-            let mut x = minx + lo as i32;
-            let mut w = [w0[0] + lo * stepx[0], w0[1] + lo * stepx[1], w0[2] + lo * stepx[2]];
-            let xend = minx + hi as i32;
-            while x <= xend {
-                let l = w.map(|e| e as f64 * inv_area);
-                // relative to vertex 0, so an attribute equal at all three vertices comes out
-                // exactly (Persona 3's text: the second pass needs Z >= the first pass's FFFF)
-                let mix = |f: &[f64; 3]| f[0] + l[1] * (f[1] - f[0]) + l[2] * (f[2] - f[0]);
-                let z = mix(&fz).max(0.0) as u32;
-                // the Z test first: a hidden pixel needs no colour or texture
-                if let Some((dst, z)) = self.depth::<F>(&c, x, y, z) {
-                    let rgba = if c.iip { col4.at(l[1], l[2]) } else { flat };
-                    // (only the coordinates the texture uses: UV or STQ)
-                    let (u, t) = if T == T_NONE {
-                        (0, 0)
-                    } else if c.fst {
-                        (mix(&fu) as u32 as i32, mix(&fv) as u32 as i32)
-                    } else {
-                        stq.at(l[1], l[2], mix(&fq) as f32)
-                    };
-                    let f = if c.fge { mix(&ff) as i32 } else { 0 };
-                    self.shade::<F, T>(&c, x, y, z, dst, rgba, u, t, f);
+            // in spans: Z (and the weights) for every pixel, the rest for those that pass
+            let mut i0 = lo;
+            while i0 <= hi {
+                let m = ((hi - i0 + 1) as usize).min(span).min(SPAN);
+                let x0 = minx + i0 as i32;
+                for j in 0..m {
+                    let n = i0 + j as i64;
+                    let w = [w0[0] + n * stepx[0], w0[1] + n * stepx[1], w0[2] + n * stepx[2]];
+                    let l = w.map(|e| e as f64 * inv_area);
+                    // relative to vertex 0, so an attribute equal at all three vertices comes out
+                    // exactly (Persona 3's text: the second pass needs Z >= the first pass's FFFF)
+                    let mix = |f: &[f64; 3]| f[0] + l[1] * (f[1] - f[0]) + l[2] * (f[2] - f[0]);
+                    let x = (x0 + j as i32) as u32;
+                    sp.fa[j] = c.fsw.at(fr, c.fsw.col_as(fpsm_of::<F>(&c), x));
+                    sp.za[j] = if c.zte { c.zsw.at(zr, c.zsw.col(x)) } else { 0 };
+                    sp.zin[j] = mix(&fz).max(0.0) as u32;
+                    ls[j] = [l[1], l[2]];
                 }
-                x += 1;
-                for k in 0..3 { w[k] += stepx[k]; }
+                // the Z test first: a hidden pixel needs no colour or texture
+                self.span_depth::<F>(&c, &mut sp, m);
+                for k in 0..sp.n.min(SPAN) {
+                    let [l1, l2] = ls[sp.idx[k] as usize];
+                    let mix = |f: &[f64; 3]| f[0] + l1 * (f[1] - f[0]) + l2 * (f[2] - f[0]);
+                    sp.col[k] = pack4(if c.iip { col4.at(l1, l2) } else { flat });
+                    // (only the coordinates the texture uses: UV or STQ)
+                    if T != T_NONE {
+                        let (u, t) = if c.fst { (mix(&fu) as u32 as i32, mix(&fv) as u32 as i32) } else { stq.at(l1, l2, mix(&fq) as f32) };
+                        sp.tx[k] = self.sample32::<T>(&c, u, t);
+                    }
+                    sp.fog[k] = if c.fge { mix(&ff) as i32 } else { 0 };
+                }
+                self.span_shade::<F, T>(&c, &mut sp);
+                i0 += m as i64;
             }
         }
+        self.sp = Some(sp);
     }
 
     // ------------------------------------------------------------------ textures
 
-    /// A texel as RGBA8 packed in a word (R in the low byte), at whole-texel
-    /// coordinates already wrapped
+    /// A texel as RGBA8 packed in a word (R in the low byte), at its address (texel
+    /// coordinates already wrapped)
     #[inline(always)]
-    fn fetch<const T: u8>(&self, c: &Ctx, u: u32, v: u32) -> u32 {
+    fn fetch_at<const T: u8>(&self, c: &Ctx, a: usize) -> u32 {
         let psm = tpsm_of::<T>(c);
         // SAFETY: `tex` is VRAM or the snapshot, both VRAM_SIZE bytes, alive for the job
         let tex: &[u8; mem::VRAM_SIZE] = unsafe { &*(self.tex as *const [u8; mem::VRAM_SIZE]) };
-        let raw = mem::read(tex, psm, u, v, c.tbp, c.tbw);
+        let raw = mem::read_at(tex, psm, a);
         let conv16 = |p: u32| {
             let e = |x: u32| (x << 3) | (x >> 2);
             let a = if p & 0x8000 != 0 { c.ta1 } else if c.aem && p & 0x7FFF == 0 { 0 } else { c.ta0 };
@@ -874,34 +1354,203 @@ impl Raster<'_> {
     /// neighbour with weight 0 isn't fetched: 1:1 sprites land on texel centres)
     #[inline(always)]
     fn sample<const T: u8>(&self, c: &Ctx, u: i32, v: i32) -> [i32; 4] {
-        let unpack = |p: u32| [(p & 255) as i32, (p >> 8 & 255) as i32, (p >> 16 & 255) as i32, (p >> 24) as i32];
-        if !c.linear {
-            let (u, v) = (wrap(u >> 4, c.tw, c.wms, c.minu, c.maxu), wrap(v >> 4, c.th, c.wmt, c.minv, c.maxv));
-            return unpack(self.fetch::<T>(c, u, v));
-        }
+        let p = self.sample32::<T>(c, u, v);
+        [(p & 255) as i32, (p >> 8 & 255) as i32, (p >> 16 & 255) as i32, (p >> 24) as i32]
+    }
+
+    /// `sample` as RGBA8 (texel addresses from row and column parts: `Swz`)
+    #[inline(always)]
+    fn sample32<const T: u8>(&self, c: &Ctx, u: i32, v: i32) -> u32 {
+        let psm = tpsm_of::<T>(c);
+        let (row, col) = (|v: u32| c.tsw.row_as(psm, v), |u: u32| c.tsw.col_as(psm, u));
+        let at = |r: (usize, u32), k: (usize, u32)| self.fetch_at::<T>(c, c.tsw.at_as(psm, r, k));
+        if !c.linear { return at(row(c.wv.at(v >> 4)), col(c.wu.at(u >> 4))); }
         let (u, v) = (u - 8, v - 8);
-        let (iu, iv, fu, fv) = (u >> 4, v >> 4, (u & 15) as u64, (v & 15) as u64);
-        let u0 = wrap(iu, c.tw, c.wms, c.minu, c.maxu);
-        let v0 = wrap(iv, c.th, c.wmt, c.minv, c.maxv);
-        // the four channels in 16-bit lanes: weights are out of 16 each way, so every
-        // lane stays under 65536 (255 * 256 at most) and the lanes never carry
-        let a = self.fetch::<T>(c, u0, v0);
-        let (b, u1) = if fu != 0 { let u1 = wrap(iu + 1, c.tw, c.wms, c.minu, c.maxu); (self.fetch::<T>(c, u1, v0), u1) } else { (a, u0) };
+        let (iu, iv, fu, fv) = (u >> 4, v >> 4, u & 15, v & 15);
+        let (k0, r0) = (col(c.wu.at(iu)), row(c.wv.at(iv)));
+        let a = at(r0, k0);
+        let (b, k1) = if fu != 0 { let k1 = col(c.wu.at(iu + 1)); (at(r0, k1), k1) } else { (a, k0) };
         let (d, e) = if fv != 0 {
-            let v1 = wrap(iv + 1, c.th, c.wmt, c.minv, c.maxv);
-            let d = self.fetch::<T>(c, u0, v1);
-            (d, if fu != 0 { self.fetch::<T>(c, u1, v1) } else { d })
+            let r1 = row(c.wv.at(iv + 1));
+            let d = at(r1, k0);
+            (d, if fu != 0 { at(r1, k1) } else { d })
         } else { (a, b) };
-        bilerp(a, b, d, e, fu as i32, fv as i32)
+        bilerp(a, b, d, e, fu, fv)
+    }
+
+    /// `sample` with the row and column parts worked out ahead (sprites)
+    #[inline(always)]
+    fn sample_split<const T: u8>(&self, c: &Ctx, r: &TexRow, k: &TexCol) -> u32 {
+        let psm = tpsm_of::<T>(c);
+        let at = |r: (usize, u32), k: (usize, u32)| self.fetch_at::<T>(c, c.tsw.at_as(psm, r, k));
+        if !c.linear { return at(r.v0, k.u0); }
+        let a = at(r.v0, k.u0);
+        let b = if k.fu != 0 { at(r.v0, k.u1) } else { a };
+        let (d, e) = if r.fv != 0 {
+            let d = at(r.v1, k.u0);
+            (d, if k.fu != 0 { at(r.v1, k.u1) } else { d })
+        } else { (a, b) };
+        bilerp(a, b, d, e, k.fu, r.fv)
     }
 
     // ------------------------------------------------------------------ the pixel pipeline
+
+    /// `depth` for a span's pixels (`fa`, `za`, `zin` for 0..n): those that pass go to the
+    /// front (`n`, `idx`, `fa`, `za`, `dst`, `z`)
+    fn span_depth<const F: u8>(&self, c: &Ctx, sp: &mut Span, n: usize) {
+        let zt = c.zte && c.ztst != 1;
+        if zt && c.ztst == 0 { sp.n = 0; return; }
+        // (the frame's pixel is only needed for blending, FBMSK or the destination alpha test)
+        let need = c.abe || c.fmask != 0 || (c.ate && c.afail == 3) || c.date;
+        match (c.date, zt, need) {
+            (false, false, false) => self.span_depth_k::<F, false, false, false, Z_ANY>(c, sp, n),
+            (false, false, true) => self.span_depth_k::<F, false, false, true, Z_ANY>(c, sp, n),
+            (true, false, _) => self.span_depth_k::<F, true, false, true, Z_ANY>(c, sp, n),
+            (date, true, need) => match (date, need, c.zpsm) {
+                (false, false, PSMZ32) => self.span_depth_k::<F, false, true, false, Z_32>(c, sp, n),
+                (false, true, PSMZ32) => self.span_depth_k::<F, false, true, true, Z_32>(c, sp, n),
+                (false, false, PSMZ24) => self.span_depth_k::<F, false, true, false, Z_24>(c, sp, n),
+                (false, true, PSMZ24) => self.span_depth_k::<F, false, true, true, Z_24>(c, sp, n),
+                (false, false, PSMZ16) => self.span_depth_k::<F, false, true, false, Z_16>(c, sp, n),
+                (false, true, PSMZ16) => self.span_depth_k::<F, false, true, true, Z_16>(c, sp, n),
+                (false, false, PSMZ16S) => self.span_depth_k::<F, false, true, false, Z_16S>(c, sp, n),
+                (false, true, PSMZ16S) => self.span_depth_k::<F, false, true, true, Z_16S>(c, sp, n),
+                (false, _, _) => self.span_depth_k::<F, false, true, true, Z_ANY>(c, sp, n),
+                (true, _, _) => self.span_depth_k::<F, true, true, true, Z_ANY>(c, sp, n),
+            },
+        }
+    }
+
+    #[inline(always)]
+    fn span_depth_k<const F: u8, const DATE: bool, const ZT: bool, const NEED: bool, const Z: u8>(&self, c: &Ctx, sp: &mut Span, n: usize) {
+        let (fpsm, zpsm) = (fpsm_of::<F>(c), zpsm_of::<Z>(c));
+        if !DATE && !ZT {
+            // (every pixel passes: nothing moves)
+            for i in 0..n.min(SPAN) {
+                sp.idx[i] = i as u16;
+                sp.dst[i] = if NEED { mem::read_at(self.vram, fpsm, sp.fa[i]) } else { 0 };
+                sp.z[i] = sp.zin[i].min(c.zmax);
+            }
+            sp.n = n;
+            return;
+        }
+        let mut k = 0;
+        for i in 0..n.min(SPAN) {
+            let (fa, za) = (sp.fa[i], sp.za[i]);
+            let mut dst = 0;
+            if DATE {
+                dst = mem::read_at(self.vram, fpsm, fa);
+                let bit = if f16_of::<F>(c) { dst >> 15 & 1 } else { dst >> 31 & 1 };
+                if bit != c.datm { continue; }
+            }
+            let z = sp.zin[i].min(c.zmax);
+            if ZT {
+                let old = mem::read_at(self.vram, zpsm, za);
+                let pass = if c.ztst == 2 { z >= old } else { z > old };
+                if !pass { continue; }
+            }
+            if NEED && !DATE { dst = mem::read_at(self.vram, fpsm, fa); }
+            sp.idx[k] = i as u16;
+            sp.fa[k] = fa;
+            sp.za[k] = za;
+            sp.dst[k] = dst;
+            sp.z[k] = z;
+            k += 1;
+        }
+        sp.n = k;
+    }
+
+    /// `shade` for the pixels `span_depth` kept (`col`: their colour, `tx`: texel, `fog`),
+    /// a stage at a time
+    fn span_shade<const F: u8, const T: u8>(&mut self, c: &Ctx, sp: &mut Span) {
+        let n = sp.n.min(SPAN);
+        if n == 0 { return; }
+        if T != T_NONE {
+            match (c.tfx, c.tcc) {
+                (0, false) => tfx_span::<0, false>(sp),
+                (0, true) => tfx_span::<0, true>(sp),
+                (1, false) => tfx_span::<1, false>(sp),
+                (1, true) => tfx_span::<1, true>(sp),
+                (2, false) => tfx_span::<2, false>(sp),
+                (2, true) => tfx_span::<2, true>(sp),
+                (_, false) => tfx_span::<3, false>(sp),
+                (_, true) => tfx_span::<3, true>(sp),
+            }
+        }
+        if c.fge {
+            for k in 0..n { sp.col[k] = fog_px(sp.col[k], sp.fog[k], c.fogcol); }
+        }
+        // alpha test: what each pixel writes (1 frame, 2 Z, 4 the frame's alpha kept)
+        let all = 1 | if c.zmsk || !c.zte { 0 } else { 2 };
+        sp.flags[..n].fill(all);
+        if c.ate {
+            let fail = match c.afail { 0 => 0, 1 => all & 1, 2 => all & 2, _ => 1 | 4 };
+            let aref = c.aref;
+            match c.atst {
+                0 => sp.flags[..n].fill(fail),
+                1 => {}
+                2 => atest_span(sp, fail, |a| a < aref),
+                3 => atest_span(sp, fail, |a| a <= aref),
+                4 => atest_span(sp, fail, |a| a == aref),
+                5 => atest_span(sp, fail, |a| a >= aref),
+                6 => atest_span(sp, fail, |a| a > aref),
+                _ => atest_span(sp, fail, |a| a != aref),
+            }
+        }
+        match c.zpsm {
+            _ if all & 2 == 0 => self.span_out::<F, Z_ANY>(c, sp),
+            PSMZ32 => self.span_out::<F, Z_32>(c, sp),
+            PSMZ24 => self.span_out::<F, Z_24>(c, sp),
+            PSMZ16 => self.span_out::<F, Z_16>(c, sp),
+            PSMZ16S => self.span_out::<F, Z_16S>(c, sp),
+            _ => self.span_out::<F, Z_ANY>(c, sp),
+        }
+    }
+
+    /// Blending, clamping and the writes
+    #[inline(always)]
+    fn span_out<const F: u8, const Z: u8>(&mut self, c: &Ctx, sp: &Span) {
+        let (fpsm, f16, zpsm) = (fpsm_of::<F>(c), f16_of::<F>(c), zpsm_of::<Z>(c));
+        let sel = BlendSel::new(c.asel);
+        let mut px = 0;
+        for k in 0..sp.n.min(SPAN) {
+            let f = sp.flags[k];
+            if f & 3 == 0 { continue; }
+            let (dst, col) = (sp.dst[k], sp.col[k]);
+            let sa = col >> 24;
+            let rgb = if c.abe && !(c.pabe && sa < 0x80) {
+                let (cd, da) = match F {
+                    F_32 => (dst, dst >> 24),
+                    F_24 => (dst, 0x80),
+                    _ => { let (drgb, da) = to_rgba(dst, fpsm); (drgb[0] as u32 | (drgb[1] as u32) << 8 | (drgb[2] as u32) << 16, da as u32) }
+                };
+                let cc = match c.csel { 0 => sa as i32, 1 => da as i32, _ => c.fix };
+                blend_px(col, cd, cc, &sel, c.clamp_col)
+            } else { col };
+            let a = if c.fba { sa | 0x80 } else { sa };
+            if f & 1 != 0 {
+                let mut new = rgb & 0xFF_FFFF | a << 24;
+                if f16 { new = pack16(new); }
+                let mask = if f & 4 != 0 { c.fmask_keep_a } else { c.fmask };
+                mem::write_at(self.vram, fpsm, sp.fa[k], (new & !mask) | (dst & mask));
+                px += 1;
+            }
+            if f & 2 != 0 { mem::write_at(self.vram, zpsm, sp.za[k], sp.z[k]); }
+        }
+        self.pixels += px;
+    }
 
     /// One pixel through the pipeline (inside the scissor and this thread's rows)
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
     fn plot<const F: u8, const T: u8>(&mut self, c: &Ctx, x: i32, y: i32, z: u32, rgba: [i32; 4], u: i32, v: i32, fog: i32) {
-        if let Some((dst, z)) = self.depth::<F>(c, x, y, z) { self.shade::<F, T>(c, x, y, z, dst, rgba, u, v, fog); }
+        let (xu, yu) = (x as u32, y as u32);
+        let fa = mem::addr(fpsm_of::<F>(c), xu, yu, c.fbp, c.fbw);
+        let za = if c.zte { mem::addr(c.zpsm, xu, yu, c.zbp, c.fbw) } else { 0 };
+        if let Some((dst, z)) = self.depth_at::<F>(c, fa, za, z) {
+            let tx = if T != T_NONE { self.sample::<T>(c, u, v) } else { [0; 4] };
+            self.shade_at::<F, T>(c, fa, za, z, dst, rgba, tx, fog);
+        }
     }
 
     /// The tests that only throw a pixel away, before its colour is worked out: the
@@ -909,9 +1558,8 @@ impl Raster<'_> {
     /// whatever the alpha test says, so they can go first). The frame's pixel and the
     /// clamped Z if it passes
     #[inline(always)]
-    fn depth<const F: u8>(&self, c: &Ctx, x: i32, y: i32, z: u32) -> Option<(u32, u32)> {
-        let (xu, yu) = (x as u32, y as u32);
-        let read_dst = || mem::read(self.vram, fpsm_of::<F>(c), xu, yu, c.fbp, c.fbw);
+    fn depth_at<const F: u8>(&self, c: &Ctx, fa: usize, za: usize, z: u32) -> Option<(u32, u32)> {
+        let read_dst = || mem::read_at(self.vram, fpsm_of::<F>(c), fa);
         let dst = if c.date {
             let dst = read_dst();
             let bit = if f16_of::<F>(c) { dst >> 15 & 1 } else { dst >> 31 & 1 };
@@ -921,7 +1569,7 @@ impl Raster<'_> {
         let z = z.min(c.zmax);
         if c.zte && c.ztst != 1 {
             if c.ztst == 0 { return None; }
-            let old = mem::read(self.vram, c.zpsm, xu, yu, c.zbp, c.fbw);
+            let old = mem::read_at(self.vram, c.zpsm, za);
             let pass = if c.ztst == 2 { z >= old } else { z > old };
             if !pass { return None; }
         }
@@ -931,13 +1579,11 @@ impl Raster<'_> {
     /// The rest of the pipeline for a pixel that passed `depth`
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn shade<const F: u8, const T: u8>(&mut self, c: &Ctx, x: i32, y: i32, z: u32, dst: u32, rgba: [i32; 4], u: i32, v: i32, fog: i32) {
-        let (xu, yu) = (x as u32, y as u32);
+    fn shade_at<const F: u8, const T: u8>(&mut self, c: &Ctx, fa: usize, za: usize, z: u32, dst: u32, rgba: [i32; 4], tx: [i32; 4], fog: i32) {
         let (fpsm, f16) = (fpsm_of::<F>(c), f16_of::<F>(c));
-        // texture function
+        // texture function (`tx`: the texel, sampled by the caller)
         let mut col = rgba;
         if T != T_NONE {
-            let tx = self.sample::<T>(c, u, v);
             let tcc = c.tcc;
             let m = |t: i32, f: i32| ((t * f) >> 7).min(255);
             col = match c.tfx {
@@ -992,11 +1638,11 @@ impl Raster<'_> {
             if f16 { new = pack16(new); }
             let mask = if keep_alpha { c.fmask_keep_a } else { c.fmask };
             let out = (new & !mask) | (dst & mask);
-            mem::write(self.vram, fpsm, xu, yu, c.fbp, c.fbw, out);
+            mem::write_at(self.vram, fpsm, fa, out);
             self.pixels += 1;
         }
         if write_z && c.zte {
-            mem::write(self.vram, c.zpsm, xu, yu, c.zbp, c.fbw, z);
+            mem::write_at(self.vram, c.zpsm, za, z);
         }
     }
 }
@@ -1083,21 +1729,21 @@ impl Stq {
 /// Four texels (RGBA8 words: top-left, top-right, bottom-left, bottom-right) mixed with
 /// weights out of 16: ((a (16 - fu) + b fu) (16 - fv) + (d (16 - fu) + e fu) fv) >> 8
 #[inline(always)]
-fn bilerp(a: u32, b: u32, d: u32, e: u32, fu: i32, fv: i32) -> [i32; 4] {
+fn bilerp(a: u32, b: u32, d: u32, e: u32, fu: i32, fv: i32) -> u32 {
     #[cfg(target_arch = "x86_64")]
     unsafe {
         use std::arch::x86_64::*;
         let z = _mm_setzero_si128();
-        let w = |p: u32| _mm_unpacklo_epi8(_mm_cvtsi32_si128(p as i32), z);
-        let (gu, hu) = (_mm_set1_epi16((16 - fu) as i16), _mm_set1_epi16(fu as i16));
-        let top = _mm_add_epi16(_mm_mullo_epi16(w(a), gu), _mm_mullo_epi16(w(b), hu));
-        let bot = _mm_add_epi16(_mm_mullo_epi16(w(d), gu), _mm_mullo_epi16(w(e), hu));
-        let m = _mm_add_epi16(_mm_mullo_epi16(top, _mm_set1_epi16((16 - fv) as i16)), _mm_mullo_epi16(bot, _mm_set1_epi16(fv as i16)));
+        // two texels a register (8 lanes of 16 bits), the weights to match
+        let two = |p: u32, q: u32| _mm_unpacklo_epi8(_mm_cvtsi64_si128((p as u64 | (q as u64) << 32) as i64), z);
+        let wt = |f: i32| _mm_unpacklo_epi64(_mm_set1_epi16((16 - f) as i16), _mm_set1_epi16(f as i16));
+        let hsum = |v: __m128i| _mm_add_epi16(v, _mm_unpackhi_epi64(v, v));
+        let wu = wt(fu);
+        let top = hsum(_mm_mullo_epi16(two(a, b), wu));
+        let bot = hsum(_mm_mullo_epi16(two(d, e), wu));
+        let m = hsum(_mm_mullo_epi16(_mm_unpacklo_epi64(top, bot), wt(fv)));
         let r = _mm_srli_epi16(m, 8);
-        let r = _mm_unpacklo_epi16(r, z);
-        let mut o = [0i32; 4];
-        _mm_storeu_si128(o.as_mut_ptr() as *mut __m128i, r);
-        o
+        _mm_cvtsi128_si32(_mm_packus_epi16(r, z)) as u32
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -1106,13 +1752,54 @@ fn bilerp(a: u32, b: u32, d: u32, e: u32, fu: i32, fv: i32) -> [i32; 4] {
         let top = spread(a) * (16 - fu) + spread(b) * fu;
         let bot = spread(d) * (16 - fu) + spread(e) * fu;
         let r = (top * (16 - fv) + bot * fv) >> 8;
-        [(r & 0xFF) as i32, (r >> 16 & 0xFF) as i32, (r >> 32 & 0xFF) as i32, (r >> 48 & 0xFF) as i32]
+        (r & 0xFF | (r >> 16 & 0xFF) << 8 | (r >> 32 & 0xFF) << 16 | (r >> 48 & 0xFF) << 24) as u32
     }
 }
 
 /// floor() without the library call (the default x86-64 target has no SSE4.1 round)
 #[inline]
 fn ffloor(v: f32) -> i32 { let t = v as i32; if (t as f32) > v { t - 1 } else { t } }
+
+/// One texel coordinate of `tex_coord` (S or T with its size, or U or V): they don't mix
+#[inline]
+fn tex_coord1(c: &Ctx, s: f32, q: f32, u: u32, size: u32) -> i32 {
+    if !c.tme { return 0; }
+    if c.fst { u as i32 } else {
+        let q = if q == 0.0 { 1.0 } else { q };
+        ffloor(s / q * (size * 16) as f32)
+    }
+}
+
+/// A sprite column's texture part for `sample_split`: the wrapped texel columns' address
+/// parts and the bilinear weight (point sampling: `u0` only)
+#[derive(Clone, Copy, Default)]
+struct TexCol { u0: (usize, u32), u1: (usize, u32), fu: i32 }
+
+impl TexCol {
+    fn new(c: &Ctx, u: i32) -> Self {
+        if !c.linear { let k = c.tsw.col(c.wu.at(u >> 4)); return TexCol { u0: k, u1: k, fu: 0 }; }
+        let u = u - 8;
+        let (iu, fu) = (u >> 4, u & 15);
+        let u0 = c.wu.at(iu);
+        let u1 = if fu != 0 { c.wu.at(iu + 1) } else { u0 };
+        TexCol { u0: c.tsw.col(u0), u1: c.tsw.col(u1), fu }
+    }
+}
+
+/// A sprite row's texture part likewise
+#[derive(Clone, Copy, Default)]
+struct TexRow { v0: (usize, u32), v1: (usize, u32), fv: i32 }
+
+impl TexRow {
+    fn new(c: &Ctx, v: i32) -> Self {
+        if !c.linear { let r = c.tsw.row(c.wv.at(v >> 4)); return TexRow { v0: r, v1: r, fv: 0 }; }
+        let v = v - 8;
+        let (iv, fv) = (v >> 4, v & 15);
+        let v0 = c.wv.at(iv);
+        let v1 = if fv != 0 { c.wv.at(iv + 1) } else { v0 };
+        TexRow { v0: c.tsw.row(v0), v1: c.tsw.row(v1), fv }
+    }
+}
 
 /// Texel coordinates in 1/16 texels: STQ (perspective, normalised to the texture size)
 /// or UV (FST, already 12.4)
@@ -1132,3 +1819,4 @@ fn exact_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PS2_GS_EXACT_BOUNDS").map_or(true, |v| v != "0"))
 }
+

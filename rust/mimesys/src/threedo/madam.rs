@@ -100,7 +100,6 @@ impl Madam {
             0x0100 => self.cel_status = 0, // SPRSTRT (instant complete stub)
             0x0110 => self.cel_next_ccb = val,
             0x0200..=0x027F => {}   // Memory protection FENCE registers
-            0x0580..=0x05BF => {}   // XBUS / PBUS DMA
             0x0540 => self.vdl_cur = val,
             0x0544 => self.vdl_next = val,
             0x0570 => self.pbus_out_addr = val,

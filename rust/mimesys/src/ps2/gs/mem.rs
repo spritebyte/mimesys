@@ -142,10 +142,12 @@ pub fn addr4(x: u32, y: u32, bp: u32, bw: u32) -> usize {
     ((bp + page * 32) as usize * 512 + off as usize) & (2 * VRAM_SIZE - 1)
 }
 
-#[inline(always)] fn rd32(m: &[u8], o: usize) -> u32 { u32::from_le_bytes(m[o..o + 4].try_into().unwrap()) }
-#[inline(always)] fn wr32(m: &mut [u8], o: usize, v: u32) { m[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
-#[inline(always)] fn rd16(m: &[u8], o: usize) -> u32 { u16::from_le_bytes(m[o..o + 2].try_into().unwrap()) as u32 }
-#[inline(always)] fn wr16(m: &mut [u8], o: usize, v: u32) { m[o..o + 2].copy_from_slice(&(v as u16).to_le_bytes()); }
+// (offsets masked to VRAM again, aligned: a no-op for the addresses given, but then a
+// fixed-size VRAM needs no bounds check)
+#[inline(always)] fn rd32(m: &[u8], o: usize) -> u32 { let o = o & (VMASK & !3); u32::from_le_bytes(m[o..o + 4].try_into().unwrap()) }
+#[inline(always)] fn wr32(m: &mut [u8], o: usize, v: u32) { let o = o & (VMASK & !3); m[o..o + 4].copy_from_slice(&v.to_le_bytes()); }
+#[inline(always)] fn rd16(m: &[u8], o: usize) -> u32 { let o = o & (VMASK & !1); u16::from_le_bytes(m[o..o + 2].try_into().unwrap()) as u32 }
+#[inline(always)] fn wr16(m: &mut [u8], o: usize, v: u32) { let o = o & (VMASK & !1); m[o..o + 2].copy_from_slice(&(v as u16).to_le_bytes()); }
 
 /// Bits per pixel of a format
 pub fn bpp(psm: u32) -> u32 {
@@ -167,6 +169,81 @@ pub fn xfer_bpp(psm: u32) -> u32 {
         PSMT4HL | PSMT4HH => 4,
         _ => bpp(psm),
     }
+}
+
+/// `addr` split into a row part and a column part, for loops that walk a rectangle: the
+/// in-page tables are a row's bits XOR a column's bits (they never share a bit but col8 /
+/// col4's one XOR), so `at(row(y), col(x)) == addr(psm, x, y, bp, bw)`
+#[derive(Clone, Copy, Debug)]
+pub struct Swz { base: usize, stride: usize, page: usize, ysh: u32, ym: u32, xsh: u32, xm: u32, w: u32, mask: usize, tab: &'static [u32], ctab: &'static [u32] }
+
+impl Swz {
+    pub fn new(psm: u32, bp: u32, bw: u32) -> Self {
+        let t = tables();
+        // (Z tables: the block number XOR 18h is in the row part only, so the column part
+        // comes from the colour table)
+        let (tab, ctab, ysh, xsh, w, blk, bwp): (&'static [u32], &'static [u32], u32, u32, u32, usize, u32) = match psm {
+            PSMZ32 | PSMZ24 => (&t.t32z, &t.t32, 5, 6, 64, 256, bw),
+            PSMCT16 => (&t.t16, &t.t16, 6, 6, 64, 256, bw),
+            PSMCT16S => (&t.t16s, &t.t16s, 6, 6, 64, 256, bw),
+            PSMZ16 => (&t.t16z, &t.t16, 6, 6, 64, 256, bw),
+            PSMZ16S => (&t.t16sz, &t.t16s, 6, 6, 64, 256, bw),
+            PSMT8 => (&t.t8, &t.t8, 6, 7, 128, 256, bw >> 1),
+            PSMT4 => (&t.t4, &t.t4, 7, 7, 128, 512, bw >> 1),
+            _ => (&t.t32, &t.t32, 5, 6, 64, 256, bw),
+        };
+        let page = 32 * blk;
+        Swz { base: bp as usize * blk, stride: bwp.max(1) as usize * page, page, ysh, ym: (1 << ysh) - 1, xsh, xm: (1 << xsh) - 1, w,
+            mask: if psm == PSMT4 { 2 * VRAM_SIZE - 1 } else { VMASK }, tab, ctab }
+    }
+    /// A row's part: (page row's offset, in-page bits)
+    #[inline(always)]
+    pub fn row(&self, y: u32) -> (usize, u32) {
+        let y = y & 2047;
+        (self.base + (y >> self.ysh) as usize * self.stride, self.tab[((y & self.ym) * self.w) as usize])
+    }
+    /// A column's part likewise
+    #[inline(always)]
+    pub fn col(&self, x: u32) -> (usize, u32) {
+        let x = x & 2047;
+        ((x >> self.xsh) as usize * self.page, self.ctab[(x & self.xm) as usize])
+    }
+    /// `row` for a format known where it's called (constant shifts; Z tables need the
+    /// Z format)
+    #[inline(always)]
+    pub fn row_as(&self, psm: u32, y: u32) -> (usize, u32) {
+        let (y, t) = (y & 2047, tables());
+        let (ysh, off) = match psm {
+            PSMZ32 | PSMZ24 => (5, t.t32z[((y & 31) * 64) as usize]),
+            PSMCT16 => (6, t.t16[((y & 63) * 64) as usize]),
+            PSMCT16S => (6, t.t16s[((y & 63) * 64) as usize]),
+            PSMZ16 => (6, t.t16z[((y & 63) * 64) as usize]),
+            PSMZ16S => (6, t.t16sz[((y & 63) * 64) as usize]),
+            PSMT8 => (6, t.t8[((y & 63) * 128) as usize]),
+            PSMT4 => (7, t.t4[((y & 127) * 128) as usize]),
+            _ => (5, t.t32[((y & 31) * 64) as usize]),
+        };
+        (self.base + (y >> ysh) as usize * self.stride, off)
+    }
+    /// `col` for a format known where it's called (constant shifts and tables)
+    #[inline(always)]
+    pub fn col_as(&self, psm: u32, x: u32) -> (usize, u32) {
+        let (x, t) = (x & 2047, tables());
+        match psm {
+            PSMCT16 | PSMZ16 => ((x >> 6) as usize * 8192, t.t16[(x & 63) as usize]),
+            PSMCT16S | PSMZ16S => ((x >> 6) as usize * 8192, t.t16s[(x & 63) as usize]),
+            PSMT8 => ((x >> 7) as usize * 8192, t.t8[(x & 127) as usize]),
+            PSMT4 => ((x >> 7) as usize * 16384, t.t4[(x & 127) as usize]),
+            _ => ((x >> 6) as usize * 8192, t.t32[(x & 63) as usize]),
+        }
+    }
+    /// `at` with the format's mask as a constant
+    #[inline(always)]
+    pub fn at_as(&self, psm: u32, r: (usize, u32), c: (usize, u32)) -> usize {
+        (r.0 + c.0 + (r.1 ^ c.1) as usize) & if psm == PSMT4 { 2 * VRAM_SIZE - 1 } else { VMASK }
+    }
+    #[inline(always)]
+    pub fn at(&self, r: (usize, u32), c: (usize, u32)) -> usize { (r.0 + c.0 + (r.1 ^ c.1) as usize) & self.mask }
 }
 
 /// Where a pixel is: the byte offset of its word / halfword / byte, or for PSMT4 its
@@ -197,8 +274,8 @@ pub fn read_at(m: &[u8], psm: u32, a: usize) -> u32 {
     match psm {
         PSMCT24 | PSMZ24 => rd32(m, a) & 0xFF_FFFF,
         PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S => rd16(m, a),
-        PSMT8 => m[a] as u32,
-        PSMT4 => (m[a >> 1] >> ((a & 1) * 4) & 15) as u32,
+        PSMT8 => m[a & VMASK] as u32,
+        PSMT4 => (m[a >> 1 & VMASK] >> ((a & 1) * 4) & 15) as u32,
         PSMT8H => rd32(m, a) >> 24,
         PSMT4HL => rd32(m, a) >> 24 & 15,
         PSMT4HH => rd32(m, a) >> 28,
@@ -219,10 +296,10 @@ pub fn write_at(m: &mut [u8], psm: u32, a: usize, v: u32) {
             wr32(m, a, (old & 0xFF00_0000) | (v & 0xFF_FFFF));
         }
         PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S => wr16(m, a, v),
-        PSMT8 => m[a] = v as u8,
+        PSMT8 => m[a & VMASK] = v as u8,
         PSMT4 => {
-            let sh = (a & 1) * 4;
-            m[a >> 1] = (m[a >> 1] & !(15 << sh)) | ((v as u8 & 15) << sh);
+            let (sh, o) = ((a & 1) * 4, a >> 1 & VMASK);
+            m[o] = (m[o] & !(15 << sh)) | ((v as u8 & 15) << sh);
         }
         PSMT8H | PSMT4HL | PSMT4HH => {
             let old = rd32(m, a);
@@ -234,5 +311,24 @@ pub fn write_at(m: &mut [u8], psm: u32, a: usize, v: u32) {
             wr32(m, a, new);
         }
         _ => wr32(m, a, v),
+    }
+}
+
+#[cfg(test)]
+mod swz_tests {
+    use super::*;
+    #[test]
+    fn split_addresses_match_addr() {
+        let mut seed = 12345u32;
+        let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 17; seed ^= seed << 5; seed };
+        for psm in [PSMCT32, PSMCT24, PSMCT16, PSMCT16S, PSMT8, PSMT4, PSMT8H, PSMT4HL, PSMT4HH, PSMZ32, PSMZ24, PSMZ16, PSMZ16S, 9] {
+            for _ in 0..20000 {
+                let (x, y, bp, bw) = (rnd() & 4095, rnd() & 4095, rnd() & 0x3FFF, rnd() % 40);
+                let s = Swz::new(psm, bp, bw);
+                assert_eq!(s.at(s.row(y), s.col(x)), addr(psm, x, y, bp, bw), "psm {psm:X} x {x} y {y} bp {bp:X} bw {bw}");
+                assert_eq!(s.col_as(psm, x), s.col(x), "psm {psm:X} x {x}");
+                assert_eq!(s.row_as(psm, y), s.row(y), "psm {psm:X} y {y}");
+            }
+        }
     }
 }

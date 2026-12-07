@@ -89,53 +89,35 @@ impl Xbus {
                 p
             }
             0x80..=0x8F => 0x00, // Internal XBUS control
-            _ => 0xFF,           // Unpopulated expansion slot (floating bus)
+            _ => 0xF0,           // Empty slot: status lines float high, IRQ enables = 0
         }
     }
 
     pub fn read32(&mut self, addr: u32) -> u32 {
-        let mut res = 0;
         match addr & 0x1C0 {
-            0x000 => res = 0x80 | (self.selected_dev as u32 & 0x0F),
-            0x100 => res = self.selected_dev as u32,
-            0x140 => res = self.poll_byte() as u32,
+            0x000 => 0x80 | (self.selected_dev as u32 & 0x0F),
+            0x100 => self.selected_dev as u32,
+            0x140 => self.poll_byte() as u32,
             0x180 => {
                 if self.selected_dev == 0x00 {
-                    res = self.status_fifo.pop_front().unwrap_or(0) as u32
+                    self.status_fifo.pop_front().unwrap_or(0) as u32
                 } else {
-                    res = 0xFF
+                    0xFF
                 }
             }
             0x1C0 => {
                 if self.selected_dev == 0x00 {
-                    res = self.data_fifo.pop_front().unwrap_or(0) as u32
+                    self.data_fifo.pop_front().unwrap_or(0) as u32
                 } else {
-                    res = 0xFF
+                    0xFF
                 }
             }
-            _ => res = 0,
+            _ => 0,
         }
-        if self.cmd_log.len() >= 2 && self.reg_log.len() < 40 {
-    self.reg_log.push(format!(
-        "R +{:03X} -> {:02X} (sel={:02X} poll={:02X} stat={})",
-        addr & 0x1FF, res & 0xFF, self.selected_dev, self.poll_ctrl, self.status_fifo.len()
-    ));
-}
-        res
     }
 
     pub fn write32(&mut self, addr: u32, val: u32) {
         let reg = addr & 0x1C0;
-if self.cmd_log.len() >= 2 && self.reg_log.len() < 40 {
-    self.reg_log.push(format!(
-        "W +{:03X} val={:02X} (sel={:02X} poll={:02X} stat={})",
-        addr & 0x1FF, val & 0xFF, self.selected_dev, self.poll_ctrl, self.status_fifo.len()
-    ));
-}
-
-        if self.log.len() < 80 {
-            self.log.push(format!("W 0x{addr:08X} = 0x{val:02X} (sel={:02X})", self.selected_dev));
-        }
         let byte = (val & 0xFF) as u8;
         match addr & 0x1C0 {
             0x100 => {

@@ -813,7 +813,13 @@ fn rpc_log_names_calls_by_sid() {
     let mut r = super::hw::RpcLog::default();
     r.note(&[0x2400_0000, 0, 0x8000_0009, 0, 1, 2, 3, 4, 0x8000_0592], true);
     r.note(&[0x3000_0000, 0, 0x8000_0008, 0, 1, 2, 3, 4, 0x8000_0009, 0x1234, 0, 0], false);
+    r.note(&[0x40, 3, 0, 0, 0x42, 3, 0, 0], true);           // the call's data block
     r.note(&[0x3800_0000, 0, 0x8000_000A, 0, 1, 2, 3, 4, 5, 16, 0, 16, 0, 0x1234], true);
+    assert_eq!(r.call_args.back().unwrap(), "#1 call 80000592 f5 (8 words at 0): [00000040 00000003 00000000 00000000] [00000042 00000003 00000000 00000000]");
+    r.note(&[0x3800_0000, 0, 0x8000_000A, 0, 1, 2, 3, 9, 5, 16, 0, 16, 0, 0x1234], true);
+    r.note(&[0x3800_0000, 0, 0x8000_000A, 0, 1, 2, 3, 10, 5, 16, 0, 16, 0, 0x1234], true);
+    assert_eq!(r.call_args.back().unwrap(), "#2 call 80000592 f5: no data x2");
+    for k in [9, 10] { r.note(&[0x3000_0000, 0, 0x8000_0008, 0, 1, 2, 3, k, 0x8000_000A, 0, 0, 0], false); }
     assert!(r.counts.contains_key("bind 80000592"));
     assert!(r.counts.contains_key("bound 80000592"));
     assert!(r.counts.contains_key("call 80000592 f5"), "{:?}", r.counts);
@@ -1053,6 +1059,9 @@ fn spu2_auto_dma_runs_at_the_audio_rate() {
     d.write(0x1F80_1508, 0x0100_0201, u32::MAX);
     spu2.write16(0x5B0, 2);                         // core 1 ADMAS
     d.step(&mut ram, &mut sif, &mut sio2, &mut spu2);
+    assert_eq!(d.ch[7].madr, 0xE_7DF0, "the first block 32 samples in");
+    spu2.tick(32 * 768);
+    d.step(&mut ram, &mut sif, &mut sio2, &mut spu2);
     assert_eq!(d.ch[7].madr, 0xE_7DF0 + 0x400);
     let ms = |c: i64| c * 1000 / 36_864_000;
     let mut t = 0i64;
@@ -1070,6 +1079,109 @@ fn spu2_auto_dma_runs_at_the_audio_rate() {
     assert_eq!(d.ch[7].chcr >> 24 & 1, 1);
     d.tick_spu(super::iop_dma::spu_dma_cycles() * 2 * 0x10 * 0xC0);
     assert_eq!(d.ch[7].chcr >> 24 & 1, 0);
+}
+
+/// The ADMA input plays at the output-area position: after a restart one block goes in
+/// 32 samples later (0404; 0403: at once) and the next ones when output position 0FFh /
+/// 1FFh has played, wherever the restart was. Vice City's sound driver restarts core 0's ADMA, then reads the DMA
+/// position when output word 0 changes, and retries forever unless it is 200h-700h
+/// into its buffer (0403)
+#[test]
+fn spu2_adma_blocks_follow_the_output_position() {
+    let mut d = super::iop_dma::IopDma::default();
+    let mut ram = vec![0u8; 0x20_0000];
+    let mut sif = super::hw::Sif::default();
+    let mut sio2 = super::sio2::Sio2::default();
+    let mut spu2 = super::spu2::Spu2::default();
+    d.write(0x1F80_1578, 1, u32::MAX);
+    d.write(0x1F80_10F0, 0x8888_8888, u32::MAX);    // DPCR: channel 4 on
+    spu2.tick(0x40 * 768);                          // output position 40h
+    spu2.write16(0x1B0, 1);                         // core 0 ADMAS
+    d.write(0x1F80_10C0, 0x8_0000, u32::MAX);       // DMA4: 16 blocks
+    d.write(0x1F80_10C4, 0x0010_0100, u32::MAX);
+    d.write(0x1F80_10C8, 0x0100_0201, u32::MAX);
+    d.step(&mut ram, &mut sif, &mut sio2, &mut spu2);
+    assert_eq!(d.ch[4].madr, 0x8_0000, "nothing right at the start");
+    spu2.tick(31 * 768);
+    d.step(&mut ram, &mut sif, &mut sio2, &mut spu2);
+    assert_eq!(d.ch[4].madr, 0x8_0000, "nor 31 samples in");
+    spu2.tick(768);
+    d.step(&mut ram, &mut sif, &mut sio2, &mut spu2);
+    assert_eq!(d.ch[4].madr, 0x8_0400, "one block 32 samples after the start");
+    spu2.tick(0x9F * 768);                          // to 0FFh: half 0 not done yet
+    d.step(&mut ram, &mut sif, &mut sio2, &mut spu2);
+    assert_eq!(d.ch[4].madr, 0x8_0400);
+    spu2.tick(768);                                 // 0FFh played
+    d.step(&mut ram, &mut sif, &mut sio2, &mut spu2);
+    assert_eq!(d.ch[4].madr, 0x8_0800, "the next block when 0FFh has played");
+    spu2.tick(0x100 * 768);
+    d.step(&mut ram, &mut sif, &mut sio2, &mut spu2);
+    assert_eq!(d.ch[4].madr, 0x8_0C00, "and when 1FFh has played");
+}
+
+/// Vice City's sound-driver calibration (IOP 8AAC8), modelled: core 1 voice 23 plays
+/// noise into core 1's dry-L output area; every few samples the driver reads output
+/// word 0 (SPU 1800h) and on a change notes core 0's ADMA position in its 1000h-byte
+/// buffer, then restarts the ADMA from the second half (800h). Readings of exactly
+/// 800h are ignored; the run passes when the 4 kept after the first are 200h-700h
+/// (8B418). libsd restarts the DMA at the buffer start when it ends (loop mode)
+fn vc_calibration(poll: u32) -> Vec<u32> {
+    let mut d = super::iop_dma::IopDma::default();
+    let mut ram = vec![0u8; 0x20_0000];
+    let mut sif = super::hw::Sif::default();
+    let mut sio2 = super::sio2::Sio2::default();
+    let mut spu2 = super::spu2::Spu2::default();
+    d.write(0x1F80_1578, 1, u32::MAX);
+    d.write(0x1F80_10F0, 0x8888_8888, u32::MAX);
+    // core 1 voice 23: noise (clock 1Eh), dry L
+    spu2.write16(0x59A, 0x1E << 8);                 // core 1 ATTR: noise clock
+    spu2.write16(0x586, 0x80);                      // NON hi: voice 23
+    spu2.write16(0x58A, 0x80);                      // VMIXL hi
+    spu2.write16(0x570, 0x3FFF);                    // VOLL
+    spu2.write16(0x576, 0x000F);                    // ADSR1
+    spu2.write16(0x578, 0x0005);                    // ADSR2
+    spu2.write16(0x5A2, 0x80);                      // KON hi
+    let base = 0x8_EBB0u32;
+    let start = |d: &mut super::iop_dma::IopDma, spu2: &mut super::spu2::Spu2, from: u32, bytes: u32| {
+        d.write(0x1F80_10C8, 0, u32::MAX);
+        spu2.write16(0x1B0, 0);
+        spu2.write16(0x1B0, 1);
+        d.write(0x1F80_10C0, from, u32::MAX);
+        d.write(0x1F80_10C4, (bytes / 64) << 16 | 0x10, u32::MAX);
+        d.write(0x1F80_10C8, 0x0100_0201, u32::MAX);
+    };
+    start(&mut d, &mut spu2, base, 0x1000);
+    let (mut prev, mut slots, mut t) = (0u32, Vec::new(), 0u32);
+    while slots.len() < 5 && t < 48_000 * 10 {
+        spu2.tick(768);
+        d.tick_spu(768);
+        d.step(&mut ram, &mut sif, &mut sio2, &mut spu2);
+        if d.ch[4].chcr >> 24 & 1 == 0 {
+            // libsd's loop: the DMA again from the buffer start (ADMA left running)
+            d.write(0x1F80_10C0, base, u32::MAX);
+            d.write(0x1F80_10C4, (0x1000 / 64) << 16 | 0x10, u32::MAX);
+            d.write(0x1F80_10C8, 0x0100_0201, u32::MAX);
+        }
+        t += 1;
+        if t % poll != 0 { continue; }
+        let w = spu2.ram[0x1800] as u32 | (spu2.ram[0x1801] as u32) << 16;
+        let pos = d.ch[4].madr.wrapping_sub(base) & 0xFF_FFFF;
+        if w != prev {
+            prev = w;
+            if pos != 0x800 { slots.push(pos); }
+            start(&mut d, &mut spu2, base + 0x800, 0x800);
+        }
+    }
+    slots
+}
+
+#[test]
+fn vice_city_sound_calibration_passes() {
+    for poll in [1, 2, 3, 5, 8, 12] {
+        let s = vc_calibration(poll);
+        assert_eq!(s.len(), 5, "poll {poll}: {s:X?}");
+        assert!(s[1..].iter().all(|&p| (0x200..=0x700).contains(&p)), "poll every {poll} samples: {s:X?}");
+    }
 }
 
 /// Suikoden 3: the kernel acknowledges INTC_STAT and ERETs; INT0 must be gone by then,

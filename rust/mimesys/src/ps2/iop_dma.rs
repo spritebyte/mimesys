@@ -125,7 +125,11 @@ impl IopDma {
                         let was = c.chcr >> 24 & 1;
                         c.chcr = merge(c.chcr);
                         if was == 0 && c.chcr >> 24 & 1 != 0 { c.words = 0; c.tag_end = false; }
-                        if was != c.chcr >> 24 & 1 && (n == 4 || n == 7) { self.spu_timer[(n == 7) as usize] = 0; }
+                        if was != c.chcr >> 24 & 1 && (n == 4 || n == 7) {
+                            self.spu_timer[(n == 7) as usize] = 0;
+                            // a stopped or restarted auto-DMA counts its size from BCR again
+                            self.adma_left[(n == 7) as usize] = 0;
+                        }
                         if was != c.chcr >> 24 & 1 && n == SIF1 { self.sif1_timer = 0; }
                     }
                     _ => c.tadr = merge(c.tadr) & 0xFF_FFFF,
@@ -362,7 +366,9 @@ impl IopDma {
                 if c.words == 0 {
                     if let Some((start, n)) = sif.rpc.blk.take() {
                         let m = (start & 0x1F_FFFC) as usize;
-                        let pk: Vec<u32> = (0..(n as usize).min(16)).map(|k| { let a = (m + 4 * k) & 0x1F_FFFC; u32::from_le_bytes(ram[a..a + 4].try_into().unwrap()) }).collect();
+                        // (128 words: a call's whole data block for the crash-time call list)
+                        let pk: Vec<u32> = (0..(n as usize).min(128)).map(|k| { let a = (m + 4 * k) & 0x1F_FFFC; u32::from_le_bytes(ram[a..a + 4].try_into().unwrap()) }).collect();
+                        sif.rpc.dest = start;
                         sif.rpc.note(&pk, true);
                     }
                 }

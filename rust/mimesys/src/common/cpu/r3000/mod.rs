@@ -106,6 +106,11 @@ pub struct R3000 {
     /// compilers put after divides; the PS1 treats them as reserved
     #[serde(default)]
     pub mips2_traps: bool,
+    /// Instruction fetches below 0080_0000 (physical) straight from this RAM, mirrored
+    /// (pointer, length: a power of two), skipping the bus; 0 = always the bus. The owner
+    /// keeps the RAM alive and in place while it's set (`set_fetch_ram`)
+    #[serde(skip)]
+    fetch_ram: (usize, usize),
 }
 
 impl Default for R3000 {
@@ -140,6 +145,7 @@ impl R3000 {
             trace_pos: 0,
             trace_dumped: false,
             mips2_traps: false,
+            fetch_ram: (0, 0),
         };
         c.reset();
         c
@@ -345,6 +351,13 @@ impl R3000 {
     // ------------------------------------------------------------------ running
 
     /// Run one instruction (or take an interrupt). Returns cycles.
+    /// Fetch instructions below 0080_0000 straight from `ram` (mirrored; its length a power
+    /// of two), as a bus whose fetches there read it would. Call again if it moves.
+    pub fn set_fetch_ram(&mut self, ram: &[u8]) {
+        assert!(ram.len().is_power_of_two() && ram.len() >= 4);
+        self.fetch_ram = (ram.as_ptr() as usize, ram.len());
+    }
+
     pub fn step(&mut self, bus: &mut dyn R3000Bus) -> u32 {
         self.cur_pc = self.pc;
         self.delay_slot = self.branch_pending;
@@ -370,7 +383,17 @@ impl R3000 {
             self.cycles += 1;
             return 1;
         }
-        let instr = if Self::scratch_hit(pc) { 0 } else { bus.fetch32(pc & SEG_MASK[(pc >> 29) as usize], pc >> 29 != 5) };
+        let instr = if Self::scratch_hit(pc) { 0 } else {
+            let pa = pc & SEG_MASK[(pc >> 29) as usize];
+            let (p, len) = self.fetch_ram;
+            if p != 0 && pa < 0x80_0000 {
+                // SAFETY: `set_fetch_ram`'s RAM is alive and unmoved; pa is word-aligned (checked
+                // above) and masked to the length, a power of two
+                unsafe { u32::from_le_bytes(*((p + (pa as usize & (len - 1))) as *const [u8; 4])) }
+            } else {
+                bus.fetch32(pa, pc >> 29 != 5)
+            }
+        };
         if self.trace.len() == TRACE_LEN {
             self.trace[self.trace_pos] = (pc, instr, self.regs[29], self.regs[31]);
             self.trace_pos = (self.trace_pos + 1) % TRACE_LEN;
@@ -414,7 +437,20 @@ impl R3000 {
                     self.set(rd, link);
                 }
                 0x0C => return Err(self.fault(EXC_SYSCALL)),
-                0x0D => return Err(self.fault(EXC_BREAK)),
+                0x0D => {
+                    // (debugging: BREAK 6 / 7 are compilers' division checks, overflow / by
+                    // zero; IOP modules then halt in the exception manager: Legaia 2's sound driver)
+                    let code = i >> 16 & 0x3FF;
+                    if (code == 6 || code == 7) && !self.trace_dumped {
+                        let why = format!("BREAK {code} (division {}) at {:08X}", if code == 7 { "by zero" } else { "overflow" }, self.cur_pc);
+                        crate::dlog!("R3000: {why} ra {:08X}", self.regs[31]);
+                        self.dump_trace(&why, 64);
+                        let r: Vec<String> = (0..32).map(|k| format!("r{k:02} {:08X}", self.regs[k])).collect();
+                        crate::dlog!("R3000:   {}", r.join(" "));
+                        self.trace_dumped = true;                  // (also saves the RAM: ps2::crash_dumped)
+                    }
+                    return Err(self.fault(EXC_BREAK));
+                }
                 0x10 => { self.wait_muldiv(); self.set(rd, self.hi); }
                 0x11 => self.hi = s,
                 0x12 => { self.wait_muldiv(); self.set(rd, self.lo); }

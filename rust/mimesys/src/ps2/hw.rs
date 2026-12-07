@@ -78,6 +78,13 @@ pub struct RpcLog {
     /// the first words of the last EE -> IOP block that wasn't a command (a call's
     /// arguments arrive just before the call)
     last_data: Vec<u32>,
+    /// the same block, up to 128 words, and the last 128 calls with them (printed when
+    /// memory is saved at a crash: what the EE asked of a server just before)
+    last_full: Vec<u32>,
+    last_dest: u32,
+    /// IOP address of the block being noted (set by the SIF1 DMA)
+    pub dest: u32,
+    pub call_args: VecDeque<String>,
     /// SIF1 block being received by the IOP: start, words
     pub blk: Option<(u32, u32)>,
 }
@@ -86,7 +93,11 @@ impl RpcLog {
     /// One packet (`w` = its words); `to_iop` = EE -> IOP
     pub fn note(&mut self, w: &[u32], to_iop: bool) {
         if w.len() < 4 || w[2] & 0xFFFF_0000 != 0x8000_0000 {
-            if to_iop { self.last_data = w.iter().take(4).copied().collect(); }
+            if to_iop {
+                self.last_data = w.iter().take(4).copied().collect();
+                self.last_full = w.iter().take(128).copied().collect();
+                self.last_dest = self.dest;
+            }
             return;
         }
         let g = |k: usize| w.get(k).copied().unwrap_or(0);
@@ -98,6 +109,22 @@ impl RpcLog {
                 let t = format!("call {} f{}", name(self, g(13)), g(8));
                 self.calls += 1;
                 let args = std::mem::take(&mut self.last_data);
+                let full = std::mem::take(&mut self.last_full);
+                let mut a = if full.is_empty() { format!("#{} {t}: no data", self.calls) } else { format!("#{} {t} ({} words at {:X}):", self.calls, full.len(), self.last_dest) };
+                for q in full.chunks(4) { a += &format!(" [{}]", q.iter().map(|x| format!("{x:08X}")).collect::<Vec<_>>().join(" ")); }
+                // runs of data-less calls to the same server function share one line
+                let key = format!(" {t}: no data");
+                match self.call_args.back_mut() {
+                    Some(l) if full.is_empty() && l.contains(&key) => {
+                        let n = l.rsplit_once(" x").and_then(|(_, n)| n.parse::<u64>().ok()).unwrap_or(1) + 1;
+                        let head = l.split(": no data").next().unwrap_or("").to_string();
+                        *l = format!("{head}: no data x{n}");
+                    }
+                    _ => {
+                        if self.call_args.len() >= 128 { self.call_args.pop_front(); }
+                        self.call_args.push_back(a);
+                    }
+                }
                 self.waiting.insert(g(7), (format!("{t} args {args:X?}"), self.calls));
                 t
             }

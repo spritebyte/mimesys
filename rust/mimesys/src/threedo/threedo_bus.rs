@@ -39,6 +39,8 @@ pub struct ThreeDoBus {
     pub slowbus: Vec<u8>,   // 0x0310_0000..=0x0313_FFFF (256 KB)
     pub sport_color: u32,
     pub sport_src: u32,
+    #[serde(skip)]
+    pub pbus_dma_count: u32,
 }
 
 impl ThreeDoBus {
@@ -64,6 +66,7 @@ impl ThreeDoBus {
             slowbus: vec![0u8; 0x40000],
             sport_color: 0,
             sport_src: 0,
+            pbus_dma_count: 0,
         }
     }
 
@@ -159,9 +162,9 @@ impl ThreeDoBus {
             0x0330_0000..=0x033F_FFFF => {
                 if !self.madam.write32(a, val) && self.trace_mmio {
                     self.unhandled_mmio.insert(('W', a));
-                    if let Some((in_addr, len)) = self.madam.take_pbus_dma() {
-                        self.run_pbus_dma(in_addr, len);
-                    }
+                }
+                if let Some((in_addr, len)) = self.madam.take_pbus_dma() {
+                    self.run_pbus_dma(in_addr, len);
                 }
             }
             0x0340_0000..=0x034F_FFFF => {
@@ -221,14 +224,13 @@ impl ThreeDoBus {
     }
 
     fn run_pbus_dma(&mut self, in_addr: u32, len: u32) {
+        self.pbus_dma_count += 1;
         let base = (in_addr as usize) & (DRAM_SIZE - 1);
         let count = (len as usize).min(DRAM_SIZE - base);
-        // Zero buffer, then write Player 1 & Player 2 joypad packets at the start
         self.dram[base..base + count].fill(0);
         let pads = self.madam.pbus_in[0].to_be_bytes();
         let n = count.min(4);
         self.dram[base..base + n].copy_from_slice(&pads[..n]);
-        self.clio.irq1_bits |= crate::threedo::clio::IRQ1_PBUS;
     }
 }
 

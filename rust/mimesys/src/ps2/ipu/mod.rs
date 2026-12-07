@@ -98,6 +98,10 @@ enum Stop {
 
 type R<T> = Result<T, Stop>;
 
+/// Host time spent decoding (speed report; host clock ticks, `ps2::hclock::ns_per_tick`),
+/// wherever a command runs (the tick, or at once in the IPU_CMD write)
+pub static IPU_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The input bitstream: the FIFO's quadwords (bytes in memory order, each MSB first) from
 /// bit `pos`, topped up from IPU_TO as needed
 struct Bits<'a> {
@@ -123,8 +127,19 @@ impl Bits<'_> {
         self.fifo.get((k / 16) as usize).map_or(0, |q| (q >> (8 * (k % 16)) & 0xFF) as u32)
     }
 
-    /// The next n (<= 32) bits, zeros past the end
+    /// The next n (<= 32) bits, zeros past the end (the quadwords byte-swapped: the stream's
+    /// first byte on top)
     fn raw(&self, n: u32) -> u32 {
+        if n == 0 { return 0; }
+        let (qi, b) = ((self.pos / 128) as usize, self.pos % 128);
+        let mut v = self.fifo.get(qi).map_or(0, |q| q.swap_bytes()) << b;
+        if b + n > 128 { v |= self.fifo.get(qi + 1).map_or(0, |q| q.swap_bytes()) >> (128 - b); }
+        (v >> (128 - n)) as u32
+    }
+
+    /// `raw` a byte at a time (tests)
+    #[cfg(test)]
+    fn raw_ref(&self, n: u32) -> u32 {
         if n == 0 { return 0; }
         let first = self.pos / 8;
         let last = (self.pos + n - 1) / 8;
@@ -382,8 +397,15 @@ impl Ipu {
         done
     }
 
-    /// Work on the command; true when it's finished
+    /// Work on the command; true when it's finished (timed: `IPU_NS`)
     fn run(&mut self, pull: &mut dyn FnMut() -> Option<u128>) -> bool {
+        let t = crate::ps2::hclock::ticks();
+        let done = self.run_inner(pull);
+        IPU_NS.fetch_add(crate::ps2::hclock::ticks().wrapping_sub(t), std::sync::atomic::Ordering::Relaxed);
+        done
+    }
+
+    fn run_inner(&mut self, pull: &mut dyn FnMut() -> Option<u128>) -> bool {
         let v = self.cmd;
         let c = v >> 28;
         let fb = v & 0x3F;
@@ -454,7 +476,14 @@ impl Ipu {
                         if !b.ensure(mbc * 384 * 8) { return Err(Stop::Stall); }
                         for _ in 0..mbc {
                             let mut mb = [0u8; 384];
-                            for x in mb.iter_mut() { *x = b.get(8)? as u8; }
+                            if b.pos % 8 == 0 {
+                                // (byte-aligned, all there already: the bytes as they are)
+                                let base = b.pos / 8;
+                                for (k, x) in mb.iter_mut().enumerate() { *x = b.byte(base + k as u32) as u8; }
+                                b.pos += 384 * 8;
+                            } else {
+                                for x in mb.iter_mut() { *x = b.get(8)? as u8; }
+                            }
                             let rgb = csc(&mb, self.th0, self.th1, false);
                             out.extend(rgb_out(&rgb, ofm, dte));
                         }
@@ -769,8 +798,40 @@ fn non_intra_block(b: &mut Bits, mode: Mode, qs: i32, w: &[u8], out: &mut [i32; 
     Ok(())
 }
 
-/// The 8×8 inverse DCT (separable, in floats; rounded and clipped as IEEE 1180 asks)
+/// The 8×8 inverse DCT (separable, in floats; rounded and clipped as IEEE 1180 asks).
+/// Rows of 8 at a time, zero coefficients and zero rows skipped: the same sums in the same
+/// order as `idct_ref` (a skipped term is ±0, which changes no sum), so the same results
 fn idct(input: &[i32; 64], out: &mut [i32; 64]) {
+    let c = &tables().idct;
+    let mut tmp = [[0f32; 8]; 8];
+    let mut rows = [0usize; 8];
+    let mut nr = 0;
+    for y in 0..8 {
+        let mut acc = [0f32; 8];
+        let mut any = false;
+        for u in 0..8 {
+            let v = input[y * 8 + u];
+            if v == 0 { continue; }
+            any = true;
+            let f = v as f32;
+            for x in 0..8 { acc[x] += c[u][x] * f; }
+        }
+        if any { tmp[y] = acc; rows[nr] = y; nr += 1; }
+    }
+    if nr == 0 { *out = [0; 64]; return; }
+    for y in 0..8 {
+        let mut acc = [0f32; 8];
+        for &v in &rows[..nr] {
+            let k = c[v][y];
+            for x in 0..8 { acc[x] += k * tmp[v][x]; }
+        }
+        for x in 0..8 { out[y * 8 + x] = (acc[x].round() as i32).clamp(-256, 255); }
+    }
+}
+
+/// `idct` as a plain triple loop (tests)
+#[cfg(test)]
+fn idct_ref(input: &[i32; 64], out: &mut [i32; 64]) {
     let c = &tables().idct;
     if input.iter().all(|&x| x == 0) { *out = [0; 64]; return; }
     let mut tmp = [0f32; 64];
@@ -813,27 +874,27 @@ fn arrange(blocks: &[[i32; 64]; 6], field: bool, intra: bool) -> [i32; 384] {
 }
 
 fn raw16_out(mb: &[i32; 384]) -> Vec<u128> {
-    let bytes: Vec<u8> = mb.iter().flat_map(|&v| (v as i16).to_le_bytes()).collect();
-    bytes.chunks(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())).collect()
+    mb.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u128, |q, (j, &v)| q | (v as i16 as u16 as u128) << (16 * j))).collect()
 }
 
 /// YCbCr (8-bit macroblock) to RGBA32 with the IPU's fixed-point coefficients (as PCSX2:
 /// Y 1.1640625 above 16, R 1.59375 Cr, G -0.8125 Cr - 0.390625 Cb, B 2.015625 Cb); alpha
 /// 80h, 40h under TH1, 0 (the whole pixel) under TH0; SGN flips the colour's top bits
 fn csc(mb: &[u8; 384], th0: u32, th1: u32, sgn: bool) -> [u32; 256] {
+    // the chroma terms once a chroma sample (each covers 2 x 2 pixels)
+    let mut ch = [(0i32, 0i32, 0i32); 64];
+    for (k, c) in ch.iter_mut().enumerate() {
+        let (cb, cr) = (mb[256 + k] as i32 - 128, mb[320 + k] as i32 - 128);
+        *c = ((0xCC * cr) >> 6, ((-0x68 * cr) >> 6) + ((-0x32 * cb) >> 6), (0x102 * cb) >> 6);
+    }
     let mut out = [0u32; 256];
     for y in 0..16 {
         for x in 0..16 {
             let yy = mb[y * 16 + x] as i32;
-            let cb = mb[256 + (y / 2) * 8 + x / 2] as i32 - 128;
-            let cr = mb[320 + (y / 2) * 8 + x / 2] as i32 - 128;
+            let (rcr, gc, bcb) = ch[(y / 2) * 8 + x / 2];
             let lum = (0x95 * (yy - 16).max(0)) >> 6;
-            let rcr = (0xCC * cr) >> 6;
-            let gcr = (-0x68 * cr) >> 6;
-            let gcb = (-0x32 * cb) >> 6;
-            let bcb = (0x102 * cb) >> 6;
             let r = ((lum + rcr + 1) >> 1).clamp(0, 255) as u32;
-            let g = ((lum + gcr + gcb + 1) >> 1).clamp(0, 255) as u32;
+            let g = ((lum + gc + 1) >> 1).clamp(0, 255) as u32;
             let b = ((lum + bcb + 1) >> 1).clamp(0, 255) as u32;
             let mut p = r | g << 8 | b << 16 | 0x80 << 24;
             if th0 > 0 && r < th0 && g < th0 && b < th0 {
@@ -865,6 +926,17 @@ fn to_rgb16(rgb: &[u32; 256], dte: bool) -> [u16; 256] {
 }
 
 fn rgb_out(rgb: &[u32; 256], ofm: bool, dte: bool) -> Vec<u128> {
+    if ofm {
+        let h = to_rgb16(rgb, dte);
+        h.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u128, |q, (j, &v)| q | (v as u128) << (16 * j))).collect()
+    } else {
+        rgb.chunks_exact(4).map(|c| c.iter().enumerate().fold(0u128, |q, (j, &v)| q | (v as u128) << (32 * j))).collect()
+    }
+}
+
+/// `rgb_out` through bytes (tests)
+#[cfg(test)]
+fn rgb_out_ref(rgb: &[u32; 256], ofm: bool, dte: bool) -> Vec<u128> {
     let bytes: Vec<u8> = if ofm {
         to_rgb16(rgb, dte).iter().flat_map(|p| p.to_le_bytes()).collect()
     } else {

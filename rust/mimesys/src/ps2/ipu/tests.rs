@@ -475,3 +475,112 @@ fn bdec_p_picture_non_intra_blocks() {
     println!("P picture: intra {} / coded {} / motion only {} / skipped {}, worst {worst}", kinds[0], kinds[1], kinds[2], kinds[3]);
     assert!(kinds[1] > 0, "some non-intra coded macroblocks");
 }
+
+/// (ignored) BDEC speed: every test stream's macroblocks, IPU_BENCH rounds
+#[test]
+#[ignore]
+fn bench_bdec() {
+    let rounds: usize = std::env::var("IPU_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
+    let mut el = std::time::Duration::ZERO;
+    let mut mbs = 0u64;
+    let mut sum = 0u64;
+    for _ in 0..rounds {
+        for s in ["a.m2v", "b.m2v", "c.m1v", "d.m2v", "x1.m2v", "x2.m2v"] {
+            let d = yuv(s);
+            let p = parse(&d);
+            for &(_, at) in &p.slices {
+                let (pos, mut qsc) = slice_header(&d, at);
+                let mut rig = Rig::new(&d[pos / 8..], &p);
+                let t = std::time::Instant::now();
+                rig.cmd((pos % 8) as u32);
+                let mut first = true;
+                loop {
+                    rig.cmd(3 << 28);
+                    let v = rig.ipu.data;
+                    if v == 0 { break; }
+                    let inc = v & 0xFFFF;
+                    if inc == 34 || inc == 35 { continue; }
+                    rig.cmd(3 << 28 | 1 << 26);
+                    let mbtype = rig.ipu.data & 0xFFFF;
+                    rig.cmd(4 << 28);
+                    let top = rig.ipu.data;
+                    let (mut fb, mut dt) = (0, 0);
+                    if !p.fpfd { dt = top >> 31; fb += 1; }
+                    if mbtype & 0x10 != 0 { qsc = top << fb >> 27; fb += 5; }
+                    rig.cmd(2 << 28 | 1 << 27 | (first as u32) << 26 | dt << 25 | qsc << 16 | fb);
+                    first = false;
+                    for (k, b) in rig.out().iter().enumerate() { sum = sum.wrapping_mul(31).wrapping_add(*b as u64 ^ k as u64); }
+                    mbs += 1;
+                    if rig.ipu.ctrl & CTRL_SCD != 0 { break; }
+                }
+                el += t.elapsed();
+            }
+        }
+    }
+    println!("bench_bdec: {mbs} macroblocks in {el:?} = {:.2} us a macroblock, output hash {sum:016X}", el.as_secs_f64() * 1e6 / mbs as f64);
+}
+
+#[test]
+fn fast_idct_and_bit_reads_match_the_plain_ones() {
+    let mut seed = 0x1234_5678_9ABC_DEF1u64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    for k in 0..200_000 {
+        // sparse blocks like real ones, some dense, some with only high frequencies
+        let mut blk = [0i32; 64];
+        let n = [1, 2, 4, 8, 64][(rnd() % 5) as usize];
+        for _ in 0..n {
+            let i = (rnd() % 64) as usize;
+            blk[i] = match rnd() % 4 { 0 => (rnd() % 4096) as i32 - 2048, 1 => (rnd() % 64) as i32 - 32, _ => (rnd() % 8) as i32 - 4 };
+        }
+        if k % 7 == 0 { blk[0] = (rnd() % 2048) as i32; }
+        let (mut a, mut b) = ([0; 64], [0; 64]);
+        super::idct(&blk, &mut a);
+        super::idct_ref(&blk, &mut b);
+        assert_eq!(a, b, "block {blk:?}");
+    }
+    let mut fifo: std::collections::VecDeque<u128> = (0..4).map(|_| (rnd() as u128) << 64 | rnd() as u128).collect();
+    let mut pull = || None;
+    let mut bits = super::Bits { fifo: &mut fifo, pos: 0, pull: &mut pull };
+    for pos in 0..600 {
+        for n in 0..=32 {
+            bits.pos = pos;
+            assert_eq!(bits.raw(n), bits.raw_ref(n), "pos {pos} n {n}");
+        }
+    }
+}
+
+#[test]
+fn csc_and_rgb_packing_match_the_plain_ones() {
+    // the per-pixel formula as it was
+    fn csc_ref(mb: &[u8; 384], th0: u32, th1: u32, sgn: bool) -> [u32; 256] {
+        let mut out = [0u32; 256];
+        for y in 0..16 {
+            for x in 0..16 {
+                let yy = mb[y * 16 + x] as i32;
+                let cb = mb[256 + (y / 2) * 8 + x / 2] as i32 - 128;
+                let cr = mb[320 + (y / 2) * 8 + x / 2] as i32 - 128;
+                let lum = (0x95 * (yy - 16).max(0)) >> 6;
+                let r = ((lum + ((0xCC * cr) >> 6) + 1) >> 1).clamp(0, 255) as u32;
+                let g = ((lum + ((-0x68 * cr) >> 6) + ((-0x32 * cb) >> 6) + 1) >> 1).clamp(0, 255) as u32;
+                let b = ((lum + ((0x102 * cb) >> 6) + 1) >> 1).clamp(0, 255) as u32;
+                let mut p = r | g << 8 | b << 16 | 0x80 << 24;
+                if th0 > 0 && r < th0 && g < th0 && b < th0 { p = 0; } else if th1 > 0 && r < th1 && g < th1 && b < th1 { p = (p & 0xFF_FFFF) | 0x40 << 24; }
+                if sgn { p ^= 0x80_8080; }
+                out[y * 16 + x] = p;
+            }
+        }
+        out
+    }
+    let mut seed = 0xDEAD_BEEF_1234_5678u64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    for k in 0..3000 {
+        let mut mb = [0u8; 384];
+        for x in mb.iter_mut() { *x = rnd() as u8; }
+        let (th0, th1, sgn) = ((k % 3) as u32 * 20, (k % 5) as u32 * 30, k % 2 == 0);
+        let a = super::csc(&mb, th0, th1, sgn);
+        assert_eq!(a, csc_ref(&mb, th0, th1, sgn));
+        for (ofm, dte) in [(false, false), (true, false), (true, true)] {
+            assert_eq!(super::rgb_out(&a, ofm, dte), super::rgb_out_ref(&a, ofm, dte));
+        }
+    }
+}

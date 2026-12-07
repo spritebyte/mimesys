@@ -18,7 +18,12 @@
 //!   auto-DMA input, 200h words a block (100h left, 100h right) into the half of the
 //!   core's input buffer (2000h / 2200h + c × 400h) not being played.
 //! - Mixing: each core's voices (VMIXL / R) and its ADMA input (BVOL), core 0's output
-//!   into core 1 (AVOL), times MVOL. No reverb or noise yet.
+//!   into core 1 (AVOL), times MVOL. No reverb yet.
+//! - Noise (NON voices): the core's noise generator (clock from ATTR bits 8-13), stepped
+//!   once a sample after the voices, as PCSX2 (Dr. Hell's algorithm).
+//! - The ADMA input plays at the output position (`out_pos`, shared with the output
+//!   areas): halves end at 0FFh / 1FFh, as on the console (Vice City measures the DMA
+//!   position when output-area word 0 changes; `PS2_SPU2_ADMA_SYNC=0` = own position).
 
 use serde::{Deserialize, Serialize};
 
@@ -49,6 +54,14 @@ struct Core {
     in_free: u32,
     /// the last output, for core 1's external input
     out: (i32, i32),
+    /// samples until a (re)started ADMA asks for its first block (`adma_delay`)
+    #[serde(default)]
+    in_wait: u32,
+    /// noise generator: counter and output (`noise_step`)
+    #[serde(default)]
+    noise_cnt: u32,
+    #[serde(default)]
+    noise_out: u32,
 }
 
 impl Core {
@@ -254,10 +267,23 @@ impl Spu2 {
                     // the next when the first half has played (so the DMA's MADR sits one
                     // block in for a half: Vice City's sound driver measures the ADMA
                     // position and retries forever if it is always two blocks in)
+                    let sync = adma_sync();
+                    let op = self.out_pos;
                     let k = &mut self.cores[c];
-                    k.in_pos = 0;
-                    k.in_half = 0;
-                    k.in_free = 1;
+                    if sync {
+                        // the next block goes into the half not being played
+                        k.in_pos = op;
+                        k.in_half = (op >> 8 & 1) ^ 1;
+                    } else {
+                        k.in_pos = 0;
+                        k.in_half = 0;
+                    }
+                    // the first block a few samples after the start: Vice City reads the
+                    // DMA position right after restarting and must still see the start
+                    // (it ignores that reading), not a block in
+                    let w = adma_delay();
+                    k.in_free = (w == 0) as u32;
+                    k.in_wait = w;
                 }
             }
             0x1C0..=0x2DF => {
@@ -395,8 +421,10 @@ impl Spu2 {
 
     fn voice_sample(&mut self, c: usize, n: usize, prev_out: i32) -> i32 {
         let pmon = n > 0 && self.bits24(0x180 + 0x400 * c as u32) & (1 << n) != 0;
+        let noise = self.bits24(0x184 + 0x400 * c as u32) & (1 << n) != 0;
         let v = &self.cores[c].voices[n];
-        let out = (v.interpolate() * v.level) >> 15;
+        let src = if noise { self.cores[c].noise_out as i16 as i32 } else { v.interpolate() };
+        let out = (src * v.level) >> 15;
         let mut step = v.pitch as u32;
         if pmon {
             step = (((step as i16 as i32) * (prev_out + 0x8000)) >> 15) as u32 & 0xFFFF;
@@ -458,8 +486,10 @@ impl Spu2 {
             let mmix = self.reg(base + 0x198) as u32;
             if mmix & 0x800 == 0 { l = 0; }
             if mmix & 0x400 == 0 { r = 0; }
+            let ck = (self.attr(c) >> 8 & 0x3F) as u32;
+            noise_step(&mut self.cores[c], ck);
             // the auto-DMA input
-            let pos = self.cores[c].in_pos;
+            let pos = if adma_sync() { self.out_pos } else { self.cores[c].in_pos };
             let (la, ra) = (0x2000 + 0x400 * c as u32 + pos, 0x2200 + 0x400 * c as u32 + pos);
             self.touch(la);
             self.touch(ra);
@@ -470,6 +500,10 @@ impl Spu2 {
                 if mmix & 0x40 != 0 { r += (self.ram[ra as usize] as i16 as i32 * br) >> 15; }
             }
             self.cores[c].in_pos = (pos + 1) & 0x1FF;
+            if self.cores[c].in_wait > 0 {
+                self.cores[c].in_wait -= 1;
+                if self.cores[c].in_wait == 0 { self.cores[c].in_free = (self.cores[c].in_free + 1).min(2); }
+            }
             // a half has played: free for the next block
             if (pos + 1) & 0xFF == 0 { self.cores[c].in_free = (self.cores[c].in_free + 1).min(2); }
             // core 0's output into core 1
@@ -514,3 +548,62 @@ impl Spu2 {
 /// The word a voice reads next: its block's header, then the data word holding the
 /// current sample
 fn nax(v: &Voice) -> u32 { (v.cur & !7) + 1 + ((v.counter >> 12) / 4).min(6) }
+
+/// Samples from an ADMA (re)start to its first block request: PS2_SPU2_ADMA_DELAY=n
+/// (default 32; 0 = at once, as 0403)
+fn adma_delay() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PS2_SPU2_ADMA_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(32))
+}
+
+/// PS2_SPU2_ADMA_SYNC=0: the ADMA input keeps its own position, reset at each start (old)
+fn adma_sync() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_SPU2_ADMA_SYNC").map_or(true, |v| v != "0"))
+}
+
+/// One sample of a core's noise generator (clock `ck` = ATTR bits 8-13): Dr. Hell's
+/// algorithm, as PCSX2 and pcsxr
+fn noise_step(k: &mut Core, ck: u32) {
+    const ADD: [u8; 64] = [
+        1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0,
+        0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 1, 0, 0, 1];
+    const FREQ: [u32; 5] = [0, 84, 140, 180, 210];
+    let level = (0x8000u32 >> (ck >> 2)) << 16;
+    k.noise_cnt = k.noise_cnt.wrapping_add(0x10000 + FREQ[(ck & 3) as usize]);
+    if k.noise_cnt & 0xFFFF >= FREQ[4] {
+        k.noise_cnt = k.noise_cnt.wrapping_add(0x10000).wrapping_sub(FREQ[(ck & 3) as usize]);
+    }
+    if k.noise_cnt >= level {
+        while k.noise_cnt >= level { k.noise_cnt -= level; }
+        k.noise_out = (k.noise_out << 1) | ADD[(k.noise_out >> 10 & 63) as usize] as u32;
+    }
+}
+
+#[cfg(test)]
+mod noise_tests {
+    /// The noise generator steps at its clock's rate and its output keeps changing
+    #[test]
+    fn noise_changes_over_an_output_lap() {
+        let mut k = super::Core::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut flips = 0;
+        let mut last = k.noise_out;
+        for _ in 0..512 {
+            super::noise_step(&mut k, 0x3F);
+            seen.insert(k.noise_out as i16);
+            if k.noise_out != last { flips += 1; last = k.noise_out; }
+        }
+        assert!(flips > 400, "{flips} steps in 512 samples at the fastest clock");
+        assert!(seen.len() > 400);
+        // Vice City's clock 1Eh: a step about every 146 samples
+        let mut k = super::Core::new();
+        let mut steps = 0;
+        let mut last = k.noise_out;
+        for _ in 0..1024 {
+            super::noise_step(&mut k, 0x1E);
+            if k.noise_out != last { steps += 1; last = k.noise_out; }
+        }
+        assert_eq!(steps, 7);
+    }
+}

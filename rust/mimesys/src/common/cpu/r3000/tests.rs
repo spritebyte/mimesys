@@ -316,3 +316,27 @@ fn gte_registers() {
     assert_eq!(g[6], 0x7FFF);
     assert_eq!(g[8], 24);
 }
+
+/// (ignored) interpreter speed: a loop of loads, ALU ops and stores
+#[test]
+#[ignore]
+fn bench_r3000_loop() {
+    let mut m = Mem::new();
+    // 1000: LW r2, 0(r8); ADDU r3, r3, r2; ADDIU r8, r8, 4; ANDI r8, r8, 0xFFC; SW r3, 0x800(r8); ADDIU r4, r4, -1; BNE r4, r0, -7; NOP; J self; NOP
+    let andi = i(0x0C, 8, 8, 0x0FFC);
+    m.put(0x1000, &[lw(2, 8, 0), addu(3, 3, 2), addiu(8, 8, 4), andi, i(0x2B, 8, 3, 0x800), addiu(4, 4, -1), i(0x05, 4, 0, (-7i16) as u16), 0,
+        2 << 26 | (0x1020 >> 2), 0]);
+    for direct in [false, true] {
+        let mut c = R3000::new();
+        let ram = m.ram.clone();
+        if direct { c.set_fetch_ram(&ram); }
+        c.pc = 0x1000; c.next_pc = 0x1004;
+        c.regs[4] = 2_000_000;
+        c.regs[8] = 0x10000;
+        let t = std::time::Instant::now();
+        let mut n = 0u64;
+        while c.regs[4] != 0 { c.step(&mut m); n += 1; }
+        let el = t.elapsed();
+        println!("bench_r3000_loop (direct fetch {direct}): {n} steps in {el:?} = {:.2} ns a step", el.as_nanos() as f64 / n as f64);
+    }
+}

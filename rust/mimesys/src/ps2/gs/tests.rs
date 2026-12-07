@@ -335,6 +335,7 @@ fn a_recorded_frame_replays() {
 }
 
 /// PS2_GS_FRAME=gs_frame.bin [PS2_PPM=out.ppm]: replay a recorded frame, show it
+/// (PS2_GS_BANDS=n: band times per batch to PS2_GS_BANDS_OUT, default bands.txt)
 #[test]
 #[ignore]
 fn gs_frame_replay() {
@@ -346,6 +347,19 @@ fn gs_frame_replay() {
     // (the counters come with the recorded state: the frame's own are the difference)
     println!("replayed in {:?} ({} batches, {} waits, {} prims, {} pixels, {} snapshot prims)", t.elapsed(),
         gs.flushes - c0.0, gs.syncs - c0.1, gs.prims - c0.2, gs.pixels - c0.3, gs.snaps - c0.4);
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let d = &super::draw::DSTAT;
+        eprintln!("dispatcher: batches {:.1} ms (busy {:.0}%), tasks {:.1} ms: copy {:.2} ms / {}, upload {:.2} ms / {}, clut {:.2} ms / {}, display {:.2} ms / {}",
+            d.batch_ns.load(Relaxed) as f64 / 1e6, 100.0 * d.batch_busy.load(Relaxed) as f64 / d.batch_slots.load(Relaxed).max(1) as f64, d.task_ns.load(Relaxed) as f64 / 1e6,
+            d.task_k[0].load(Relaxed) as f64 / 1e6, d.task_n[0].load(Relaxed), d.task_k[1].load(Relaxed) as f64 / 1e6, d.task_n[1].load(Relaxed),
+            d.task_k[2].load(Relaxed) as f64 / 1e6, d.task_n[2].load(Relaxed), d.task_k[3].load(Relaxed) as f64 / 1e6, d.task_n[3].load(Relaxed));
+    }
+    if let Some(bs) = super::draw::band_stats() {
+        let mut out = String::new();
+        for (n, v) in bs.0.lock().unwrap().iter() { out += &format!("{n} {}\n", v.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(" ")); }
+        std::fs::write(std::env::var("PS2_GS_BANDS_OUT").unwrap_or_else(|_| "bands.txt".into()), out).unwrap();
+    }
     if let Some(st) = super::draw::batch_stats() {
         // (with PS2_GS_THREADS=1: each batch's own drawing time)
         let v = st.lock().unwrap();
@@ -366,7 +380,16 @@ fn gs_frame_replay() {
     // PS2_VRAM_OUT=file: all of VRAM after the replay (to compare drawing changes)
     if let Ok(p) = std::env::var("PS2_VRAM_OUT") { std::fs::write(p, &gs.vram).unwrap(); }
     let mut out = Vec::new();
+    let t = std::time::Instant::now();
     let (w, h) = gs.display(&mut out);
+    let dt = t.elapsed();
+    // GS_DISPLAY_CHECK=1: the row readout against the pixel one (0408)
+    if std::env::var_os("GS_DISPLAY_CHECK").is_some() {
+        let mut slow = Vec::new();
+        let ts = std::time::Instant::now();
+        let ws = super::display_from_slow(&gs.vram, &gs.pregs, &mut slow);
+        println!("display check: {} ({:?} vs slow {:?})", if (w, h) == ws && out == slow { "same" } else { "DIFFERENT" }, dt, ts.elapsed());
+    }
     println!("display {w}x{h} PMODE {:X} SMODE2 {:X} DISPFB1 {:X} DISPLAY1 {:X} DISPFB2 {:X} DISPLAY2 {:X}", gs.pregs[0], gs.pregs[2], gs.pregs[7], gs.pregs[8], gs.pregs[9], gs.pregs[10]);
     if let Ok(p) = std::env::var("PS2_PPM") {
         let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
@@ -486,4 +509,55 @@ fn tex2_loads_the_clut() {
     gs.flush();
     assert_eq!(gs.regs[TEX0_1] >> 20 & 0x3F, 0x14);
     assert_eq!(gs.clut[32 + 5], 5 * 0x0101_0101);
+}
+
+#[test]
+fn a_sprite_reads_only_its_own_texture_rows() {
+    // DQ8's copy: 16-pixel sprite columns over 512x448, texture TBP 0 (512x512 declared,
+    // rows 0..447 read) into a frame at FBP E00 (page 112 = texture row 448): not alone
+    let mut gs = Gs::new();
+    let w = |gs: &mut Gs, r: usize, v: u64| gs.write_reg(r, v);
+    w(&mut gs, 0x4C, 0xE00 / 32 | 8 << 16 | 1 << 24);             // FRAME_1: FBP E00, 512 wide, CT24
+    w(&mut gs, 0x40, 0 | 511 << 16 | 0 << 32 | 447 << 48);        // SCISSOR_1
+    w(&mut gs, 0x06, 0 | 8 << 14 | 9 << 26 | 9 << 30);            // TEX0_1: TBP 0, 512 wide, CT32, 512x512
+    w(&mut gs, 0x08, 0);                                          // CLAMP_1: repeat
+    w(&mut gs, 0x00, 6 | 1 << 4 | 1 << 8);                        // PRIM: sprite, textured, UV
+    let before = gs.flushes;
+    for k in 0..32u64 {
+        let (x0, x1) = (k * 16, k * 16 + 16);
+        w(&mut gs, 0x03, (x0 * 16 + 8) | (8 << 16));              // UV
+        w(&mut gs, 0x05, (x0 * 16) | 0 << 16);                     // XYZ2
+        w(&mut gs, 0x03, (x1 * 16 + 8) | ((448 * 16 + 8) << 16));
+        w(&mut gs, 0x05, (x1 * 16) | (448 * 16) << 16);
+    }
+    gs.sync();
+    assert!(gs.flushes - before <= 2, "{} flushes", gs.flushes - before);
+}
+
+#[test]
+fn an_in_place_horizontal_blur_shares_a_batch() {
+    // DQ8's blur: 32-pixel sprite columns over a 192x192 CT32 buffer at 3800, reading the
+    // same buffer shifted a fraction of a pixel sideways (bilinear, rows unshifted). Each
+    // row reads only itself: one batch, banded. The last column also reads texel column
+    // 192, past the buffer's width (another page row): that one is drawn alone.
+    let mut gs = Gs::new();
+    let w = |gs: &mut Gs, r: usize, v: u64| gs.write_reg(r, v);
+    w(&mut gs, 0x4C, 0x3800 / 32 | 3 << 16);                       // FRAME_1: FBP 3800, 192 wide, CT32
+    w(&mut gs, 0x40, 0 | 191 << 16 | 0 << 32 | 191 << 48);         // SCISSOR_1
+    w(&mut gs, 0x06, 0x3800 | 3 << 14 | 8 << 26 | 8 << 30);        // TEX0_1: TBP 3800, 192 wide, CT32, 256x256
+    w(&mut gs, 0x14, 1 << 5 | 1 << 6);                             // TEX1_1: bilinear
+    w(&mut gs, 0x08, 1 | 1 << 2);                                  // CLAMP_1: clamp
+    w(&mut gs, 0x00, 6 | 1 << 4 | 1 << 8);                         // PRIM: sprite, textured, UV
+    let before = gs.flushes;
+    for k in 0..6u64 {
+        let x0 = k * 32;
+        // (V half a texel down: pixel row y samples texel row y with no vertical weight)
+        w(&mut gs, 0x03, (x0 * 16) | 8 << 16);                     // UV
+        w(&mut gs, 0x05, (x0 * 16 + 10) | 0 << 16);                // XYZ2: x0 + 0.625, 0
+        w(&mut gs, 0x03, ((x0 + 32) * 16) | (192 * 16 + 8) << 16);
+        w(&mut gs, 0x05, ((x0 + 32) * 16 + 10) | ((192 * 16) << 16));
+    }
+    gs.flush();
+    let n = gs.flushes - before;
+    assert!(n <= 3 && gs.pixels > 30_000, "{n} flushes, {} pixels", gs.pixels);
 }

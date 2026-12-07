@@ -260,6 +260,8 @@ pub struct Jit {
     pub stale: u64,
     /// cycles skipped in polling loops (taken by the system's speed report)
     pub idle: u64,
+    /// slices still to let pass in a yield spin (`R5900::yield_now`)
+    pub yield_skip: u32,
     /// stats: why runs came back to the dispatcher (slice end, the last block was pure,
     /// it ended in JR / JALR, other) and pure blocks entered / interpreter steps
     pub exits: [u64; 6],
@@ -299,7 +301,9 @@ unsafe extern "C" fn h_exec<B: EeBus>(c: *mut Ctx, ipc: u32, instr: u32, expect:
 /// (0-63), SPECIAL function (64-127), MMI function (128-191), COP1 rs (192-223), COP1.S
 /// function (224-287)
 /// function (224-287), MMI0-3 sub-op (288-415), COP2 rs (416-447)
-static EXEC_OPS: [std::sync::atomic::AtomicU64; 448] = [const { std::sync::atomic::AtomicU64::new(0) }; 448];
+/// COP0 (448-489): MFC0 by register, MTC0, BC0F / T / FL / TL, EI, DI, ERET, other
+/// (MTC0 by register: 490-521)
+static EXEC_OPS: [std::sync::atomic::AtomicU64; 522] = [const { std::sync::atomic::AtomicU64::new(0) }; 522];
 
 fn exec_kind(i: u32) -> usize {
     match i >> 26 {
@@ -312,6 +316,13 @@ fn exec_kind(i: u32) -> usize {
             f => 128 + f as usize,
         },
         0x12 => 416 + (i >> 21 & 31) as usize,
+        0x10 => 448 + match i >> 21 & 31 {
+            0x00 => (i >> 11 & 31) as usize,
+            0x04 => 42 + (i >> 11 & 31) as usize,
+            0x08 => 33 + (i >> 16 & 3) as usize,
+            0x10 => match i & 0x3F { 0x38 => 37, 0x39 => 38, 0x18 => 39, _ => 40 },
+            _ => 41,
+        },
         0x11 if i >> 21 & 31 == 0x10 => 224 + (i & 0x3F) as usize,
         0x11 => 192 + (i >> 21 & 31) as usize,
         op => op as usize,
@@ -340,7 +351,12 @@ pub fn exec_top(n: usize) -> (Vec<(String, u64)>, u64) {
         224..=287 => format!("COP1.S {:02X}", k - 224),
         // (funct 08 / 09 / 28 / 29 = MMI0 / MMI2 / MMI1 / MMI3)
         288..=415 => format!("MMI{} {:02X}", [0, 2, 1, 3][(k - 288) / 32], (k - 288) % 32),
-        _ => format!("COP2 rs {:02X}", k - 416),
+        416..=447 => format!("COP2 rs {:02X}", k - 416),
+        448..=479 => format!("MFC0 r{}", k - 448),
+        490..=521 => format!("MTC0 r{}", k - 490),
+        481..=484 => ["BC0F", "BC0T", "BC0FL", "BC0TL"][k - 481].into(),
+        485 => "EI".into(), 486 => "DI".into(), 487 => "ERET".into(),
+        _ => "COP0 other".into(),
     };
     (v.into_iter().map(|(k, c)| (name(k), c)).collect(), total)
 }
@@ -394,6 +410,8 @@ fn kind(i: u32) -> K {
         0x01 => match i >> 16 & 31 { 0x00..=0x03 | 0x10..=0x13 => K::Branch, _ => K::Exec },
         0x02..=0x07 | 0x14..=0x17 => K::Branch,
         0x09..=0x0F | 0x19 | 0x2F | 0x33 => K::Alu,
+        // MFC0 (not the debug / performance registers) changes nothing: translated
+        0x10 if i >> 21 & 31 == 0 && !matches!(i >> 11 & 31, 24 | 25) => K::Exec,
         0x10 => K::End,
         // BC1F / BC1T / BC1FL / BC1TL
         0x11 if i >> 21 & 31 == 8 && i >> 16 & 31 <= 3 => K::Branch,
@@ -453,6 +471,44 @@ fn polls(ins: &[u32]) -> bool {
 }
 
 fn off_gpr(r: u32) -> i32 { (std::mem::offset_of!(R5900, gpr) + 16 * r as usize) as i32 }
+/// PS2_EE_MFC0=0: MFC0 through the interpreter (and ending the block, as before 0409)
+fn mfc0_off() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_EE_MFC0").map_or(false, |v| v == "0"))
+}
+
+/// PS2_EE_ADDO=0: ADDI / DADDI / ADD / SUB / DADD / DSUB (overflow-trapping) through the
+/// interpreter
+fn addo_off() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_EE_ADDO").map_or(false, |v| v == "0"))
+}
+
+/// PS2_EE_CFC1=0: CFC1 / CTC1 through the interpreter
+fn cfc1_off() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_EE_CFC1").map_or(false, |v| v == "0"))
+}
+
+/// PS2_EE_SA=0: the SA moves, QFSRV and MMI immediate shifts through the interpreter
+fn sa_off() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_EE_SA").map_or(false, |v| v == "0"))
+}
+
+/// PS2_EE_YIELD_SKIP=n: slices let pass when the EE spins on RotateThreadReadyQueue
+/// (default 8 = ~2000 cycles between rounds; 0 off)
+fn yield_slices() -> u32 {
+    static S: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_EE_YIELD_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(8))
+}
+
+/// PS2_EE_MULDIV=0: MULT / DIV / MADD and the HI1 / LO1 moves through the interpreter
+fn muldiv_off() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_EE_MULDIV").map_or(false, |v| v == "0"))
+}
+
 fn off_hi() -> i32 { std::mem::offset_of!(R5900, hi) as i32 }
 fn off_lo() -> i32 { std::mem::offset_of!(R5900, lo) as i32 }
 fn off_pc() -> i32 { std::mem::offset_of!(R5900, pc) as i32 }
@@ -469,7 +525,7 @@ impl Jit {
             slots: vec![(NONE, NONE); SLOTS], index: HashMap::new(), blocks: Vec::new(),
             cold: HashMap::new(), hot: 16, tlb: 0, mem: None, compiled: 0, names: 0,
             rd: Vec::new(), wr: Vec::new(), pages_for: None, filled: Vec::new(),
-            runs: 0, linked: 0, translated: 0, stale: 0, idle: 0, exits: [0; 6], poll: None,
+            runs: 0, linked: 0, translated: 0, stale: 0, idle: 0, yield_skip: 0, exits: [0; 6], poll: None,
         }
     }
 
@@ -1027,7 +1083,11 @@ impl Em<'_, '_> {
             K::Mem => self.mem(pc, i, expect, slot),
             K::Exec if i >> 26 == 0x11 && !(cop1_off()) => self.cop1(pc, i, expect, slot),
             K::Exec if i >> 26 == 0x12 && !(cop2_off()) => self.cop2(pc, i, expect, slot),
+            K::Exec if !muldiv_off() && self.muldiv(i) => {}
+            K::Exec if !addo_off() && self.addo(pc, i, expect, slot) => {}
+            K::Exec if i >> 26 == 0x10 && !mfc0_off() && self.mfc0(pc, i, expect, slot) => {}
             K::Exec if i >> 26 == 0x1C && !mmi_off() && self.mmi(i) => {}
+            K::Exec if !sa_off() && self.sa_ops(i) => {}
             _ => self.exec(pc, i, expect, slot),
         }
     }
@@ -1039,6 +1099,223 @@ impl Em<'_, '_> {
         let sr = self.b.import_signature(s);
         let fv = self.b.ins().iconst(self.ptr, f as i64);
         self.b.ins().call_indirect(sr, fv, args);
+    }
+
+    /// MFC0 translated (not Random): the register, Cause with the interrupt lines, Count
+    /// with the cycles so far in this run (the run's own are added at its end). COP0
+    /// unusable: the interpreter raises the exception
+    fn mfc0(&mut self, pc: u32, i: u32, expect: Value, slot: bool) -> bool {
+        let (rt, rd) = (i >> 16 & 31, i >> 11 & 31 as u32);
+        if rd as usize == super::RANDOM { return false; }
+        // usable: kernel mode (EXL / ERL, or KSU 0) or Status.CU0
+        let st = self.b.ins().load(types::I32, self.fl, self.cpu, off_status());
+        let xl = self.b.ins().band_imm_u(st, (ST_EXL | ST_ERL | 1 << 28) as i64);
+        let ksu = self.b.ins().band_imm_u(st, 0x18);
+        let k0 = self.b.ins().icmp_imm_u(IntCC::Equal, ksu, 0);
+        let k0 = self.b.ins().uextend(types::I32, k0);
+        let ok = self.b.ins().bor(xl, k0);
+        let (no, go) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(no);
+        self.b.ins().brif(ok, go, &[], no, &[]);
+        self.b.switch_to_block(no);
+        self.exec(pc, i, expect, slot);
+        self.ret();
+        self.b.switch_to_block(go);
+        let off = |r: usize| (std::mem::offset_of!(R5900, cop0) + 4 * r) as i32;
+        let v = self.b.ins().load(types::I32, self.fl, self.cpu, off(rd as usize));
+        let v = match rd as usize {
+            super::COUNT => {
+                let done = self.b.ins().load(types::I32, self.fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, cycles)));
+                let c = self.b.use_var(self.cyc);
+                let v = self.b.ins().iadd(v, done);
+                let v = self.b.ins().iadd(v, c);
+                self.b.ins().iadd_imm_u(v, (self.n - 1) as i64)
+            }
+            super::CAUSE => {
+                let irq = self.b.ins().load(types::I32, self.fl, self.cpu, std::mem::offset_of!(R5900, irq) as i32);
+                self.b.ins().bor(v, irq)
+            }
+            _ => v,
+        };
+        self.s32(rt, v);
+        true
+    }
+
+    /// ADDI / DADDI / ADD / SUB / DADD / DSUB translated: the sum, or on signed overflow
+    /// the interpreter (which raises the exception and leaves the register)
+    fn addo(&mut self, pc: u32, i: u32, expect: Value, slot: bool) -> bool {
+        let (rs, rt, rd) = (i >> 21 & 31, i >> 16 & 31, i >> 11 & 31);
+        let imm = i as i16 as i64;
+        // (64 bits, subtract, destination)
+        let (wide, sub, dst) = match (i >> 26, i & 0x3F) {
+            (0x08, _) => (false, false, rt),
+            (0x18, _) => (true, false, rt),
+            (0x00, 0x20) => (false, false, rd), (0x00, 0x22) => (false, true, rd),
+            (0x00, 0x2C) => (true, false, rd), (0x00, 0x2E) => (true, true, rd),
+            _ => return false,
+        };
+        let imm_form = i >> 26 != 0;
+        let (a, b) = if wide {
+            let a = self.g64(rs);
+            let b = if imm_form { self.c64(imm as u64) } else { self.g64(rt) };
+            (a, b)
+        } else {
+            let a = self.g32(rs);
+            let b = if imm_form { self.c32(imm as u32) } else { self.g32(rt) };
+            (a, b)
+        };
+        let (v, of) = if sub { self.b.ins().ssub_overflow(a, b) } else { self.b.ins().sadd_overflow(a, b) };
+        let (no, go) = (self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(no);
+        self.b.ins().brif(of, no, &[], go, &[]);
+        self.b.switch_to_block(no);
+        self.exec(pc, i, expect, slot);
+        self.ret();
+        self.b.switch_to_block(go);
+        if wide { self.s64(dst, v); } else { self.s32(dst, v); }
+        true
+    }
+
+    /// MFSA / MTSA / MTSAB / MTSAH, QFSRV and the MMI lane shifts by an immediate
+    /// (PSLLH / PSRLH / PSRAH / PSLLW / PSRLW / PSRAW) translated: true
+    fn sa_ops(&mut self, i: u32) -> bool {
+        let (rs, rt, rd, sa) = (i >> 21 & 31, i >> 16 & 31, i >> 11 & 31, i >> 6 & 31);
+        let osa = std::mem::offset_of!(R5900, sa) as i32;
+        match (i >> 26, i & 0x3F) {
+            (0x00, 0x28) => {                                                    // MFSA
+                let v = self.b.ins().load(types::I32, self.fl, self.cpu, osa);
+                let v = self.b.ins().uextend(types::I64, v);
+                self.s64(rd, v);
+            }
+            (0x00, 0x29) => {                                                    // MTSA
+                let v = self.g32(rs);
+                let v = self.b.ins().band_imm_u(v, 0xF);
+                self.b.ins().store(self.fl, v, self.cpu, osa);
+            }
+            (0x01, _) if rt == 0x18 || rt == 0x19 => {                           // MTSAB / MTSAH
+                let v = self.g32(rs);
+                let v = self.b.ins().bxor_imm_u(v, (i & 0xFFFF) as i64);
+                let v = if rt == 0x18 { self.b.ins().band_imm_u(v, 0xF) } else {
+                    let v = self.b.ins().band_imm_u(v, 7);
+                    self.b.ins().ishl_imm_u(v, 1)
+                };
+                self.b.ins().store(self.fl, v, self.cpu, osa);
+            }
+            (0x1C, 0x28) if sa == 0x1B => {                                      // QFSRV: (rs:rt) >> SA bytes
+                if rd == 0 { return true; }
+                self.spill1(rs);
+                self.spill1(rt);
+                let le = self.fl.with_endianness(ir::Endianness::Little);
+                let x = self.b.ins().load(types::I128, le, self.cpu, off_gpr(rs));
+                let y = self.b.ins().load(types::I128, le, self.cpu, off_gpr(rt));
+                let s = self.b.ins().load(types::I32, self.fl, self.cpu, osa);
+                let s = self.b.ins().ishl_imm_u(s, 3);
+                let s64 = self.b.ins().uextend(types::I64, s);
+                let hi = self.b.ins().ushr(y, s64);
+                let n = self.c64(128);
+                let back = self.b.ins().isub(n, s64);
+                let lo = self.b.ins().ishl(x, back);
+                let v = self.b.ins().bor(hi, lo);
+                let z = self.b.ins().icmp_imm_u(IntCC::Equal, s, 0);
+                let v = self.b.ins().select(z, y, v);
+                self.b.ins().store(le, v, self.cpu, off_gpr(rd));
+                self.reload1(rd);
+            }
+            (0x1C, f @ (0x34 | 0x36 | 0x37 | 0x3C | 0x3E | 0x3F)) => {
+                if rd == 0 { return true; }
+                let half = f < 0x38;
+                let (ty, n) = if half { (types::I16X8, (sa & 15) as i64) } else { (types::I32X4, sa as i64) };
+                let y = self.gvec(rt);
+                let v = self.vt(ty, y);
+                let v = match f & 7 {
+                    4 => self.b.ins().ishl_imm_u(v, n),
+                    6 => self.b.ins().ushr_imm_u(v, n),
+                    _ => self.b.ins().sshr_imm_u(v, n),
+                };
+                let v = self.vt(types::I8X16, v);
+                self.b.ins().store(self.fl.with_endianness(ir::Endianness::Little), v, self.cpu, off_gpr(rd));
+                self.reload1(rd);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    // ---------------------------------------------------------------- HI / LO (as mod.rs)
+
+    /// MULT / MULTU / DIV / DIVU, MADD / MADDU, their "1" forms (second pipeline: HI / LO's
+    /// upper halves) and MFHI1 / MTHI1 / MFLO1 / MTLO1 translated: true. Same results and
+    /// cycles as the interpreter (MULT / MADD 2, DIV 4)
+    fn muldiv(&mut self, i: u32) -> bool {
+        let (rs, rt, rd) = (i >> 21 & 31, i >> 16 & 31, i >> 11 & 31);
+        let f = i & 0x3F;
+        // (half, what: 0 mult, 1 madd, 2 div, 3 MFHI1, 4 MTHI1, 5 MFLO1, 6 MTLO1; signed)
+        let (half, what, signed) = match (i >> 26, f) {
+            (0x00, 0x18) => (0, 0, true), (0x00, 0x19) => (0, 0, false),
+            (0x00, 0x1A) => (0, 2, true), (0x00, 0x1B) => (0, 2, false),
+            (0x1C, 0x00) => (0, 1, true), (0x1C, 0x01) => (0, 1, false),
+            (0x1C, 0x10) => (1, 3, false), (0x1C, 0x11) => (1, 4, false),
+            (0x1C, 0x12) => (1, 5, false), (0x1C, 0x13) => (1, 6, false),
+            (0x1C, 0x18) => (1, 0, true), (0x1C, 0x19) => (1, 0, false),
+            (0x1C, 0x1A) => (1, 2, true), (0x1C, 0x1B) => (1, 2, false),
+            (0x1C, 0x20) => (1, 1, true), (0x1C, 0x21) => (1, 1, false),
+            _ => return false,
+        };
+        let (ohi, olo) = (off_hi() + 8 * half, off_lo() + 8 * half);
+        match what {
+            3 | 5 => { let v = self.b.ins().load(types::I64, self.fl, self.cpu, if what == 3 { ohi } else { olo }); self.s64(rd, v); return true; }
+            4 | 6 => { let v = self.g64(rs); self.b.ins().store(self.fl, v, self.cpu, if what == 4 { ohi } else { olo }); return true; }
+            _ => {}
+        }
+        let (a, b) = (self.g32(rs), self.g32(rt));
+        let (lo, hi, extra) = if what == 2 {
+            let z = self.b.ins().icmp_imm_u(IntCC::Equal, b, 0);
+            let one = self.c32(1);
+            if signed {
+                // (divisor 1 where the host would trap: 0, and 8000_0000 / -1, whose
+                // answer, 8000_0000 remainder 0, that gives)
+                let nmin = self.b.ins().icmp_imm_u(IntCC::Equal, a, i32::MIN as i64);
+                let m1 = self.b.ins().icmp_imm_u(IntCC::Equal, b, -1);
+                let ov = self.b.ins().band(nmin, m1);
+                let bad = self.b.ins().bor(z, ov);
+                let d = self.b.ins().select(bad, one, b);
+                let (q, r) = (self.b.ins().sdiv(a, d), self.b.ins().srem(a, d));
+                // by zero: LO = -1 (1 for a negative dividend), HI = the dividend
+                let neg = self.b.ins().icmp_imm_u(IntCC::SignedLessThan, a, 0);
+                let (p1, m1v) = (self.c32(1), self.c32(-1i32 as u32));
+                let qz = self.b.ins().select(neg, p1, m1v);
+                (self.b.ins().select(z, qz, q), self.b.ins().select(z, a, r), 3)
+            } else {
+                let d = self.b.ins().select(z, one, b);
+                let (q, r) = (self.b.ins().udiv(a, d), self.b.ins().urem(a, d));
+                let all = self.c32(u32::MAX);
+                (self.b.ins().select(z, all, q), self.b.ins().select(z, a, r), 3)
+            }
+        } else {
+            let (x, y) = if signed { (self.b.ins().sextend(types::I64, a), self.b.ins().sextend(types::I64, b)) }
+                else { (self.b.ins().uextend(types::I64, a), self.b.ins().uextend(types::I64, b)) };
+            let mut p = self.b.ins().imul(x, y);
+            if what == 1 {
+                let h = self.b.ins().load(types::I64, self.fl, self.cpu, ohi);
+                let l = self.b.ins().load(types::I64, self.fl, self.cpu, olo);
+                let h = self.b.ins().ishl_imm_u(h, 32);
+                let l = self.b.ins().band_imm_u(l, 0xFFFF_FFFF);
+                let acc = self.b.ins().bor(h, l);
+                p = self.b.ins().iadd(acc, p);
+            }
+            let l = self.b.ins().ireduce(types::I32, p);
+            let h = self.b.ins().ushr_imm_u(p, 32);
+            let h = self.b.ins().ireduce(types::I32, h);
+            if what == 0 || what == 1 { self.s32(rd, l); }
+            (l, h, 1)
+        };
+        let (lo, hi) = (self.b.ins().sextend(types::I64, lo), self.b.ins().sextend(types::I64, hi));
+        self.b.ins().store(self.fl, lo, self.cpu, olo);
+        self.b.ins().store(self.fl, hi, self.cpu, ohi);
+        let old = self.b.use_var(self.cyc);
+        let sum = self.b.ins().iadd_imm_u(old, extra);
+        self.b.def_var(self.cyc, sum);
+        true
     }
 
     // ---------------------------------------------------------------- MMI (as mmi.rs)
@@ -1279,6 +1556,7 @@ impl Em<'_, '_> {
         let f = i & 0x3F;
         let handled = match rs {
             0x00 | 0x04 => true,
+            0x02 | 0x06 => !cfc1_off(),
             0x10 => matches!(f, 0x00..=0x02 | 0x05..=0x07 | 0x18..=0x1A | 0x1C..=0x1F | 0x24 | 0x28 | 0x29 | 0x30 | 0x32 | 0x34 | 0x36),
             0x14 => f == 0x20,
             _ => false,
@@ -1299,6 +1577,20 @@ impl Em<'_, '_> {
         match rs {
             0x00 => { if rt != 0 { let v = self.fpr(fs); self.s32(rt, v); } }   // MFC1
             0x04 => { let v = self.g32(rt); self.set_fpr(fs, v); }              // MTC1
+            0x02 => {                                                            // CFC1
+                let v = match fs {
+                    0 => self.c32(0x2E30),
+                    31 => self.b.ins().load(types::I32, self.fl, self.cpu, off_fcr31()),
+                    _ => self.c32(0),
+                };
+                self.s32(rt, v);
+            }
+            0x06 => if fs == 31 {                                                // CTC1
+                let v = self.g32(rt);
+                let v = self.b.ins().band_imm_u(v, 0x0083_C078);
+                let v = self.b.ins().bor_imm_u(v, 0x0100_0000);
+                self.b.ins().store(self.fl, v, self.cpu, off_fcr31());
+            },
             0x14 => {                                                            // CVT.S.W
                 let a = self.fpr(fs);
                 let x = self.b.ins().fcvt_from_sint(types::F64, a);
@@ -1737,6 +2029,16 @@ impl R5900 {
     /// delay slots left pending go through the interpreter). Returns the cycles run.
     pub fn run_jit<B: EeBus>(&mut self, bus: &mut B, jit: &mut Jit, target: u32) -> u32 {
         let mut c = 0;
+        // in a yield spin: the slice passes (an interrupt ends it)
+        if jit.yield_skip > 0 {
+            if !self.irq_ready() && !self.branch_pending && self.di_at.is_none() {
+                jit.yield_skip -= 1;
+                self.advance(target);
+                jit.idle += target as u64;
+                return target;
+            }
+            jit.yield_skip = 0;
+        }
         let Some(mem) = bus.jit_mem() else {
             while c < target { c += self.step(bus); if super::slice_break() { break; } }
             return c;
@@ -1755,6 +2057,7 @@ impl R5900 {
         let mut prev = NONE;
         // polling loops: the registers at the start of a run of pure blocks
         let mut snap: Option<(u32, [u128; 32], u128, u128)> = None;
+        let mut filled = false;
         let mut pure_run = 0u32;
         // still in the polling loop the last run skipped: one round, then compare
         if let Some(p) = jit.poll.take() {
@@ -1774,7 +2077,9 @@ impl R5900 {
                 continue;
             }
             // a TLB write in the last block
-            if jit.tlb != self.tlb_gen { jit.flush(); jit.tlb = self.tlb_gen; prev = NONE; }
+            if jit.tlb != self.tlb_gen { jit.flush(); jit.tlb = self.tlb_gen; prev = NONE; filled = false; }
+            // (the host page tables: once a run, and again after a TLB write)
+            if !filled { jit.fill_pages(self, mem); filled = true; }
             let pc = self.pc;
             match jit.get::<B>(self, pc) {
                 Some((f, w, pure, idx)) => {
@@ -1804,7 +2109,6 @@ impl R5900 {
                     }
                     ctx.cpu = self as *mut R5900;
                     ctx.bus = bus as *mut B as *mut u8;
-                    jit.fill_pages(self, mem);
                     ctx.rd = jit.rd.as_ptr();
                     ctx.wr = jit.wr.as_ptr();
                     ctx.sp = self.scratch.as_mut_ptr();
@@ -1838,6 +2142,14 @@ impl R5900 {
                     }
                     self.advance(n);
                     c += n;
+                    // a yield spin: this slice's rest and the next few pass
+                    if std::mem::take(&mut self.yield_now) && yield_slices() > 0 && c < target {
+                        jit.yield_skip = yield_slices();
+                        let n = target - c;
+                        self.advance(n);
+                        jit.idle += n as u64;
+                        return target;
+                    }
                 }
                 None => {
                     jit.exits[5] += 1;
@@ -1893,7 +2205,24 @@ mod tests {
     /// RAM) or r10 (the slow part)
     fn plain(g: &mut Rng) -> u32 {
         let reg = |g: &mut Rng| g.below(9);
-        match g.below(12) {
+        match g.below(13) {
+            // MFC0: Count (the cycles so far), Status, Cause, EPC
+            12 if g.below(3) == 0 => match g.below(6) {
+                // MFSA / MTSA / MTSAB / MTSAH, CFC1 / CTC1
+                0 => r(0, 0, 0, reg(g), 0, 0x28),
+                1 => r(0, reg(g), 0, 0, 0, 0x29),
+                2 => i(0x01, reg(g), 0x18 + g.below(2), g.next() as u32),
+                3 => r(0x11, 2, reg(g), [0, 31, 5][g.below(3) as usize], 0, 0),
+                _ => r(0x11, 6, reg(g), [31, 31, 4][g.below(3) as usize], 0, 0),
+            },
+            12 => if g.below(2) == 0 { r(0x10, 0, reg(g), [9, 9, 12, 13, 14][g.below(5) as usize], 0, 0) } else {
+                // ADDI / DADDI / ADD / SUB / DADD / DSUB on r11-r12 (small values: no overflow)
+                match g.below(6) {
+                    0 => i(0x08, 11 + g.below(2), 11 + g.below(2), g.next() as u32 & 0xFF),
+                    1 => i(0x18, 11 + g.below(2), 11 + g.below(2), g.next() as u32 & 0xFF),
+                    k => r(0, 11 + g.below(2), 11 + g.below(2), 11 + g.below(2), 0, [0x20, 0x22, 0x2C, 0x2E][k as usize - 2]),
+                }
+            },
             10 => {
                 // COP1: MTC1 / MFC1 / ADD.S / MUL.S / C.EQ.S / C.LT.S / C.LE.S
                 let (ft, fs, fd) = (g.below(8), g.below(8), g.below(8));
@@ -1935,12 +2264,16 @@ mod tests {
             }
             6 => {
                 // MMI0-3: the translated sub-ops and some interpreted ones
-                const OPS: [(u32, u32); 52] = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 6), (8, 7), (8, 8), (8, 9), (8, 0x0A),
+                const OPS: [(u32, u32); 71] = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 6), (8, 7), (8, 8), (8, 9), (8, 0x0A),
                     (8, 0x12), (8, 0x13), (8, 0x14), (8, 0x15), (8, 0x16), (8, 0x17), (8, 0x18), (8, 0x19), (8, 0x1A), (8, 0x1B), (8, 0x10),
                     (0x28, 2), (0x28, 3), (0x28, 6), (0x28, 7), (0x28, 0x0A), (0x28, 0x12), (0x28, 0x14), (0x28, 0x15), (0x28, 0x16),
                     (0x28, 0x18), (0x28, 0x19), (0x28, 0x1A), (0x28, 0x10), (0x28, 1),
                     (9, 0x0E), (9, 0x12), (9, 0x13), (9, 0x1A), (9, 0x1B), (9, 0x1E), (9, 0x1F), (9, 0x08),
-                    (0x29, 0x0E), (0x29, 0x12), (0x29, 0x13), (0x29, 0x1A), (0x29, 0x1B), (0x29, 0x1E), (0x29, 0x08), (0x29, 0x09)];
+                    (0x29, 0x0E), (0x29, 0x12), (0x29, 0x13), (0x29, 0x1A), (0x29, 0x1B), (0x29, 0x1E), (0x29, 0x08), (0x29, 0x09),
+                    // MADD(U), MFHI1 / MTHI1 / MFLO1 / MTLO1, MULT1 / MULTU1 / DIV1 / DIVU1, MADD1 / MADDU1
+                    (0, 0), (1, 0), (0x10, 0), (0x11, 0), (0x12, 0), (0x13, 0), (0x18, 0), (0x19, 0), (0x1A, 0), (0x1B, 0), (0x20, 0), (0x21, 0),
+                    // PSLLH / PSRLH / PSRAH / PSLLW / PSRLW / PSRAW, QFSRV
+                    (0x34, 3), (0x36, 5), (0x37, 15), (0x3C, 7), (0x3E, 31), (0x3F, 1), (0x28, 0x1B)];
                 let (f, sa) = OPS[g.below(OPS.len() as u32) as usize];
                 r(0x1C, reg(g), reg(g), reg(g), sa, f)
             }
@@ -1998,6 +2331,8 @@ mod tests {
         for k in 1..9 { c.gpr[k] = (g.next() as u128) << 64 | g.next() as u128; if g.below(3) == 0 { c.gpr[k] &= 0xFF; } }
         c.gpr[9] = 0x8010_0000;
         c.gpr[10] = 0x8030_0000;
+        c.gpr[11] = g.below(1000) as u128;
+        c.gpr[12] = g.below(1000) as u128;
         c.hi = (g.next() as u128) << 64 | g.next() as u128;
         c.lo = (g.next() as u128) << 64 | g.next() as u128;
         // floats: small normal values (some equal), some huge / tiny / zero / denormal
@@ -2259,6 +2594,36 @@ mod tests {
     }
 
     #[test]
+    fn a_yield_spin_lets_slices_pass() {
+        // BASE: ADDIU v1, r0, 2Bh; SYSCALL; LW r2, 0(r9); BEQ r2, r0, BASE; NOP; ADDIU r4, r4, 1; J (self); NOP
+        let code = [i(0x09, 0, 3, 0x2B), 0x0C, i(0x23, 9, 2, 0), i(0x04, 2, 0, 0xFFFC), 0, i(0x09, 4, 4, 1),
+            2 << 26 | ((BASE + 24) >> 2 & 0x03FF_FFFF), 0];
+        let mut ram = Ram(vec![0; 0x40_0000]);
+        for (k, w) in code.iter().enumerate() { ram.write32(0x1000 + 4 * k as u32, *w); }
+        // the handler at 8000_0180: MFC0 k0, EPC; ADDIU k0, k0, 4; MTC0 k0, EPC; ERET
+        let h = [r(0x10, 0, 26, 14, 0, 0), i(0x09, 26, 26, 4), r(0x10, 4, 26, 14, 0, 0), 0x4200_0018];
+        for (k, w) in h.iter().enumerate() { ram.write32(0x180 + 4 * k as u32, *w); }
+        let mut c = R5900::new();
+        c.cop0[STATUS] = 1 << 30;
+        c.jump(BASE);
+        c.gpr[9] = 0x8010_0000;
+        let mut jit = Jit::new();
+        jit.hot = 1;
+        // slices of 256 cycles: after three yields, most slices pass without running
+        let mut ran = 0;
+        for _ in 0..100 {
+            let r0 = jit.runs;
+            assert_eq!(c.run_jit(&mut ram, &mut jit, 256), 256);
+            if jit.runs > r0 { ran += 1; }
+        }
+        assert!(ran <= 20 && jit.idle > 20_000, "slices that ran {ran}, idle {}", jit.idle);
+        // the flag set (as an interrupt handler or DMA would): out of the loop
+        ram.write32(0x10_0000, 1);
+        for _ in 0..20 { c.run_jit(&mut ram, &mut jit, 256); }
+        assert_eq!(c.gpr[4], 1);
+    }
+
+    #[test]
     fn rewritten_code_is_translated_again() {
         // ADDIU r2, r2, 1; J BASE+8 (a loop); NOP
         let mut ram = Ram(vec![0; 0x40_0000]);
@@ -2360,5 +2725,19 @@ mod tests {
         assert_eq!(c.pc, 0x8000_0180);
         assert_eq!(c.cop0[EPC], 0x8000_2000);
         assert_eq!(c.cop0[CAUSE] >> 31, 1);
+        // ADDI r5, r6, 1 with r6 = 7FFF_FFFF: overflow (r5 kept); ADD after it never runs
+        let code = [i(0x08, 7, 7, 1), i(0x08, 6, 5, 1), r(0, 7, 7, 8, 0, 0x20)];
+        for (k, w) in code.iter().enumerate() { ram.write32(0x3000 + 4 * k as u32, *w); }
+        c.cop0[STATUS] = 1 << 30;
+        c.gpr[5] = 0x55;
+        c.gpr[6] = 0x7FFF_FFFF;
+        c.gpr[7] = 1;
+        c.gpr[8] = 0;
+        c.jump(0x8000_3000);
+        c.run_jit(&mut ram, &mut jit, 1);
+        assert_eq!(c.pc, 0x8000_0180);
+        assert_eq!(c.cop0[EPC], 0x8000_3004);
+        assert_eq!(c.cop0[CAUSE] >> 2 & 31, EXC_OV);
+        assert_eq!((c.gpr[5], c.gpr[7], c.gpr[8]), (0x55, 2, 0));
     }
 }

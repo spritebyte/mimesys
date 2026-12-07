@@ -8,10 +8,11 @@ pub const TOTAL_LINES: u16 = 263; // NTSC
 // INT0 bit masks
 pub const IRQ0_V0: u32 = 1 << 0;
 pub const IRQ0_V1: u32 = 1 << 1;
+pub const IRQ0_EXP: u32 = 1 << 2;        // XBUS / Expansion
 pub const IRQ0_TIMER_BASE: u32 = 1 << 3; // Odd timers 1,3,5,7,9,11,13,15 -> bits 3..10
-pub const IRQ0_EXP: u32 = 1 << 29;       // XBUS / Expansion
-pub const IRQ0_SECOND_PRI: u32 = 1 << 30;
-pub const IRQ1_PBUS: u32 = 1 << 8;
+pub const IRQ1_BADBITS: u32 = 1 << 8;
+pub const IRQ0_EXPDMA: u32 = 1 << 29;    // XBUS DMA complete
+pub const IRQ0_SECOND_PRI: u32 = 1 << 31;
 
 fn blank_fb() -> Vec<u8> { vec![0; FRAME_W * FRAME_H * 4] }
 
@@ -65,6 +66,10 @@ pub struct Clio {
     audio_out: Vec<f32>,
     #[serde(skip)]
     pub irq_clears: u32,
+    #[serde(skip)]
+    pub irq0_counts: [u32; 32],
+    #[serde(skip)]
+    pub irq1_clears: u32,
 }
 
 impl Clio {
@@ -94,7 +99,8 @@ impl Clio {
             bg_color: [0, 0, 0, 255],
             framebuffer: blank_fb(),
             audio_out: Vec::with_capacity(2048),
-            irq_clears: 0,
+            irq_clears: 0, irq1_clears: 0,
+            irq0_counts: [0; 32]
         };
         c.reset_clut();
         c
@@ -137,8 +143,13 @@ impl Clio {
     }
 
     #[inline]
+    pub fn irq0_mask_effective(&self) -> u32 {
+        self.irq0_mask | IRQ0_SECOND_PRI
+    }
+
+    #[inline]
     pub fn fiq_pending(&self) -> bool {
-        (self.irq0_effective() & self.irq0_mask) != 0
+        (self.irq0_effective() & self.irq0_mask_effective()) != 0
     }
 
     /// Advance scanline counter and fire VINT0 / VINT1 when matched.
@@ -156,9 +167,9 @@ impl Clio {
         }
     }
 
-    /// Step CLIO's 16 timers (base clock ~12.5 MHz / (prescale + 1)).
+    /// Step CLIO's 16 timers (62.5 kHz at prescale=80 -> 200 CPU cycles/tick at 12.5 MHz).
     pub fn step_timers(&mut self, cpu_cycles: u32) {
-        let period = (self.timer_prescale & 0xFF).max(1);
+        let period = (((self.timer_prescale & 0xFF).max(1)) * 5 / 2).max(1);
         self.timer_accum += cpu_cycles;
         while self.timer_accum >= period {
             self.timer_accum -= period;
@@ -211,7 +222,8 @@ impl Clio {
             0x0034 => (self.vcnt as u32) | ((self.field as u32) << 11),
             0x003C => self.next_rng(),
             0x0040 | 0x0044 => self.irq0_effective(),
-            0x0048 | 0x004C => self.irq0_mask,
+            0x0048 | 0x004C => self.irq0_mask_effective(),
+            0x0058 => 0,
             0x0060 | 0x0064 => self.irq1_bits,
             0x0068 | 0x006C => self.irq1_mask,
             0x0080 => self.adbio,
@@ -248,11 +260,24 @@ impl Clio {
             0x002C => {} // WATCHDOG reset
             0x0038 => self.rng = val,
             0x0040 => self.irq0_bits |= val,
-            0x0044 => { self.irq0_bits &= !val; self.irq_clears += 1; },
+            0x0044 => {
+                let cleared = self.irq0_bits & val;
+                self.irq0_bits &= !val;
+                self.irq_clears += 1;
+                for bit in 0..32 {
+                    if (cleared & (1 << bit)) != 0 {
+                        self.irq0_counts[bit] += 1;
+                    }
+                }
+            }
             0x0048 => self.irq0_mask |= val,
             0x004C => self.irq0_mask &= !val,
+            0x0058 => { },
             0x0060 => self.irq1_bits |= val,
-            0x0064 => self.irq1_bits &= !val,
+            0x0064 => { 
+                self.irq1_bits &= !val;
+                self.irq1_clears += 1;
+            },
             0x0068 => self.irq1_mask |= val,
             0x006C => self.irq1_mask &= !val,
             0x0080 => self.adbio = val,

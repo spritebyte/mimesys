@@ -45,7 +45,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0401";
+const PATCH: &str = "0417";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -98,6 +98,10 @@ pub struct Ps2System {
     gs_flushes_last: u64,
     gs_busy_last: u64,
     gs_syncs_last: u64,
+    /// GS dispatcher counters at the last report (`gs::draw::DSTAT`)
+    gs_disp_last: [u64; 12],
+    /// `ipu::IPU_NS` at the last report
+    ipu_ns_last: u64,
     /// VU1's thread at the last report: (wait ns, waits), the same by reason, programs by line
     mt_last: (u64, u64),
     mt_why_last: [(u64, u64); 10],
@@ -155,7 +159,7 @@ fn rec_every() -> Option<u64> {
 /// PS2_TICK_PROFILE=1: time `tick`'s parts (report line `tick parts`)
 /// A cheap host clock for the per-slice timing (the TSC on x86-64; read thousands of
 /// times a frame), in ticks; `ns_per_tick` converts
-mod hclock {
+pub(crate) mod hclock {
     fn start() -> &'static (std::time::Instant, u64) {
         static S: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
         S.get_or_init(|| (std::time::Instant::now(), raw()))
@@ -239,6 +243,8 @@ impl Ps2System {
             gs_flushes_last: 0,
             gs_busy_last: 0,
             gs_syncs_last: 0,
+            gs_disp_last: [0; 12],
+            ipu_ns_last: 0,
             mt_last: (0, 0),
             mt_why_last: [(0, 0); 10],
             mt_feed_last: 0,
@@ -361,6 +367,8 @@ impl Ps2System {
                 if let Some(w) = self.iop_win.as_mut() { if w.on { w.idle += n as u64; } }
                 iop_cycles = n;
             } else {
+                // (instruction fetches from IOP RAM skip the bus, which reads the same)
+                self.iop.set_fetch_ram(&self.hw.iop_ram);
                 let mut bus = IopView(&mut self.hw);
                 while self.iop_owed >= 8 {
                     if !self.iop_pcs.is_empty() && self.iop_pcs.contains(&self.iop.pc)
@@ -545,6 +553,19 @@ impl Ps2System {
                 (self.hw.gs.flushes - self.gs_flushes_last) as f64 / frames, (self.hw.gs.syncs - self.gs_syncs_last) as f64 / frames,
                 gs::draw::draw_threads(), self.hw.gs.snaps);
             self.gs_syncs_last = self.hw.gs.syncs;
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                let d = &gs::draw::DSTAT;
+                let now = [d.batch_ns.load(Relaxed), d.batch_slots.load(Relaxed), d.batch_busy.load(Relaxed), d.snap_ns.load(Relaxed),
+                    d.task_ns.load(Relaxed), d.lag_ns.load(Relaxed), d.starts.load(Relaxed),
+                    d.task_k[0].load(Relaxed), d.task_k[1].load(Relaxed), d.task_k[2].load(Relaxed), d.task_k[3].load(Relaxed), d.task_n[1].load(Relaxed)];
+                let k: Vec<f64> = (0..12).map(|i| (now[i] - self.gs_disp_last[i]) as f64).collect();
+                crate::dlog!("PS2:   GS dispatcher a frame: batches {:.1} ms (their threads busy {:.0}% of it), snapshot copies {:.1} ms, tasks {:.1} ms (uploads {:.1} ms / {:.0}, CLUT loads {:.1}, display {:.1}, copies {:.1}); a thread starts {:.0} us after its batch is handed over",
+                    k[0] / frames / 1e6, if k[1] > 0.0 { 100.0 * k[2] / k[1] } else { 0.0 }, k[3] / frames / 1e6, k[4] / frames / 1e6,
+                    k[8] / frames / 1e6, k[11] / frames, k[9] / frames / 1e6, k[10] / frames / 1e6, k[7] / frames / 1e6,
+                    if k[6] > 0.0 { k[5] / k[6] / 1e3 } else { 0.0 });
+                self.gs_disp_last = now;
+            }
             if let Some(mt) = self.hw.mt.as_deref() {
                 crate::dlog!("PS2:   VU1 thread: emulation waited for it {:.1} ms a frame ({:.0} waits a frame; its VU time below is on its own thread)",
                     (mt.wait_ns - self.mt_last.0) as f64 / frames / 1e6, (mt.waits - self.mt_last.1) as f64 / frames);
@@ -567,10 +588,12 @@ impl Ps2System {
             let tk = hclock::ns_per_tick();
             let ms = |k: usize, now: u64| (now - self.host_last[k]) as f64 * if k < 3 { tk } else { 1.0 } / frames / 1e6;
             let vu = self.hw.vu1.host_ns + self.hw.vu0.host_ns;
-            crate::dlog!("PS2:   host time a frame: total {:.1} ms = EE {:.1} + IOP {:.1} + DMA/VIF/VU/GS/SPU2 {:.1} (VU {:.1}, waiting for GS drawing {:.1}) + other {:.1} (display)",
+            let ipu = ipu::IPU_NS.load(std::sync::atomic::Ordering::Relaxed);
+            crate::dlog!("PS2:   host time a frame: total {:.1} ms = EE {:.1} + IOP {:.1} + DMA/VIF/VU/GS/SPU2 {:.1} (VU {:.1}, IPU decoding {:.1}, waiting for GS drawing {:.1}) + other {:.1} (display)",
                 ms(3, self.host_ns[3]), ms(0, self.host_ns[0]), ms(1, self.host_ns[1]), ms(2, self.host_ns[2]), ms(4, vu),
-                (cur.6 - gs0) as f64 / frames / 1e6,
+                (ipu - self.ipu_ns_last) as f64 * tk / frames / 1e6, (cur.6 - gs0) as f64 / frames / 1e6,
                 ms(3, self.host_ns[3]) - ms(0, self.host_ns[0]) - ms(1, self.host_ns[1]) - ms(2, self.host_ns[2]));
+            self.ipu_ns_last = ipu;
         }
         if tick_profile() {
             if let Some((_, f0, ..)) = self.last_report {
@@ -640,7 +663,7 @@ impl Ps2System {
         // BIOS is waiting for
         // (every 1200 frames, overwriting: the latest state is the useful one)
         let mut gs_rec = false;
-        if self.ee.trace_dumped && !self.crash_dumped {
+        if (self.ee.trace_dumped || self.iop.trace_dumped) && !self.crash_dumped {
             self.crash_dumped = true;
             if let Some(d) = crate::common::debug_log::data_dir() {
                 let dir = d.join("GD_EMU").join("PS2");
@@ -653,6 +676,8 @@ impl Ps2System {
                 let _ = std::fs::write(dir.join("vu0_mem_crash.bin"), vu);
                 crate::dlog!("PS2:   crash memory saved to {} (ee_ram_crash.bin {:?}, iop_ram_crash.bin, scratch_crash.bin, vu0_mem_crash.bin) at frame {}", dir.display(), a.is_ok(), self.current_frame);
             }
+            crate::dlog!("PS2:   the last SIF RPC calls with their data (oldest first):");
+            for a in &self.hw.sif.rpc.call_args { crate::dlog!("PS2:     {}", a); }
         }
         if self.current_frame >= self.next_ram_dump {
             self.next_ram_dump = self.current_frame + 1200;
@@ -774,6 +799,11 @@ impl Ps2System {
             let (top, total) = crate::common::cpu::r5900::jit::exec_top(12);
             let t: Vec<String> = top.iter().map(|(k, c)| format!("{k} {:.1}%", 100.0 * *c as f64 / total.max(1) as f64)).collect();
             crate::dlog!("PS2:   EE JIT interpreted inside blocks since the last report: {} ({:.0} k a frame): {}", total, total as f64 / 300e3, t.join(", "));
+        }
+        {
+            let (top, total) = crate::common::cpu::r5900::syscall_top(8);
+            let t: Vec<String> = top.iter().map(|(k, c)| format!("{}{:X} {:.0}%", if *k < 0 { "-" } else { "" }, k.unsigned_abs(), 100.0 * *c as f64 / total.max(1) as f64)).collect();
+            crate::dlog!("PS2:   EE syscalls since the last report: {} ({:.1} k a frame), by number (v1): {}", total, total as f64 / 300e3, t.join(", "));
         }
         {
             let r = &self.hw.sif.rpc;

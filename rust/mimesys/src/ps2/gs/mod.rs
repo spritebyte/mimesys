@@ -530,7 +530,7 @@ impl Gs {
             2 => {
                 self.flush_with(0);
                 let (bb, pos, reg) = (self.regs[BITBLTBUF], self.regs[TRXPOS], self.regs[TRXREG]);
-                self.queue_task(move |vram, _| local_to_local(vram, bb, pos, reg));
+                self.queue_task(draw::TASK_COPY, move |vram, _| local_to_local(vram, bb, pos, reg));
             }
             _ => {}
         }
@@ -578,20 +578,17 @@ impl Gs {
         let start = self.up_start;
         self.up_start += n;
         if left == n { self.up.clear(); }
-        self.queue_task(move |vram, _| {
-            for k in 0..n {
-                let p = start + k;
-                let (x, y) = ((p % w) as u32, (p / w) as u32);
-                let i = k as usize;
-                let px = match bpp {
-                    32 => u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap()),
-                    24 => data[3 * i] as u32 | (data[3 * i + 1] as u32) << 8 | (data[3 * i + 2] as u32) << 16,
-                    16 => u16::from_le_bytes([data[2 * i], data[2 * i + 1]]) as u32,
-                    8 => data[i] as u32,
-                    // 4-bit: two pixels a byte, low nibble first (chunks start on a pair)
-                    _ => (data[i / 2] >> (4 * (i & 1)) & 15) as u32,
-                };
-                mem::write(vram, dpsm, dx + x, dy + y, dbp, dbw, px);
+        self.queue_task(draw::TASK_UPLOAD, move |vram, _| {
+            let vram: &mut [u8; mem::VRAM_SIZE] = vram.try_into().expect("VRAM size");
+            let u = Upload { dbp, dbw, dx, dy, w, start, n, data: &data };
+            match dpsm {
+                mem::PSMCT32 if bpp == 32 => u.run::<{ mem::PSMCT32 }, 32>(vram),
+                mem::PSMCT24 if bpp == 24 => u.run::<{ mem::PSMCT24 }, 24>(vram),
+                mem::PSMCT16 if bpp == 16 => u.run::<{ mem::PSMCT16 }, 16>(vram),
+                mem::PSMCT16S if bpp == 16 => u.run::<{ mem::PSMCT16S }, 16>(vram),
+                mem::PSMT8 if bpp == 8 => u.run::<{ mem::PSMT8 }, 8>(vram),
+                mem::PSMT4 if bpp == 4 => u.run::<{ mem::PSMT4 }, 4>(vram),
+                _ => u.slow(vram, dpsm, bpp),
             }
         });
     }
@@ -654,7 +651,7 @@ impl Gs {
         let cformat = if cpsm <= 1 { mem::PSMCT32 } else if cpsm == 0xA { mem::PSMCT16S } else { mem::PSMCT16 };
         // queued: what's queued before draws with the old CLUT, what comes after with this
         self.flush_with(0);
-        self.queue_task(move |vram, clut| {
+        self.queue_task(draw::TASK_CLUT, move |vram, clut| {
             for i in 0..entries {
                 // CSM1: 8-bit indices swap bits 3 and 4 and fill 16 x 16; 4-bit fill 8 x 2
                 let (x, y) = if eight {
@@ -691,7 +688,7 @@ impl Gs {
     pub fn display_queued_with(&mut self, out: &mut Vec<u8>, pregs: [u64; 15]) -> (usize, usize) {
         self.flush_with(0);
         let shown = self.shown.clone();
-        self.queue_task(move |vram, _| {
+        self.queue_task(draw::TASK_DISPLAY, move |vram, _| {
             let mut g = shown.lock().unwrap();
             let (w, h) = display_from(vram, &pregs, &mut g.0);
             g.1 = w;
@@ -707,8 +704,145 @@ impl Gs {
     }
 }
 
+/// One host -> local upload chunk: pixels `start..start + n` of a `w`-wide rectangle at
+/// (dx, dy), packed in `data`
+struct Upload<'a> { dbp: u32, dbw: u32, dx: u32, dy: u32, w: u64, start: u64, n: u64, data: &'a [u8] }
+
+impl Upload<'_> {
+    /// Pixel i of the data (bpp bits each; 4-bit: low nibble first)
+    #[inline(always)]
+    fn px(&self, bpp: u64, i: usize) -> u32 {
+        let d = self.data;
+        match bpp {
+            32 => u32::from_le_bytes(d[4 * i..4 * i + 4].try_into().unwrap()),
+            24 => d[3 * i] as u32 | (d[3 * i + 1] as u32) << 8 | (d[3 * i + 2] as u32) << 16,
+            16 => u16::from_le_bytes([d[2 * i], d[2 * i + 1]]) as u32,
+            8 => d[i] as u32,
+            _ => (d[i / 2] >> (4 * (i & 1)) & 15) as u32,
+        }
+    }
+
+    /// A row at a time, the format's addressing split into row and column parts (`Swz`)
+    fn run<const P: u32, const BPP: u64>(&self, vram: &mut [u8; mem::VRAM_SIZE]) {
+        let sw = mem::Swz::new(P, self.dbp, self.dbw);
+        let (mut p, end) = (self.start, self.start + self.n);
+        while p < end {
+            let (x0, y) = (p % self.w, p / self.w);
+            let x1 = self.w.min(x0 + end - p);
+            let r = sw.row_as(P, self.dy + y as u32);
+            let i0 = (p - self.start) as usize;
+            for x in x0..x1 {
+                let a = sw.at_as(P, r, sw.col_as(P, self.dx + x as u32));
+                mem::write_at(vram, P, a, self.px(BPP, i0 + (x - x0) as usize));
+            }
+            p += x1 - x0;
+        }
+    }
+
+    /// Any format, a pixel at a time
+    fn slow(&self, vram: &mut [u8], dpsm: u32, bpp: u64) {
+        for k in 0..self.n {
+            let p = self.start + k;
+            let (x, y) = ((p % self.w) as u32, (p / self.w) as u32);
+            mem::write(vram, dpsm, self.dx + x, self.dy + y, self.dbp, self.dbw, self.px(bpp, k as usize));
+        }
+    }
+}
+
 /// The picture both read circuits show, as RGBA8, and its size
 fn display_from(vram: &[u8], pregs: &[u64; 15], out: &mut Vec<u8>) -> (usize, usize) {
+        let pmode = pregs[PMODE];
+        let (en1, en2) = (pmode & 1 != 0, pmode & 2 != 0);
+        let mut circuits: Vec<usize> = [(en1, 0usize), (en2, 1)].iter().filter(|c| c.0).map(|c| c.1).collect();
+        if circuits.is_empty() { circuits.push(1); }      // nothing on: circuit 2's settings
+        // each circuit's screen rectangle (display clocks across, lines down) and scale
+        struct Rect { k: usize, x: u32, y: u32, w: u32, h: u32, mh: u32, mv: u32 }
+        let rects: Vec<Rect> = circuits.iter().map(|&k| {
+            let d = pregs[DISPLAY1 + 2 * k];
+            Rect { k, x: bits(d, 0, 12), y: bits(d, 12, 11), w: bits(d, 32, 12) + 1, h: bits(d, 44, 11) + 1,
+                   mh: bits(d, 23, 4) + 1, mv: bits(d, 27, 2) + 1 }
+        }).collect();
+        // the picture spans both rectangles, scaled like the bigger one (DMC shows a
+        // 64-line strip on circuit 1 over a 448-line circuit 2)
+        let r = rects.iter().max_by_key(|r| r.w as u64 * r.h as u64).unwrap();
+        let (mh, mv) = (r.mh, r.mv);
+        let x0 = rects.iter().map(|r| r.x).min().unwrap();
+        let y0 = rects.iter().map(|r| r.y).min().unwrap();
+        let x1 = rects.iter().map(|r| r.x + r.w).max().unwrap();
+        let y1 = rects.iter().map(|r| r.y + r.h).max().unwrap();
+        let w = ((x1 - x0) / mh).clamp(1, 1024) as usize;
+        let mut h = ((y1 - y0) / mv).clamp(1, 1024) as usize;
+        let smode2 = pregs[SMODE2];
+        // interlaced field mode: each field reads half the lines
+        let field = smode2 & 1 != 0 && smode2 & 2 != 0;
+        let fstep = if field { 2 } else { 1 };
+        if field { h = (h / 2).max(1); }
+        // the screen has only so many lines (NTSC 240 a field, PAL 288; SMODE1 CMOD 3 =
+        // PAL): a taller DH reads no further (Legaia 2 sets DH 896 over 224-line buffers)
+        let pal = pregs[1] >> 13 & 3 == 3;
+        let lines = if pal { 288 } else { 240 } * if field || smode2 & 1 == 0 { 1 } else { 2 };
+        h = h.min(lines / if field { 1 } else { mv as usize }).max(1);
+        out.resize(w * h * 4, 0);
+        let bg = pregs[BGCOLOR];
+        let alp = bits(pmode, 8, 8);
+        let mmod = pmode >> 5 & 1;
+        let both = rects.len() == 2;
+        // circuits in one common format: a row at a time (`Disp`)
+        let psms: Vec<u32> = rects.iter().map(|r| bits(pregs[DISPFB1 + 2 * r.k], 15, 5)).collect();
+        if !slow_display() && psms.iter().all(|&p| p == psms[0]) {
+            // circuit 2 first (the background), circuit 1 merged over it
+            let circ: Vec<Circ> = rects.iter().rev().map(|r| {
+                let fb = pregs[DISPFB1 + 2 * r.k];
+                Circ { fbp: bits(fb, 0, 9) * 32, fbw: bits(fb, 9, 6), dbx: bits(fb, 32, 11), dby: bits(fb, 43, 11),
+                    x: r.x, y: r.y, w: r.w, h: r.h, mh: r.mh, mv: r.mv, replace: r.k == 1 || !both }
+            }).collect();
+            let d = Disp { circ, x0, y0, mh, mv, fstep, w, h, bg: [bits(bg, 0, 8), bits(bg, 8, 8), bits(bg, 16, 8)], mmod, alp };
+            let done = match (psms[0], d.circ.len()) {
+                (mem::PSMCT32, 1) => { d.rows::<{ mem::PSMCT32 }, 1>(vram, out); true }
+                (mem::PSMCT24, 1) => { d.rows::<{ mem::PSMCT24 }, 1>(vram, out); true }
+                (mem::PSMCT16, 1) => { d.rows::<{ mem::PSMCT16 }, 1>(vram, out); true }
+                (mem::PSMCT16S, 1) => { d.rows::<{ mem::PSMCT16S }, 1>(vram, out); true }
+                (mem::PSMCT32, 2) => { d.rows::<{ mem::PSMCT32 }, 2>(vram, out); true }
+                (mem::PSMCT24, 2) => { d.rows::<{ mem::PSMCT24 }, 2>(vram, out); true }
+                (mem::PSMCT16, 2) => { d.rows::<{ mem::PSMCT16 }, 2>(vram, out); true }
+                (mem::PSMCT16S, 2) => { d.rows::<{ mem::PSMCT16S }, 2>(vram, out); true }
+                _ => false,
+            };
+            if done { return (w, h); }
+        }
+        for y in 0..h {
+            let sy = y0 + y as u32 * mv * fstep;
+            for x in 0..w {
+                let sx = x0 + x as u32 * mh;
+                let mut c = [bits(bg, 0, 8), bits(bg, 8, 8), bits(bg, 16, 8)];
+                // circuit 2 first (the background), circuit 1 merged over it
+                for r in rects.iter().rev() {
+                    if sx < r.x || sx >= r.x + r.w || sy < r.y || sy >= r.y + r.h { continue; }
+                    let (px, py) = ((sx - r.x) / r.mh, (sy - r.y) / (r.mv * fstep));
+                    let fb = pregs[DISPFB1 + 2 * r.k];
+                    let fbp = bits(fb, 0, 9) * 32;
+                    let fbw = bits(fb, 9, 6);
+                    let psm = bits(fb, 15, 5);
+                    let (dbx, dby) = (bits(fb, 32, 11), bits(fb, 43, 11));
+                    let p = mem::read(vram, psm, dbx + px, dby + py, fbp, fbw);
+                    let (rgb, a) = draw::to_rgba(p, psm);
+                    if r.k == 1 || !both {
+                        c = [rgb[0] as u32, rgb[1] as u32, rgb[2] as u32];
+                    } else {
+                        let a = if mmod == 1 { alp } else { (a as u32 * 2).min(255) };
+                        for i in 0..3 { c[i] = (rgb[i] as u32 * a + c[i] * (255 - a)) / 255; }
+                    }
+                }
+                let o = (y * w + x) * 4;
+                out[o..o + 4].copy_from_slice(&[c[0] as u8, c[1] as u8, c[2] as u8, 255]);
+            }
+        }
+        (w, h)
+}
+
+/// `display_from` a pixel at a time (tests)
+#[cfg(test)]
+pub(crate) fn display_from_slow(vram: &[u8], pregs: &[u64; 15], out: &mut Vec<u8>) -> (usize, usize) {
         let pmode = pregs[PMODE];
         let (en1, en2) = (pmode & 1 != 0, pmode & 2 != 0);
         let mut circuits: Vec<usize> = [(en1, 0usize), (en2, 1)].iter().filter(|c| c.0).map(|c| c.1).collect();
@@ -775,6 +909,62 @@ fn display_from(vram: &[u8], pregs: &[u64; 15], out: &mut Vec<u8>) -> (usize, us
         (w, h)
 }
 
+/// PS2_GS_DISPLAY_SLOW=1: the display readout a pixel at a time (as before 0408)
+fn slow_display() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_DISPLAY_SLOW").map_or(false, |v| v == "1"))
+}
+
+/// A read circuit for `Disp`: its frame buffer, screen rectangle and scale, and whether it
+/// replaces what's under it (else merged by PMODE's alpha)
+struct Circ { fbp: u32, fbw: u32, dbx: u32, dby: u32, x: u32, y: u32, w: u32, h: u32, mh: u32, mv: u32, replace: bool }
+
+/// The display readout a row at a time (`display_from`, circuits in one format)
+struct Disp { circ: Vec<Circ>, x0: u32, y0: u32, mh: u32, mv: u32, fstep: u32, w: usize, h: usize, bg: [u32; 3], mmod: u64, alp: u32 }
+
+impl Disp {
+    /// `N` circuits (1 or 2), all in format `P`
+    fn rows<const P: u32, const N: usize>(&self, vram: &[u8], out: &mut [u8]) {
+        let vram: &[u8; mem::VRAM_SIZE] = vram.try_into().expect("VRAM size");
+        let c: [&Circ; N] = std::array::from_fn(|k| &self.circ[k]);
+        let sws: [mem::Swz; N] = std::array::from_fn(|k| mem::Swz::new(P, c[k].fbp, c[k].fbw));
+        // each circuit's columns inside its rectangle, and their address parts
+        const NONE: (usize, u32) = (usize::MAX, 0);
+        let cols: Vec<[(usize, u32); N]> = (0..self.w).map(|x| {
+            let sx = self.x0 + x as u32 * self.mh;
+            std::array::from_fn(|k| if sx >= c[k].x && sx < c[k].x + c[k].w { sws[k].col_as(P, c[k].dbx + (sx - c[k].x) / c[k].mh) } else { NONE })
+        }).collect();
+        let merge = |a: u32, rgb: [u8; 3], under: [u32; 3]| -> [u32; 3] {
+            std::array::from_fn(|i| (rgb[i] as u32 * a + under[i] * (255 - a)) / 255)
+        };
+        // rows split over a few threads (the drawing threads are idle meanwhile)
+        // (big pictures only: starting threads costs ~0.1 ms)
+        let parts = if self.w * self.h >= 200_000 { draw::draw_threads().clamp(1, 4) } else { 1 };
+        let per = self.h.div_ceil(parts).max(1);
+        std::thread::scope(|sc| for (p, chunk) in out[..self.w * self.h * 4].chunks_mut(per * self.w * 4).enumerate() {
+            let (cols, sws, c, merge) = (&cols, &sws, &c, &merge);
+            sc.spawn(move || for (j, row) in chunk.chunks_exact_mut(self.w * 4).enumerate() {
+            let y = p * per + j;
+            let sy = self.y0 + y as u32 * self.mv * self.fstep;
+            let rows: [Option<(usize, u32)>; N] = std::array::from_fn(|k|
+                (sy >= c[k].y && sy < c[k].y + c[k].h).then(|| sws[k].row_as(P, c[k].dby + (sy - c[k].y) / (c[k].mv * self.fstep))));
+            for (px, cp) in row.chunks_exact_mut(4).zip(cols.iter()) {
+                let mut col = self.bg;
+                for k in 0..N {
+                    let Some(rp) = rows[k] else { continue };
+                    if cp[k].0 == usize::MAX { continue; }
+                    let (rgb, a) = draw::to_rgba(mem::read_at(vram, P, sws[k].at_as(P, rp, cp[k])), P);
+                    col = if c[k].replace { [rgb[0] as u32, rgb[1] as u32, rgb[2] as u32] } else {
+                        merge(if self.mmod == 1 { self.alp } else { (a as u32 * 2).min(255) }, rgb, col)
+                    };
+                }
+                px.copy_from_slice(&[col[0] as u8, col[1] as u8, col[2] as u8, 255]);
+            }
+            });
+        });
+    }
+}
+
 const TEXFLUSH_REG: usize = 0x3F;
 
 /// Debugging: PS2_GS_XFER=bp (hex block) logs GS transfers whose destination (host->local,
@@ -803,6 +993,8 @@ fn src_text() -> String {
 
 #[derive(Default)]
 struct XferLog { on: bool, data: Vec<u64>, printed: bool, got: u64, want: u64, paths: u8 }
+/// Some transfer is being logged (`XferLog::on` of any)
+static XFER_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static XFER: std::sync::Mutex<XferLog> =
     std::sync::Mutex::new(XferLog { on: false, data: Vec::new(), printed: false, got: 0, want: 0, paths: 0 });
 
@@ -813,6 +1005,8 @@ fn path_names(m: u8) -> String {
 
 /// A logged host->local transfer's data
 fn xfer_data(v: u64) {
+    // (PS2_GS_XFER off: nothing to lock; every upload quadword comes here)
+    if !XFER_ON.load(std::sync::atomic::Ordering::Relaxed) { return; }
     let Ok(mut x) = XFER.lock() else { return };
     if !x.on { return; }
     // the source of the first 4 quadwords (one qword = 2 dwords), and of the last
@@ -853,6 +1047,7 @@ fn xfer_log(dir: u32, bb: u64, pos: u64, reg: u64) {
         let v = std::env::var("PS2_GS_XFER").ok()?;
         Some(if v == "all" { None } else { u32::from_str_radix(v.trim_start_matches("0x"), 16).ok() })
     }) else { return };
+    XFER_ON.store(true, std::sync::atomic::Ordering::Relaxed);
     let Ok(mut x) = XFER.lock() else { return };
     // the last logged transfer, cut short
     xfer_end(&mut x);
