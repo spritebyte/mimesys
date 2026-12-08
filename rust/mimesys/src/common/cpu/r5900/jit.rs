@@ -262,6 +262,10 @@ pub struct Jit {
     pub idle: u64,
     /// slices still to let pass in a yield spin (`R5900::yield_now`)
     pub yield_skip: u32,
+    /// the run's end is an event's time (a scan line's end, INT0): stop on the instruction
+    /// that reaches it, as the interpreter does, rather than after the block that passes it
+    /// (an interrupt raised there then lands where it would have; set per run by the caller)
+    pub exact: bool,
     /// stats: why runs came back to the dispatcher (slice end, the last block was pure,
     /// it ended in JR / JALR, other) and pure blocks entered / interpreter steps
     pub exits: [u64; 6],
@@ -525,7 +529,7 @@ impl Jit {
             slots: vec![(NONE, NONE); SLOTS], index: HashMap::new(), blocks: Vec::new(),
             cold: HashMap::new(), hot: 16, tlb: 0, mem: None, compiled: 0, names: 0,
             rd: Vec::new(), wr: Vec::new(), pages_for: None, filled: Vec::new(),
-            runs: 0, linked: 0, translated: 0, stale: 0, idle: 0, yield_skip: 0, exits: [0; 6], poll: None,
+            runs: 0, linked: 0, translated: 0, stale: 0, idle: 0, yield_skip: 0, exact: false, exits: [0; 6], poll: None,
         }
     }
 
@@ -589,7 +593,7 @@ impl Jit {
 
     /// The block for `va`, if it's translated and its code is unchanged
     #[inline(always)]
-    fn get<B: EeBus>(&mut self, cpu: &R5900, va: u32) -> Option<(BlockFn, u32, bool, u32)> {
+    fn get<B: EeBus>(&mut self, cpu: &R5900, va: u32) -> Option<(BlockFn, u32, bool, u32, u32)> {
         let s = (va >> 2) as usize & (SLOTS - 1);
         let (sva, si) = self.slots[s];
         let idx = if sva == va { si } else {
@@ -627,7 +631,7 @@ impl Jit {
             }
         }
         let b = &self.blocks[idx as usize];
-        Some((b.f?, b.words[0], b.pure, idx))
+        Some((b.f?, b.words[0], b.pure, idx, b.words.len() as u32))
     }
 
     /// Block `from` just ended at `pc` and block `to` starts there: point `from`'s link cell
@@ -2082,7 +2086,13 @@ impl R5900 {
             if !filled { jit.fill_pages(self, mem); filled = true; }
             let pc = self.pc;
             match jit.get::<B>(self, pc) {
-                Some((f, w, pure, idx)) => {
+                // an exact end closer than the block's length: the interpreter takes it there
+                Some((_, _, _, _, len)) if jit.exact && target - c < len => {
+                    c += self.step(bus);
+                    pure_run = 0;
+                    prev = NONE;
+                }
+                Some((f, w, pure, idx, len)) => {
                     if prev != NONE && link_on() { jit.link(prev, pc, idx); }
                     if !pure {
                         pure_run = 0;
@@ -2117,6 +2127,12 @@ impl R5900 {
                     // links stop at the COP0 timer's Compare, so it fires where it would have
                     let to_cmp = self.cop0[COMPARE].wrapping_sub(self.cop0[COUNT]);
                     ctx.chain = if to_cmp == 0 { ctx.budget } else { ctx.budget.min(to_cmp) };
+                    if jit.exact {
+                        // no loop round or link that could pass the end: rounds while under
+                        // the budget, links while a whole block (MAX_LEN) still fits
+                        ctx.budget = (ctx.budget - len).max(1);
+                        ctx.chain = ctx.chain.min((target - c).saturating_sub(MAX_LEN as u32));
+                    }
                     ctx.nochain = 0;
                     ctx.hops = 0;
                     ctx.impure = 0;
@@ -2621,6 +2637,41 @@ mod tests {
         ram.write32(0x10_0000, 1);
         for _ in 0..20 { c.run_jit(&mut ram, &mut jit, 256); }
         assert_eq!(c.gpr[4], 1);
+    }
+
+    #[test]
+    fn an_exact_run_ends_where_the_interpreter_does() {
+        // 40 x ADDIU r2, r2, 1; J BASE; NOP: a 42-instruction loop
+        let mut code: Vec<u32> = vec![i(0x09, 2, 2, 1); 40];
+        code.push(2 << 26 | (BASE >> 2 & 0x03FF_FFFF));
+        code.push(0);
+        let mut ram = Ram(vec![0; 0x40_0000]);
+        for (k, w) in code.iter().enumerate() { ram.write32(0x1000 + 4 * k as u32, *w); }
+        for target in [1u32, 7, 41, 100, 257, 1000] {
+            // the interpreter
+            let mut a = R5900::new();
+            a.jump(BASE);
+            let mut ca = 0;
+            while ca < target { ca += a.step(&mut ram); }
+            for exact in [false, true] {
+                let mut b = R5900::new();
+                b.jump(BASE);
+                let mut jit = Jit::new();
+                jit.hot = 1;
+                jit.exact = exact;
+                // (warm up: translate the block, then start over)
+                b.run_jit(&mut ram, &mut jit, 1);
+                b.gpr[2] = 0;
+                b.jump(BASE);
+                let cb = b.run_jit(&mut ram, &mut jit, target);
+                if exact {
+                    assert_eq!((cb, b.pc, b.gpr[2]), (ca, a.pc, a.gpr[2]), "target {target}");
+                } else if target == 100 {
+                    // (without: the block that passes the end runs to its end)
+                    assert!(cb > ca, "target {target}: {cb} vs {ca}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -365,31 +365,35 @@ for (label, off) in [("Folios", 0x7Cu32), ("Tasks", 0x88u32)] {
     println!("{label}: {}", items.join(", "));
 }
 
-let kb = 0x0001_CB50u32;
-let tlist = sys.bus.read32_peek(kb + 0x88);
-let ttail = tlist + 0x18;
-let mut t = sys.bus.read32_peek(tlist + 0x14);
-for _ in 0..32 {
-    if t < 0x0001_0000 || t >= 0x0020_0000 || t == ttail { break; }
-    let name = read_cstr(&sys.bus, sys.bus.read32_peek(t + 0x10));
-    if matches!(name.as_str(), "shell" | "graphix" | "audiofolio" | "eventbroker") {
-        let wait = sys.bus.read32_peek(t + 0x30);
-        let sig = sys.bus.read32_peek(t + 0x34);
-        let sp = sys.bus.read32_peek(t + 0x78);
-        let pc = sys.bus.read32_peek(t + 0x80);
-        println!("--- Task {name} @ {t:08X} wait={wait:08X} sig={sig:08X} pc={pc:08X} sp={sp:08X} ---");
-        for off in (0x00u32..0x50).step_by(16) {
-            println!(
-                "  +{off:02X}: {:08X} {:08X} {:08X} {:08X}",
-                sys.bus.read32_peek(sp + off),
-                sys.bus.read32_peek(sp + off + 4),
-                sys.bus.read32_peek(sp + off + 8),
-                sys.bus.read32_peek(sp + off + 12),
-            );
-        }
-    }
-    t = sys.bus.read32_peek(t);
+println!("--- VDL @ 0x002FDD40 ---");
+for off in (0x00u32..0x30).step_by(16) {
+    let a = 0x002F_DD40 + off;
+    println!(
+        "  {a:08X}: {:08X} {:08X} {:08X} {:08X}",
+        sys.bus.read32_peek(a),
+        sys.bus.read32_peek(a + 4),
+        sys.bus.read32_peek(a + 8),
+        sys.bus.read32_peek(a + 12),
+    );
 }
+println!("--- First CCB @ 0x000A8EE0 ---");
+for off in (0x00u32..0x50).step_by(16) {
+    let a = 0x000A_8EE0 + off;
+    println!(
+        "  {a:08X}: {:08X} {:08X} {:08X} {:08X}",
+        sys.bus.read32_peek(a),
+        sys.bus.read32_peek(a + 4),
+        sys.bus.read32_peek(a + 8),
+        sys.bus.read32_peek(a + 12),
+    );
+}
+
+let shell_g = sys.bus.read32_peek(0x0005_04F0);
+let ioreq_item = sys.bus.read32_peek(shell_g + 0xDC);
+println!("shell_g={shell_g:08X} ioreq_item={ioreq_item:08X}");
+
+let nonzero_vram = sys.bus.vram.chunks_exact(4).filter(|c| *c != [0, 0, 0, 0]).count();
+println!("VRAM non-zero words: {nonzero_vram} / {}", sys.bus.vram.len() / 4);
 
         println!("Unhandled MMIO ({} unique):", sys.bus.unhandled_mmio.len());
         for (kind, addr) in &sys.bus.unhandled_mmio {

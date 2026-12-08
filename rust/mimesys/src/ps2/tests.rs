@@ -1087,6 +1087,24 @@ fn spu2_auto_dma_runs_at_the_audio_rate() {
 /// position when output word 0 changes, and retries forever unless it is 200h-700h
 /// into its buffer (0403)
 #[test]
+fn spu2_key_on_keeps_the_repeat_address() {
+    let mut spu2 = super::spu2::Spu2::default();
+    spu2.ram[0x3000] = 0x0300;                  // a block with loop end + repeat
+    spu2.ram[0x5000] = 0x0300;
+    spu2.write16(0x1C4, 0);                      // core 0 voice 0 LSA 4000h, written before the key on
+    spu2.write16(0x1C6, 0x4000);
+    spu2.write16(0x1C0, 0);                      // SSA 3000h
+    spu2.write16(0x1C2, 0x3000);
+    spu2.write16(0x004, 0x1000);                 // pitch 1.0
+    spu2.write16(0x1A0, 1);                      // key on voice 0
+    spu2.tick(40 * 768);                         // past the first block's 28 samples
+    let d = spu2.detail();
+    assert!(d.contains("c0v0") && d.contains("rep 04000"), "{d}");
+    // the key on started at SSA, and the block's end went to the written repeat address
+    assert!(d.contains("cur 04000"), "{d}");
+}
+
+#[test]
 fn spu2_adma_blocks_follow_the_output_position() {
     let mut d = super::iop_dma::IopDma::default();
     let mut ram = vec![0u8; 0x20_0000];
@@ -1757,7 +1775,12 @@ fn vif1_frame_replay() {
                     if std::env::var_os("VIF_WORDS").is_some() {
                         for w in words {
                             let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: r, gif_held: h, q: None };
+                            let pp = cx.vu.programs;
+                            let watch = |d: &[u8]| -> Vec<u32> { [15usize, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63].iter().map(|q| u32::from_le_bytes(d[q * 16 + 12..q * 16 + 16].try_into().unwrap())).collect() };
+                            let before = if std::env::var_os("VIF_WATCHW").is_some() { Some(watch(cx.data)) } else { None };
                             vif.feed(&[w], &mut cx);
+                            if let Some(b) = before { let a = watch(cx.data); if a != b { println!("watch after word {w:08X} (prog {} start {:X}): {:X?}", cx.vu.programs, cx.vu.start_pc, a); } }
+                            if std::env::var_os("VIF_PSTART").is_some() && cx.vu.programs != pp { println!("pstart {} {:X} top {:X} gs {}", cx.vu.programs, cx.vu.start_pc, cx.vu.top, cx.gs.len()); }
                             if !gs.is_empty() { scan(&mut gs, &vu, &vif, &mut all, &data); }
                         }
                     } else {

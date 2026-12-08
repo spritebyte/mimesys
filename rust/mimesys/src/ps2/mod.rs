@@ -45,12 +45,19 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0417";
+const PATCH: &str = "0422";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
 const VBLANK_LINE: u32 = 240;
 const EE_PER_LINE: u32 = 18_740;
+/// `PS2_EE_EXACT_EVENTS=0`: JIT slices that end at a scan line's end / INT0 may run past it
+/// by up to a block (before 0418)
+fn exact_events() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_EXACT_EVENTS").map(|v| v != "0").unwrap_or(true))
+}
+
 const SLICE: u32 = 256;
 const SCREEN_W: usize = 640;
 const SCREEN_H: usize = 448;
@@ -325,10 +332,12 @@ impl Ps2System {
         let mut done = 0;
         while done < EE_PER_LINE {
             let mut target = SLICE.min(EE_PER_LINE - done);
+            // (the slice ends at the line's end: HBLANK / VBLANK come next)
+            let mut event = target == EE_PER_LINE - done;
             // INT0 due within the slice: stop there so it arrives on time
             if let Some(since) = self.int0_since {
                 let left = (since + int0_delay()).saturating_sub(self.ee.cycles);
-                if left > 0 { target = target.min(left as u32); }
+                if left > 0 && (left as u32) <= target { target = left as u32; event = true; }
             }
             let mut c = 0;
             let t_ee = hclock::ticks();
@@ -340,6 +349,9 @@ impl Ps2System {
             } else {
                 let mut bus = EeView(&mut self.hw);
                 if self.jit_on {
+                    // an event's slice ends on its instruction, as the interpreter's (Legaia 2:
+                    // a vblank landing a block late broke a sound-command race in the game)
+                    self.jit.exact = event && exact_events();
                     c = self.ee.run_jit(&mut bus, &mut self.jit, target);
                     self.skipped_ee += std::mem::take(&mut self.jit.idle);
                 } else {
@@ -693,6 +705,9 @@ impl Ps2System {
                 let mut vu = self.hw.vu1_code.clone();
                 vu.extend_from_slice(&self.hw.vu1_data);
                 let _ = std::fs::write(dir.join("vu1_mem.bin"), vu);
+                // sound RAM (2 MB, little-endian words) and the SPU2 registers
+                let snd: Vec<u8> = self.hw.spu2.ram.iter().chain(self.hw.spu2.regs.iter()).flat_map(|w| w.to_le_bytes()).collect();
+                let _ = std::fs::write(dir.join("spu2_mem.bin"), snd);
                 // and the next frame's GS commands (gs_frame.bin, written when it ends)
                 gs_rec = true;
                 crate::dlog!("PS2:   RAM dumped to {} (ee_ram.bin {:?}, iop_ram.bin {:?})", dir.display(), a.is_ok(), b.is_ok());
@@ -814,6 +829,7 @@ impl Ps2System {
                 ip.counts, ip.errors, ip.busy, ip.cmd, ip.ctrl, ip.fifo_in_len(), ip.bp, ip.fifo_out.len(),
                 self.hw.dmac.ch[dmac::IPU_FROM].chcr, self.hw.dmac.ch[dmac::IPU_FROM].qwc, self.hw.dmac.ch[dmac::IPU_TO].chcr, self.hw.dmac.ch[dmac::IPU_TO].qwc);
             crate::dlog!("PS2:   SPU2 {}", self.hw.spu2.summary());
+            crate::dlog!("PS2:   SPU2 {}", self.hw.spu2.detail());
             if let Some((a, l)) = crate::common::cpu::r5900::watch() {
                 crate::dlog!("PS2:   watch {:08X}+{:X}, last writes:", a, l);
                 for w in crate::common::cpu::r5900::watch_take() { crate::dlog!("PS2:     {}", w); }

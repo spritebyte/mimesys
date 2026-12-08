@@ -271,6 +271,7 @@ pub struct Hw {
     /// the scan line being run (VU1 thread statistics)
     #[serde(skip)]
     pub line: u32,
+    /// debugging: PS2_VU1_WATCH's last values and log count
     pub ram: Vec<u8>,
     #[serde(skip)]
     pub bios: Vec<u8>,
@@ -938,10 +939,18 @@ impl Hw {
         self.dmac.gif_hold = self.gif_mode & 1 != 0 || self.vif1.mskpath3 || self.gif_pause;
     }
 
+    fn vu1_watch_check(&mut self, why: &str) {
+        if vu1_watch().is_empty() { return; }
+        let ctx = format!("VIF1 code {:08X} TOPS {:X} | VU1 program {} from {:X} TOP {:X} pc {:X}",
+            self.vif1.code_reg(), self.vif1.tops, self.vu1.programs, self.vu1.start_pc, self.vu1.top, self.vu1.pc);
+        vu1_watch_note(&self.vu1_data, why, &ctx);
+    }
+
     pub fn vif_feed(&mut self, vif1: bool, words: &[u32]) {
         if vif1 {
             if self.mt_use() { self.vif1_feed_mt(words); return; }
             self.vu1_sync();
+            self.vu1_watch_check("between VIF1 feeds: EE / DMA");
         }
         let mut gs = Vec::new();
         let gif_running = self.dmac.ch[super::dmac::GIF].chcr & 0x100 != 0;
@@ -960,6 +969,7 @@ impl Hw {
         if vif1 {
             self.update_gif_hold();
             if self.vif1.p3_packet_wait { self.dmac.gif_one_packet = true; }
+            self.vu1_watch_check("VIF1 feed");
         }
         let srcs = std::mem::take(&mut self.vif1.dbg_gs_src);
         if vif1 && !srcs.is_empty() && !gs.is_empty() {
@@ -1282,5 +1292,45 @@ mod ohci_tests {
 fn mt_debug() -> bool {
     static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *D.get_or_init(|| crate::common::cpu::r5900::src_track() || crate::common::cpu::r5900::vu1_src_cfg().is_some()
-        || std::env::var_os("VIF_LOG").is_some() || std::env::var("PS2_TICK_PROFILE").is_ok_and(|v| v != "0"))
+        || std::env::var_os("VIF_LOG").is_some() || std::env::var("PS2_TICK_PROFILE").is_ok_and(|v| v != "0")
+        || !vu1_watch().is_empty() || vu1_watch_vf().is_some())
+}
+
+/// Debugging: `PS2_VU1_WATCH_VF=n`: log each VU1 program that changes VU1's vf register n
+pub(crate) fn vu1_watch_vf() -> Option<usize> {
+    static W: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *W.get_or_init(|| std::env::var("PS2_VU1_WATCH_VF").ok().and_then(|v| v.parse().ok()).filter(|&r: &usize| r < 32))
+}
+
+/// PS2_VU1_WATCH: log the watched words that changed since the last call
+pub(crate) fn vu1_watch_note(d: &[u8], why: &str, ctx: &str) {
+    static LAST: std::sync::Mutex<(Vec<u32>, u32)> = std::sync::Mutex::new((Vec::new(), 0));
+    let w = vu1_watch();
+    if w.is_empty() { return; }
+    let now: Vec<u32> = w.iter().map(|&(q, k)| { let a = (q * 16 + k * 4) & (d.len() - 1); u32::from_le_bytes(d[a..a + 4].try_into().unwrap()) }).collect();
+    let mut l = LAST.lock().unwrap();
+    if l.0.len() == now.len() && l.0 != now && l.1 < 3000 {
+        l.1 += 1;
+        let ch: Vec<String> = w.iter().zip(now.iter().zip(&l.0)).filter(|(_, (a, b))| a != b)
+            .map(|(&(q, k), (a, b))| format!("{q:X}.{} {b:X}->{a:X}", ['x', 'y', 'z', 'w'][k])).collect();
+        crate::dlog!("PS2: VU1 watch ({why}): {} | {ctx}", ch.join(" "));
+    }
+    l.0 = now;
+}
+
+/// Debugging: `PS2_VU1_WATCH=qw[.c],...` (hex quadword, component x/y/z/w, default all):
+/// log changes of those VU1 data words, with what was running (VIF code, VU1 program)
+pub(crate) fn vu1_watch() -> &'static [(usize, usize)] {
+    static W: std::sync::OnceLock<Vec<(usize, usize)>> = std::sync::OnceLock::new();
+    W.get_or_init(|| {
+        let Ok(v) = std::env::var("PS2_VU1_WATCH") else { return Vec::new() };
+        let mut out = Vec::new();
+        for p in v.split(',') {
+            let (q, c) = p.split_once('.').unwrap_or((p, ""));
+            let Ok(q) = usize::from_str_radix(q.trim(), 16) else { continue };
+            match c { "x" => out.push((q, 0)), "y" => out.push((q, 1)), "z" => out.push((q, 2)), "w" => out.push((q, 3)),
+                _ => for k in 0..4 { out.push((q, k)) } }
+        }
+        out
+    })
 }

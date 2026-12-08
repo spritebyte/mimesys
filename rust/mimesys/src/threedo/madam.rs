@@ -79,11 +79,11 @@ impl Madam {
             0x01C4 => self.pbus_in[1],
             0x01C8 => self.pbus_in[2],
             0x01CC => self.pbus_in[3],
-            0x0540 => self.vdl_cur,
-            0x0544 => self.vdl_next,
             0x0570 => self.pbus_out_addr,
             0x0574 => self.pbus_len,
             0x0578 => self.pbus_in_addr,
+            0x0580 => self.vdl_cur,
+            0x0584 => self.vdl_next,
             _ => return (0, false),
         };
         (val, true)
@@ -91,6 +91,12 @@ impl Madam {
 
     /// Returns `true` if the register was handled.
     pub fn write32(&mut self, addr: u32, val: u32) -> bool {
+       let off = addr & 0xFFFF;
+if (0x0580..=0x05BF).contains(&off) || (0x0100..=0x013F).contains(&off) {
+    if self.dma_log.len() < 40 {
+        self.dma_log.push(format!("W 0x0330{off:04X} = {val:08X}"));
+    }
+}
         match addr & 0xFFFF {
             0x0000 => {} // Revision ID is read-only
             0x0004 => self.msysbits = (val & !0x7F) | (self.msysbits & 0x7F),
@@ -100,8 +106,12 @@ impl Madam {
             0x0100 => self.cel_status = 0, // SPRSTRT (instant complete stub)
             0x0110 => self.cel_next_ccb = val,
             0x0200..=0x027F => {}   // Memory protection FENCE registers
-            0x0540 => self.vdl_cur = val,
-            0x0544 => self.vdl_next = val,
+            0x0540 => { 
+                self.vdl_cur = val
+            },
+            0x0544 => {
+                self.vdl_next = val
+            },
             0x0570 => self.pbus_out_addr = val,
             0x0574 => {
                 self.pbus_len = val & 0xFFFF;
@@ -110,7 +120,9 @@ impl Madam {
                 }
             }
             0x0578 => self.pbus_in_addr = val,
-            0x0580..=0x05BF => {} // XBUS DMA (next)
+            0x0580 => self.vdl_cur = val,
+            0x0584 => self.vdl_next = val,
+            0x0588..=0x05BF => {} // Remaining VDL / XBUS DMA regs
             _ => return false,
         }
         true

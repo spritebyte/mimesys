@@ -89,6 +89,17 @@ pub struct Spu2 {
     pub irqs: u64,
     #[serde(skip)]
     pub key_ons: u64,
+    /// debugging: who touches sound RAM now (1 voice c*24+n, 2 DMA in, 3 DMA out, 4 output
+    /// area, 5 register access, 6 ADMA input), the last interrupts and the hits on IRQA
+    /// that raised nothing (IRQ off / still pending)
+    #[serde(skip)]
+    who: (u8, u32),
+    #[serde(skip)]
+    irq_log: std::collections::VecDeque<String>,
+    #[serde(skip)]
+    irq_missed: [u64; 2],
+    #[serde(skip)]
+    irq_missed_last: String,
     /// 48 kHz stereo, -1..1
     #[serde(skip)]
     pub out: Vec<f32>,
@@ -103,6 +114,7 @@ impl Spu2 {
         Self {
             regs: vec![0; 0x400], ram: vec![0; RAM_WORDS], cores: vec![Core::new(), Core::new()],
             irqinfo: 0, irq: false, cycles: 0, out_pos: 0, irqs: 0, key_ons: 0, out: Vec::new(),
+            who: (0, 0), irq_log: Default::default(), irq_missed: [0; 2], irq_missed_last: String::new(),
         }
     }
 
@@ -114,10 +126,25 @@ impl Spu2 {
     // ------------------------------------------------------------------ interrupts
 
     fn raise(&mut self, c: usize) {
+        let who = match self.who {
+            (1, k) => format!("voice c{}v{}", k / 24, k % 24),
+            (2, k) => format!("DMA in c{k}"),
+            (3, k) => format!("DMA out c{k}"),
+            (4, _) => "output area".into(),
+            (5, _) => "register access".into(),
+            (6, _) => "ADMA input".into(),
+            _ => "?".into(),
+        };
         if self.attr(c) & 0x40 != 0 && self.irqinfo & (4 << c) == 0 {
             self.irqinfo |= 4 << c;
             self.irq = true;
             self.irqs += 1;
+            if self.irq_log.len() >= 8 { self.irq_log.pop_front(); }
+            self.irq_log.push_back(format!("#{} c{c} IRQA {:05X} by {who}", self.irqs, self.cores[c].irqa));
+        } else {
+            self.irq_missed[c] += 1;
+            self.irq_missed_last = format!("c{c} IRQA {:05X} by {who} ({})", self.cores[c].irqa,
+                if self.attr(c) & 0x40 == 0 { "IRQ off" } else { "still pending" });
         }
     }
 
@@ -133,6 +160,7 @@ impl Spu2 {
     /// against core 1's dry output at 1800h)
     fn out_write(&mut self, a: u32, v: i32) {
         self.ram[a as usize] = clamp16(v) as i16 as u16;
+        self.who = (4, 0);
         self.touch(a);
     }
 
@@ -178,6 +206,7 @@ impl Spu2 {
             0x1AA => core.tsa as u16,
             0x1AC => {
                 let a = core.tsa;
+                self.who = (5, 0);
                 self.touch(a);
                 self.cores[c].tsa = (a + 1) & MASK;
                 self.ram[a as usize]
@@ -256,6 +285,7 @@ impl Spu2 {
             0x1AA => self.cores[c].tsa = lo(self.cores[c].tsa, v),
             0x1AC => {
                 let a = self.cores[c].tsa;
+                self.who = (5, 0);
                 self.touch(a);
                 self.ram[a as usize] = v;
                 self.cores[c].tsa = (a + 1) & MASK;
@@ -317,7 +347,9 @@ impl Spu2 {
             self.cores[c].endx &= !(1 << n);
             let v = &mut self.cores[c].voices[n];
             v.cur = start;
-            v.repeat = start;
+            // (the repeat address isn't reset by a key on: a loop-start flag in the data or
+            // a write sets it, as DuckStation / PCSX2; PS2_SPU2_KON_REPEAT=1: reset, before 0420)
+            if kon_repeat() { v.repeat = start; }
             v.ignore_loop = false;
             v.counter = 0;
             v.buf.fill(0);
@@ -345,6 +377,7 @@ impl Spu2 {
     pub fn dma_write(&mut self, c: usize, data: &[u16]) {
         self.cores[c].statx_clear = false;                    // a DMA ended: ready
         let a = self.cores[c].tsa;
+        self.who = (2, c as u32);
         self.touch_range(a, data.len() as u32);
         for (k, &w) in data.iter().enumerate() {
             self.ram[((a + k as u32) & MASK) as usize] = w;
@@ -356,6 +389,7 @@ impl Spu2 {
     pub fn dma_read(&mut self, c: usize, n: usize) -> Vec<u16> {
         self.cores[c].statx_clear = false;
         let a = self.cores[c].tsa;
+        self.who = (3, c as u32);
         self.touch_range(a, n as u32);
         let v = (0..n).map(|k| self.ram[((a + k as u32) & MASK) as usize]).collect();
         self.cores[c].tsa = (a + n as u32) & MASK;
@@ -383,6 +417,7 @@ impl Spu2 {
 
     fn decode_block(&mut self, c: usize, n: usize) {
         let a = self.cores[c].voices[n].cur & MASK & !7;
+        self.who = (1, (c * 24 + n) as u32);
         self.touch_range(a, 8);
         let w: [u16; 8] = std::array::from_fn(|k| self.ram[((a + k as u32) & MASK) as usize]);
         let v = &mut self.cores[c].voices[n];
@@ -491,6 +526,7 @@ impl Spu2 {
             // the auto-DMA input
             let pos = if adma_sync() { self.out_pos } else { self.cores[c].in_pos };
             let (la, ra) = (0x2000 + 0x400 * c as u32 + pos, 0x2200 + 0x400 * c as u32 + pos);
+            self.who = (6, 0);
             self.touch(la);
             self.touch(ra);
             if self.admas(c) {
@@ -543,11 +579,35 @@ impl Spu2 {
         }).collect::<Vec<_>>().join(" | ")
             + &format!(" | IRQINFO {:X} | irqs {} | key ons {}", self.irqinfo, self.irqs, self.key_ons)
     }
+
+    /// Debugging: the voices playing (word addresses: block now, repeat point, start), the
+    /// last interrupts and the IRQA hits that raised none
+    pub fn detail(&self) -> String {
+        let mut s = String::new();
+        for c in 0..2 {
+            for (n, v) in self.cores[c].voices.iter().enumerate() {
+                if v.phase == Phase::Off { continue; }
+                s += &format!("c{c}v{n} {:?} cur {:05X} rep {:05X}{} ssa {:05X} pitch {:04X} env {:04X} flags {:02X}; ",
+                    v.phase, v.cur & MASK, v.repeat & MASK, if v.ignore_loop { " (set by write)" } else { "" },
+                    self.ssa(c, n), v.pitch, v.level as u16, v.flags);
+            }
+        }
+        format!("voices: {}| last IRQs: [{}] | IRQA hits that raised none: c0 {} c1 {} (last: {})",
+            if s.is_empty() { "none ".into() } else { s },
+            self.irq_log.iter().cloned().collect::<Vec<_>>().join(", "),
+            self.irq_missed[0], self.irq_missed[1], self.irq_missed_last)
+    }
 }
 
 /// The word a voice reads next: its block's header, then the data word holding the
 /// current sample
 fn nax(v: &Voice) -> u32 { (v.cur & !7) + 1 + ((v.counter >> 12) / 4).min(6) }
+
+/// PS2_SPU2_KON_REPEAT=1: a key on also sets the repeat address to the start (before 0420)
+fn kon_repeat() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_SPU2_KON_REPEAT").is_ok_and(|v| v == "1"))
+}
 
 /// Samples from an ADMA (re)start to its first block request: PS2_SPU2_ADMA_DELAY=n
 /// (default 32; 0 = at once, as 0403)

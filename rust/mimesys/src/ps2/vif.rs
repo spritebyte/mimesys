@@ -121,6 +121,9 @@ pub struct Vif {
     dbg_word_src: u32,
     #[serde(skip)]
     pub dbg_gs_src: Vec<(usize, u32)>,
+    /// debugging (PS2_VU1_WATCH): the last MPG / MSCAL / MSCNT codes
+    #[serde(skip)]
+    dbg_hist: std::collections::VecDeque<String>,
 }
 
 impl Vif {
@@ -306,12 +309,13 @@ impl Vif {
                     crate::common::cpu::r5900::tl(&format!("VIF1 FLUSHA (GIF running {}, held {}, MSKPATH3 {}): {}", cx.gif_running, cx.gif_held, self.mskpath3 as u8, if self.flusha_wait { "waits" } else { "goes on" }));
                 }
             },
-            0x14 | 0x15 => self.call(Some(imm * 8), cx),            // MSCAL / MSCALF
-            0x17 => self.call(None, cx),                            // MSCNT
+            0x14 | 0x15 => { self.hist(|| format!("MSCAL {:X}", imm * 8)); self.call(Some(imm * 8), cx) }   // MSCAL / MSCALF
+            0x17 => { { let t = cx.vu.tpc; self.hist(|| format!("MSCNT at {t:X}")); } self.call(None, cx) }              // MSCNT
             0x20 => self.left = 1,                                  // STMASK
             0x30 | 0x31 => self.left = 4,                           // STROW / STCOL
             0x4A => {                                               // MPG
                 let n = if num == 0 { 256 } else { num };
+                self.hist(|| format!("MPG {:X}+{:X}", imm * 8, n * 8));
                 self.addr = imm * 8;
                 self.left = n * 2;
             }
@@ -342,6 +346,12 @@ impl Vif {
         if wl <= cl { n } else { cl * (n / wl) + (n % wl).min(cl) }
     }
 
+    fn hist(&mut self, s: impl FnOnce() -> String) {
+        if !self.vif1 || (super::hw::vu1_watch().is_empty() && super::hw::vu1_watch_vf().is_none()) { return; }
+        if self.dbg_hist.len() >= 16 { self.dbg_hist.pop_front(); }
+        self.dbg_hist.push_back(s());
+    }
+
     fn call(&mut self, addr: Option<u32>, cx: &mut VifCtx) {
         self.mscal += 1;
         if self.vif1 {
@@ -358,8 +368,23 @@ impl Vif {
         }
         cx.vu.itop = self.itop as u16;
         let pc = addr.unwrap_or(cx.vu.tpc);
+        let vfw = if self.vif1 { super::hw::vu1_watch_vf() } else { None };
+        let vf_before = vfw.map(|r| cx.vu.vf[r]);
         cx.vu.start(pc);
         cx.vu.run(cx.code, cx.data, cx.gs);
+        if let (Some(r), Some(b)) = (vfw, vf_before) {
+            if cx.vu.vf[r] != b {
+                let hist = self.dbg_hist.iter().cloned().collect::<Vec<_>>().join(", ");
+                crate::dlog!("PS2: VU1 watch: vf{r} {:X?} -> {:X?} by VU1 program {} from {pc:X} (ended at {:X}, TOP {:X}) | before: {hist}", b, cx.vu.vf[r], cx.vu.programs, cx.vu.pc, self.top);
+            }
+        }
+        if self.vif1 && !super::hw::vu1_watch().is_empty() {
+            let v = &*cx.vu;
+            let ctx = format!("VIF1 code {:08X} TOP {:X} | vi {:X?} | vf28 {:X?} vf29 {:X?} vf30 {:X?} vf31 {:X?} | before: {}",
+                self.code, self.top, v.vi, v.vf[28], v.vf[29], v.vf[30], v.vf[31],
+                self.dbg_hist.iter().cloned().collect::<Vec<_>>().join(", "));
+            super::hw::vu1_watch_note(cx.data, &format!("VU1 program {} from {:X} ended at {:X}", cx.vu.programs, pc, cx.vu.pc), &ctx);
+        }
     }
 
     fn data(&mut self, w: u32, cx: &mut VifCtx) {
@@ -412,6 +437,10 @@ impl Vif {
             return;
         }
         self.unpack_now(cx);
+        if self.vif1 && !super::hw::vu1_watch().is_empty() {
+            let ctx = format!("TOPS {:X} cl {} wl {} mode {} mask {:08X} row {:X?}", self.tops, self.cl, self.wl, self.mode, self.mask, self.row);
+            super::hw::vu1_watch_note(cx.data, &format!("UNPACK {:08X}", self.code), &ctx);
+        }
     }
 
     /// The VU1 thread: an UNPACK queued by `unpack` (ROW is this Vif's own)

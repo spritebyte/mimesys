@@ -216,6 +216,8 @@ impl ThreeDoBus {
             be32(&self.dram, a)
         } else if a < BIOS_SIZE && self.rom_overlay {
             be32(&self.bios, a)
+        } else if (0x0020_0000..0x0030_0000).contains(&a) {
+            be32(&self.vram, (a - 0x0020_0000) & (VRAM_SIZE - 1))
         } else if (0x0300_0000..0x0310_0000).contains(&a) {
             be32(&self.bios, a - 0x0300_0000)
         } else {
