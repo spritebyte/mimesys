@@ -108,7 +108,7 @@ fn local_to_local(vram: &mut [u8], bb: u64, pos: u64, reg: u64) {
     }
 }
 
-/// The GIF's PATH3 tag state
+/// A GIF path's tag state (the packet it is in)
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct GifTag {
     active: bool,
@@ -154,6 +154,24 @@ pub struct Gs {
     #[serde(skip)]
     pub trace: bool,
     gif: GifTag,
+    /// The VIF side's packet (PATH1 XGKICK / PATH2 DIRECT, in stream order), kept apart
+    /// from PATH3's (`gif`): the GIF switches paths only between packets (and between
+    /// IMAGE slices in IMT mode), so one path's data never lands inside another's packet.
+    /// Baldur's Gate: Dark Alliance sends a DIRECT FINISH while a PATH3 IMT texture upload
+    /// is half way: mixed into one tag state, the FINISH went in as image data and the
+    /// rest of the image as register writes.
+    #[serde(skip)]
+    gif_vif: GifTag,
+    /// 1 while the VIF side's quadwords are being fed (`set_path`)
+    #[serde(skip)]
+    side: u8,
+    /// debugging: while recording, (quadword index, side) where the side changed
+    #[serde(skip)]
+    pub rec_sides: Vec<(u64, u8)>,
+    /// debugging (PS2_REC_JUNK): a FRAME register was given a pixel format that doesn't
+    /// exist (GIF data taken for register writes)
+    #[serde(skip)]
+    pub junk: bool,
     /// the CLUT buffer (raw entries, 16-bit formats in the low half), and the CBP0 / CBP1
     /// copies TEX0's CLD compares against
     pub clut: Vec<u32>,
@@ -213,14 +231,21 @@ impl Default for Gs {
 }
 
 /// A recorded frame: "GSF1", the GS's state (bincode) at the frame's start, the
-/// quadwords fed during it, and the privileged registers at its end
-pub fn frame_file(state: &[u8], qs: &[u128], pregs: &[u64; 15]) -> Vec<u8> {
+/// quadwords fed during it, the privileged registers at its end, then (optional) "GSP1",
+/// a count and (quadword index, side) pairs where the feeding path changed (`set_path`;
+/// none: all PATH3)
+pub fn frame_file(state: &[u8], qs: &[u128], sides: &[(u64, u8)], pregs: &[u64; 15]) -> Vec<u8> {
     let mut out = b"GSF1".to_vec();
     out.extend_from_slice(&(state.len() as u64).to_le_bytes());
     out.extend_from_slice(state);
     out.extend_from_slice(&(qs.len() as u64).to_le_bytes());
     for q in qs { out.extend_from_slice(&q.to_le_bytes()); }
     for p in pregs { out.extend_from_slice(&p.to_le_bytes()); }
+    if !sides.is_empty() {
+        out.extend_from_slice(b"GSP1");
+        out.extend_from_slice(&(sides.len() as u64).to_le_bytes());
+        for &(i, s) in sides { out.extend_from_slice(&i.to_le_bytes()); out.extend_from_slice(&(s as u64).to_le_bytes()); }
+    }
     out
 }
 
@@ -245,12 +270,26 @@ pub fn replay_with<T>(file: &[u8], before: impl FnOnce(&Gs) -> T) -> Option<(Gs,
         let n = (usize::from_str_radix(&b, 16).unwrap_or(0) * 256).min(gs.vram.len());
         gs.vram[..n].fill(0);
     }
+    let qat = at;
+    at += 16 * count;
+    let pregs: Vec<u64> = (0..15).map(|k| file.get(at + 8 * k..at + 8 * k + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()))).collect::<Option<_>>()?;
+    at += 8 * 15;
+    let mut sides = Vec::new();
+    if file.get(at..at + 4) == Some(b"GSP1") {
+        let n = u64::from_le_bytes(file.get(at + 4..at + 12)?.try_into().ok()?) as usize;
+        for k in 0..n {
+            let o = at + 12 + 16 * k;
+            sides.push((u64::from_le_bytes(file.get(o..o + 8)?.try_into().ok()?), file.get(o + 8).copied()?));
+        }
+    }
+    let mut si = 0;
     for k in 0..count {
-        let q = u128::from_le_bytes(file.get(at + 16 * k..at + 16 * k + 16)?.try_into().ok()?);
+        let q = u128::from_le_bytes(file.get(qat + 16 * k..qat + 16 * k + 16)?.try_into().ok()?);
+        while si < sides.len() && sides[si].0 <= k as u64 { gs.set_path(if sides[si].1 == 1 { 2 } else { 3 }); si += 1; }
         if feed && k < limit { gs.feed(q); }
     }
-    at += 16 * count;
-    for k in 0..15 { gs.pregs[k] = u64::from_le_bytes(file.get(at + 8 * k..at + 8 * k + 8)?.try_into().ok()?); }
+    gs.set_path(3);
+    for k in 0..15 { gs.pregs[k] = pregs[k]; }
     Some((gs, seen))
 }
 
@@ -260,7 +299,7 @@ impl Gs {
             pregs: [0; 15], csr: 0, imr: 0x7F00, busdir: 0, siglblid: 0, field: false, finish_wait: 0,
             regs: vec![0; 0x63], vram: vec![0; mem::VRAM_SIZE],
             queue: [Vertex::default(); 3], count: 0, fan_first: None,
-            xfer: Transfer::default(), readback: Default::default(), rec: None, trace: false, gif: GifTag::default(),
+            xfer: Transfer::default(), readback: Default::default(), rec: None, trace: false, gif: GifTag::default(), gif_vif: GifTag::default(), side: 0, rec_sides: Vec::new(), junk: false,
             clut: vec![0; 512], cbp: [0; 2], prims: 0, pixels: 0, batch: Default::default(), draw_ns: 0, flushes: 0, snaps: 0, draw_busy_ns: 0, syncs: 0, pend: Default::default(), up: Vec::new(), up_start: 0, shown: Default::default(), frame_mark: None, ctx_cache: None, ctx_gen: 0,
         }.with_reset_regs()
     }
@@ -280,7 +319,7 @@ impl Gs {
 
     pub fn csr_write(&mut self, v: u64) {
         self.csr &= !(v & 0x1F);
-        if v & 0x200 != 0 { self.csr = 0; self.gif = GifTag::default(); self.xfer = Transfer::default(); }
+        if v & 0x200 != 0 { self.csr = 0; self.gif = GifTag::default(); self.gif_vif = GifTag::default(); self.xfer = Transfer::default(); }
     }
 
     /// An unmasked flag (the GS interrupt line to INTC)
@@ -300,9 +339,32 @@ impl Gs {
 
     // ------------------------------------------------------------------ the GIF
 
-    /// One quadword from PATH3
+    /// Which path the next quadwords come from: 1 / 2 the VIF side, 3 / 4 PATH3 (the GIF
+    /// channel / FIFO)
+    pub fn set_path(&mut self, path: u8) {
+        let side = (path == 1 || path == 2) as u8;
+        if side == self.side { return; }
+        self.side = side;
+        if let Some((_, qs)) = &self.rec { self.rec_sides.push((qs.len() as u64, side)); }
+    }
+
+    pub fn side_now(&self) -> u8 { self.side }
+
+    /// One quadword from the current path (`set_path`)
     pub fn feed(&mut self, q: u128) {
         if let Some((_, qs)) = &mut self.rec { qs.push(q); }
+        if self.side == 0 { return self.feed_tag(q); }
+        // (PACKED's Q from ST is shared)
+        let qv = self.gif.q;
+        std::mem::swap(&mut self.gif, &mut self.gif_vif);
+        self.gif.q = qv;
+        self.feed_tag(q);
+        let qv = self.gif.q;
+        std::mem::swap(&mut self.gif, &mut self.gif_vif);
+        self.gif.q = qv;
+    }
+
+    fn feed_tag(&mut self, q: u128) {
         let g = &mut self.gif;
         if !g.active {
             let lo = q as u64;
@@ -453,6 +515,10 @@ impl Gs {
                 self.siglblid = (self.siglblid & 0xFFFF_FFFF) | (((old & !mask) | (id & mask)) as u64) << 32;
             }
             TEXFLUSH_REG => {}
+            FRAME_1 | 0x4D => {
+                if !matches!(v >> 24 & 0x3F, 0x00 | 0x01 | 0x02 | 0x0A | 0x30 | 0x31 | 0x32 | 0x3A) { self.junk = true; }
+                self.regs[r] = v;
+            }
             _ => self.regs[r] = v,
         }
     }

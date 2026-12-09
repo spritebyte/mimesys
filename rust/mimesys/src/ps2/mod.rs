@@ -45,7 +45,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0422";
+const PATCH: &str = "0433";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -138,6 +138,10 @@ pub struct Ps2System {
     gs_rec_due: bool,
     /// frames (vsyncs) the recording still covers
     gs_rec_left: u32,
+    /// debugging (PS2_REC_JUNK=1): the previous frame's GS / VIF1 recordings (GS state,
+    /// quadwords, side changes; VIF1 state, events), kept until junk shows in the GS
+    rec_prev: Option<((Vec<u8>, Vec<u128>, Vec<(u64, u8)>), Option<(Vec<u8>, Vec<hw::VifEvent>)>)>,
+    rec_junk_done: bool,
     /// the EE's JIT (off: PS2_NOJIT=1)
     jit: crate::common::cpu::r5900::jit::Jit,
     jit_on: bool,
@@ -269,6 +273,8 @@ impl Ps2System {
             crash_dumped: false,
             gs_rec_due: false,
             gs_rec_left: 0,
+            rec_prev: None,
+            rec_junk_done: false,
             last_report: None,
             jit: Default::default(),
             jit_on: std::env::var_os("PS2_NOJIT").is_none() && !crate::common::cpu::r5900::watching(),
@@ -497,6 +503,7 @@ impl Ps2System {
             let q = std::mem::take(&mut h.dmac.gif_out);
             h.gif_busy = h.gif_busy.max(16 + 2 * q.len() as u32);
             gs::set_feed_path(3);
+            h.gs.set_path(3);
             let src = std::mem::take(&mut h.dmac.gif_src);
             for (i, v) in q.into_iter().enumerate() {
                 if !src.is_empty() { gs::set_feed_src(src.get(i).copied().unwrap_or(u32::MAX)); }
@@ -830,8 +837,13 @@ impl Ps2System {
                 self.hw.dmac.ch[dmac::IPU_FROM].chcr, self.hw.dmac.ch[dmac::IPU_FROM].qwc, self.hw.dmac.ch[dmac::IPU_TO].chcr, self.hw.dmac.ch[dmac::IPU_TO].qwc);
             crate::dlog!("PS2:   SPU2 {}", self.hw.spu2.summary());
             crate::dlog!("PS2:   SPU2 {}", self.hw.spu2.detail());
+            let n = vu::PEER_HITS.load(std::sync::atomic::Ordering::Relaxed);
+            if n > 0 { crate::dlog!("PS2:   VU0 accesses to VU1 registers so far: {n}"); }
             if let Some((a, l)) = crate::common::cpu::r5900::watch() {
                 crate::dlog!("PS2:   watch {:08X}+{:X}, last writes:", a, l);
+                for w in crate::common::cpu::r5900::watch_take() { crate::dlog!("PS2:     {}", w); }
+            } else if !dmac::dma_watch().is_empty() {
+                crate::dlog!("PS2:   DMA watch {:X?}, last writes:", dmac::dma_watch());
                 for w in crate::common::cpu::r5900::watch_take() { crate::dlog!("PS2:     {}", w); }
             }
             if crate::common::cpu::r5900::pc_log().is_some() {
@@ -924,6 +936,46 @@ impl Ps2System {
     }
 }
 
+impl Ps2System {
+    /// PS2_REC_JUNK: a frame's recording ends; keep it as the previous one, or, if junk
+    /// showed in the GS during it, write previous + this frame and stop
+    fn rec_junk_frame(&mut self) {
+        let Some((state, qs)) = self.hw.gs.rec.take() else { return };
+        let sides = std::mem::take(&mut self.hw.gs.rec_sides);
+        let vif = self.hw.vif_rec.take();
+        if !std::mem::take(&mut self.hw.gs.junk) {
+            self.rec_prev = Some(((state, qs, sides), vif));
+            self.gs_rec_due = true;
+            return;
+        }
+        self.rec_junk_done = true;
+        let ((s0, mut q0, mut sd0), v0) = self.rec_prev.take().unwrap_or(((state.clone(), Vec::new(), Vec::new()), None));
+        let off = q0.len() as u64;
+        // (each recording starts on PATH3's side unless it begins with (0, 1))
+        let start = if sides.first() == Some(&(0, 1)) { 1 } else { 0 };
+        if sd0.last().map_or(0, |s| s.1) != start { sd0.push((off, start)); }
+        sd0.extend(sides.into_iter().filter(|s| s.0 != 0).map(|(i, s)| (i + off, s)));
+        q0.extend(qs);
+        if let Some(d) = crate::common::debug_log::data_dir() {
+            let dir = d.join("GD_EMU").join("PS2");
+            let _ = std::fs::write(dir.join("gs_frame.bin"), gs::frame_file(&s0, &q0, &sd0, &self.hw.gs.pregs));
+            if let (Some((vs, mut ve)), Some((_, e1))) = (v0, vif) {
+                ve.extend(e1);
+                let _ = std::fs::write(dir.join("vif1_frame.bin"), hw::vif_frame_file(&vs, &ve));
+            }
+        }
+        crate::dlog!("PS2: junk in the GS (FRAME with a bad pixel format) at frame {}: frames {}-{} recorded ({} GS quadwords)",
+            self.current_frame, self.current_frame.saturating_sub(1), self.current_frame, q0.len());
+        self.report();
+    }
+}
+
+/// PS2_REC_JUNK=1: record every frame; save the two frames where junk first reaches the GS
+fn rec_junk() -> bool {
+    static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var("PS2_REC_JUNK").is_ok_and(|v| v != "0"))
+}
+
 impl System for Ps2System {
     fn run_frame(&mut self, input: u32) {
         let t_frame = std::time::Instant::now();
@@ -934,7 +986,9 @@ impl System for Ps2System {
             let cfg = bincode::config::standard().with_fixed_int_encoding();
             if let Ok(state) = bincode::serde::encode_to_vec(&self.hw.gs, cfg) {
                 self.hw.gs.rec = Some((state, Vec::new()));
-                self.gs_rec_left = 2;
+                // (the recorded state starts on PATH3's side)
+                self.hw.gs.rec_sides = if self.hw.gs.side_now() == 1 { vec![(0, 1)] } else { Vec::new() };
+                self.gs_rec_left = if rec_junk() { 1 } else { 2 };
             }
             let h = &self.hw;
             if let Ok(state) = bincode::serde::encode_to_vec((&h.vif1, &h.vu1, &h.vu1_code, &h.vu1_data), cfg) {
@@ -956,16 +1010,26 @@ impl System for Ps2System {
         if self.hw.gs.rec.is_some() {
             self.gs_rec_left = self.gs_rec_left.saturating_sub(1);
             if self.gs_rec_left == 0 {
+                if rec_junk() && !self.rec_junk_done {
+                    self.rec_junk_frame();
+                } else {
+                // (a frame that sent the GS nothing - a hung game - keeps the last recording
+                // that did, VIF1's with it)
+                let mut keep = true;
                 if let Some((state, qs)) = self.hw.gs.rec.take() {
-                    if let Some(d) = crate::common::debug_log::data_dir() {
-                        let file = gs::frame_file(&state, &qs, &self.hw.gs.pregs);
+                    keep = !qs.is_empty();
+                    if let Some(d) = crate::common::debug_log::data_dir().filter(|_| keep) {
+                        let file = gs::frame_file(&state, &qs, &std::mem::take(&mut self.hw.gs.rec_sides), &self.hw.gs.pregs);
                         let _ = std::fs::write(d.join("GD_EMU").join("PS2").join("gs_frame.bin"), file);
+                        crate::dlog!("PS2: GS / VIF1 frame recorded at frame {} ({} GS quadwords)", self.current_frame, qs.len());
                     }
+                    self.hw.gs.rec_sides.clear();
                 }
                 if let Some((state, ev)) = self.hw.vif_rec.take() {
-                    if let Some(d) = crate::common::debug_log::data_dir() {
+                    if let Some(d) = crate::common::debug_log::data_dir().filter(|_| keep) {
                         let _ = std::fs::write(d.join("GD_EMU").join("PS2").join("vif1_frame.bin"), hw::vif_frame_file(&state, &ev));
                     }
+                }
                 }
             }
         }
@@ -975,6 +1039,7 @@ impl System for Ps2System {
         if debug() && self.current_frame % 300 == 299 { self.report(); }
         // PS2_REC_EVERY=n: record gs_frame.bin / vif1_frame.bin every n frames too (the last
         // one before quitting is kept), to catch a short-lived glitch
+        if rec_junk() && !self.rec_junk_done && self.hw.gs.rec.is_none() { self.gs_rec_due = true; }
         if let Some(n) = rec_every() {
             if self.current_frame % n == n - 1 && self.hw.gs.rec.is_none() { self.gs_rec_due = true; }
         }

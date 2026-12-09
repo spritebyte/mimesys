@@ -192,6 +192,22 @@ fn mem_read(ram: &[u8], spr: &[u8], a: u32) -> u128 {
     }
 }
 
+/// Debugging: PS2_DMA_WATCH=addr,addr,... (hex, physical; a quadword each) logs every
+/// DMA write there with its channel, in the watch section of the report. The JIT stays on
+/// (PS2_WATCH turns it off: use that for EE stores)
+pub fn dma_watch() -> &'static [u32] {
+    static W: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    W.get_or_init(|| std::env::var("PS2_DMA_WATCH").map(|v| v.split(',')
+        .filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok())
+        .map(|a| a & 0x01FF_FFF0).collect()).unwrap_or_default())
+}
+
+/// The channel whose write `mem_write` is doing (for PS2_DMA_WATCH)
+static WCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+/// The IOP address of the SIF0 quadword being written (for PS2_DMA_WATCH)
+static SIF0_SRC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+fn wch(n: usize) { if !dma_watch().is_empty() { WCH.store(n, std::sync::atomic::Ordering::Relaxed); } }
+
 fn mem_write(ram: &mut [u8], spr: &mut [u8], a: u32, v: u128) {
     if let Some((p, o)) = vu_slot(a) {
         // SAFETY: as in mem_read
@@ -207,6 +223,19 @@ fn mem_write(ram: &mut [u8], spr: &mut [u8], a: u32, v: u128) {
         if crate::common::cpu::r5900::watch_hit(o as u32, 16) && crate::common::cpu::r5900::watch_note() {
             crate::common::cpu::r5900::watch_log(format!("DMA write [{:08X}] = {:032X}", o, v));
             if crate::common::cpu::r5900::tl_on() { crate::common::cpu::r5900::tl(&format!("DMA write [{:08X}] = {:032X}", o, v)); }
+        }
+        if !dma_watch().is_empty() && dma_watch().contains(&(o as u32)) {
+            let n = WCH.load(std::sync::atomic::Ordering::Relaxed);
+            let old = u128::from_le_bytes(ram[o..o + 16].try_into().unwrap());
+            let from = if n == SIF0 {
+                let s = SIF0_SRC.load(std::sync::atomic::Ordering::Relaxed);
+                if s == u32::MAX { String::new() } else {
+                    let w = |k: u32| super::iop_dma::iop_wr_desc(s + 4 * k);
+                    format!(" from IOP {s:06X} (last written by {} / {} / {} / {})", w(0), w(1), w(2), w(3))
+                }
+            } else { String::new() };
+            crate::common::cpu::r5900::watch_log(format!("{} DMA write [{:08X}] = {:032X} (was {:032X}){from}",
+                CH_NAMES.get(n).copied().unwrap_or("?"), o, v, old));
         }
         crate::common::cpu::r5900::wr_note(o as u32, 0, 0, crate::common::cpu::r5900::WR_DMA);
         crate::common::cpu::r5900::jit::note_write(o as u32);
@@ -367,6 +396,7 @@ impl Dmac {
         // transfer's TRXDIR after the channel starts)
         while c.qwc > 0 {
             let Some(q) = src.pop_front() else { return };
+            wch(VIF1);
             mem_write(ram, spr, c.madr, q);
             c.madr = c.madr.wrapping_add(16);
             c.qwc -= 1;
@@ -580,7 +610,13 @@ impl Dmac {
                 if sif.fifo0.len() < 4 { return; }
                 let mut q = 0u128;
                 for k in 0..4 { q |= (sif.fifo0.pop_front().unwrap() as u128) << (32 * k); }
+                if !sif.fifo0_src.is_empty() {
+                    let s = sif.fifo0_src.pop_front().unwrap();
+                    for _ in 1..4 { sif.fifo0_src.pop_front(); }
+                    SIF0_SRC.store(s, std::sync::atomic::Ordering::Relaxed);
+                }
                 let c = &mut self.ch[SIF0];
+                wch(SIF0);
                 mem_write(ram, spr, c.madr, q);
                 c.madr = c.madr.wrapping_add(16);
                 c.qwc -= 1;
@@ -591,6 +627,7 @@ impl Dmac {
             let lo = sif.fifo0.pop_front().unwrap() as u64 | (sif.fifo0.pop_front().unwrap() as u64) << 32;
             sif.fifo0.pop_front();
             sif.fifo0.pop_front();
+            for _ in 0..4 { sif.fifo0_src.pop_front(); }
             let c = &mut self.ch[SIF0];
             c.chcr = (c.chcr & 0xFFFF) | ((lo as u32) & 0xFFFF_0000);
             c.qwc = (lo & 0xFFFF) as u32;
@@ -621,6 +658,7 @@ impl Dmac {
                 let q = mem_read(ram, spr, 0x8000_0000 | c.sadr);
                 // MFIFO: SPR_FROM fills the ring buffer (RBOR + offset & RBSR)
                 if mfifo { c.madr = rbor | (c.madr & rbsr); }
+                wch(SPR_FROM);
                 mem_write(ram, spr, c.madr & 0x7FFF_FFFF, q);
                 // PS2_VU1_SRC: the copy keeps the scratchpad quadword's writer
                 if crate::common::cpu::r5900::src_track() && c.madr & 0x8000_0000 == 0 {
@@ -724,6 +762,7 @@ impl Dmac {
         let n = IPU_FROM;
         let c = &mut self.ch[n];
         if c.chcr & STR == 0 || c.qwc == 0 { return false; }
+        wch(IPU_FROM);
         mem_write(ram, spr, c.madr, q);
         c.madr = c.madr.wrapping_add(16);
         c.qwc -= 1;

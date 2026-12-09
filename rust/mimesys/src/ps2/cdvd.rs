@@ -650,6 +650,7 @@ impl Cdvd {
                     }
                     self.set_status(0x06);
                     let data = self.block(lba, block);
+                    super::iop_dma::CDVD_LBA.store(lba, std::sync::atomic::Ordering::Relaxed);
                     dma.cdvd_put(ram, &data, false);
                     self.sectors += 1;
                     self.pos = lba + 1;

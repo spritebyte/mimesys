@@ -138,7 +138,7 @@ impl System for ThreeDoSystem {
     fn set_input(&mut self, m: u32) {
         let p1 = Self::map_pad(m);
         let p2 = Self::map_pad(pad::player2(m));
-        self.bus.madam.set_joypads(p1, p2);
+        self.bus.madam.set_joypads(p1, Some(p2));
     }
 
     fn framebuffer(&self) -> &[u8] {
@@ -365,28 +365,15 @@ for (label, off) in [("Folios", 0x7Cu32), ("Tasks", 0x88u32)] {
     println!("{label}: {}", items.join(", "));
 }
 
-println!("--- VDL @ 0x002FDD40 ---");
-for off in (0x00u32..0x30).step_by(16) {
-    let a = 0x002F_DD40 + off;
-    println!(
-        "  {a:08X}: {:08X} {:08X} {:08X} {:08X}",
-        sys.bus.read32_peek(a),
-        sys.bus.read32_peek(a + 4),
-        sys.bus.read32_peek(a + 8),
-        sys.bus.read32_peek(a + 12),
-    );
+println!("--- code @ 0x001FCE00..0x001FCD30 ---");
+for a in (0x001F_CE00u32..0x001F_CD30).step_by(4) {
+    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
 }
-println!("--- First CCB @ 0x000A8EE0 ---");
-for off in (0x00u32..0x50).step_by(16) {
-    let a = 0x000A_8EE0 + off;
-    println!(
-        "  {a:08X}: {:08X} {:08X} {:08X} {:08X}",
-        sys.bus.read32_peek(a),
-        sys.bus.read32_peek(a + 4),
-        sys.bus.read32_peek(a + 8),
-        sys.bus.read32_peek(a + 12),
-    );
-}
+
+println!("--- Unique CCBs ({}) ---", sys.bus.cel_log.len());
+        for (flags, pixc, pre0, pre1) in &sys.bus.cel_log {
+            println!("  flags={flags:08X} pixc={pixc:08X} pre0={pre0:08X} pre1={pre1:08X}");
+        }
 
 let shell_g = sys.bus.read32_peek(0x0005_04F0);
 let ioreq_item = sys.bus.read32_peek(shell_g + 0xDC);

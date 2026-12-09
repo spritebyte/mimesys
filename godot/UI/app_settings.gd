@@ -133,6 +133,7 @@ const BIOS_DEFAULTS := {
 	"lynx": "user://BIOS/lynxboot.img",
 	"saturn": "user://BIOS/saturn_bios.bin",   # else the first sega_1*, mpr-17933* or *saturn* 512 KB file
 	"ps2": "user://BIOS/ps2_bios.bin",         # else the first scph* or *ps2* 4 MB file (OpenPS2BIOS too)
+	"3do": "user://BIOS/panafz10.bin",
 }
 const BIOS_OPTIONAL := ["gb", "gba"]    # these can boot without it
 var _options := {}               # system id -> {option: value} (only changed ones)
@@ -219,6 +220,11 @@ func _init() -> void:
 			["c1_a", "Button 1 [A]"], ["c1_b", "Button 2 [B]"], ["c1_start", "Pause [Start]"],
 			["c1_select", "Select"], ["c2_start", "Reset [P2 Start]"]] + dpad2 + [
 			["c2_a", "P2 Button 1 [A]"], ["c2_b", "P2 Button 2 [B]"]]},
+		"3do": {"name": "3DO", "actions": dpad + [
+			["c1_a", "A"], ["c1_b", "B"], ["c1_x", "X"], ["c1_y", "Y"], ["c1_l1", "L"], ["c1_r1", "R"],
+			["c1_select", "Select"], ["c1_start", "Start"]] + dpad2 + [
+			["c2_a", "P2 A"], ["c2_b", "P2 B"], ["c2_x", "P2 X"], ["c2_y", "P2 Y"], ["c2_l1", "P2 L"], ["c2_r1", "P2 R"],
+			["c2_select", "P2 Select"], ["c2_start", "P2 Start"]]},
 		"arcade": {"name": "Arcade", "actions": dpad + [
 			["c1_a", "Button 1 [A]"], ["c1_b", "Button 2 [B]"], ["c1_x", "Button 3 [X]"],
 			["c1_y", "Button 4 [Y]"], ["c1_z", "Button 5 [Z]"],

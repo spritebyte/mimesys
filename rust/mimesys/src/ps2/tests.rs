@@ -469,6 +469,31 @@ fn cop2_macro_mode_and_vcallms() {
     assert_eq!(g[10], qw([fl(2.0), fl(4.0), fl(6.0), fl(8.0)]));
 }
 
+/// COP2 macro VSQI / VILWR at VU0 qw 400h+ reach VU1's registers (Arc the Lad sets VU1
+/// vf30 with macro VSQI)
+#[test]
+fn cop2_macro_reaches_vu1_registers() {
+    use crate::common::cpu::r5900::EeBus;
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    h.vu1.vi[3] = 0x123;
+    let mut v = hw::EeView(&mut h);
+    let mut g = [0u128; 32];
+    let mv = |rs: u32, rt: u32, rd: u32| 0x4800_0000 | rs << 21 | rt << 16 | rd << 11;
+    let sp = |n: u32, dest: u32, ft: u32, fs: u32| 0x4A00_0000 | dest << 21 | ft << 16 | fs << 11 | (n >> 2) << 6 | 0x3C | (n & 3);
+    g[4] = qw([fl(1.0), fl(2.0), fl(3.0), fl(4.0)]);
+    g[5] = 0x41E;
+    g[6] = 0x423;
+    v.cop2_op(mv(5, 4, 3), &mut g);                              // QMTC2 $4, vf3
+    v.cop2_op(mv(6, 5, 1), &mut g);                              // CTC2 $5, vi1
+    v.cop2_op(mv(6, 6, 2), &mut g);                              // CTC2 $6, vi2
+    v.cop2_op(sp(0x35, 0xF, 1, 3), &mut g);                      // VSQI vf3, (vi1++)
+    v.cop2_op(sp(0x3E, 0x8, 4, 2), &mut g);                      // VILWR.x vi4, (vi2)
+    v.cop2_op(mv(2, 7, 4), &mut g);                              // CFC2 $7, vi4
+    assert_eq!(g[7], 0x123, "VU1 vi3 through VILWR");
+    assert_eq!(h.vu1.vf[30], [fl(1.0), fl(2.0), fl(3.0), fl(4.0)], "VU1 vf30 through VSQI");
+    assert!(h.vu0_data.iter().all(|&b| b == 0), "VU0 memory untouched");
+}
+
 /// UNPACK formats, the mask with ROW, write-skipping, MPG and DIRECT
 #[test]
 fn vif_unpack_formats_mask_and_skip() {
@@ -1776,10 +1801,15 @@ fn vif1_frame_replay() {
                         for w in words {
                             let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: r, gif_held: h, q: None };
                             let pp = cx.vu.programs;
-                            let watch = |d: &[u8]| -> Vec<u32> { [15usize, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63].iter().map(|q| u32::from_le_bytes(d[q * 16 + 12..q * 16 + 16].try_into().unwrap())).collect() };
+                            // VIF_WATCHW=qw,qw (hex; default Arc's table .w words): changes of those
+                            // quadwords after each word, and the VIF code being run
+                            let wq: Vec<usize> = std::env::var("VIF_WATCHW").ok().filter(|v| !v.is_empty() && v != "1")
+                                .map(|v| v.split(',').filter_map(|x| usize::from_str_radix(x.trim(), 16).ok()).collect())
+                                .unwrap_or_else(|| vec![15, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63]);
+                            let watch = |d: &[u8]| -> Vec<u128> { wq.iter().map(|&q| u128::from_le_bytes(d[q * 16..q * 16 + 16].try_into().unwrap())).collect() };
                             let before = if std::env::var_os("VIF_WATCHW").is_some() { Some(watch(cx.data)) } else { None };
                             vif.feed(&[w], &mut cx);
-                            if let Some(b) = before { let a = watch(cx.data); if a != b { println!("watch after word {w:08X} (prog {} start {:X}): {:X?}", cx.vu.programs, cx.vu.start_pc, a); } }
+                            if let Some(b) = before { let a = watch(cx.data); if a != b { println!("watch after word {w:08X} (VIF code {:08X}, prog {} start {:X} running {}): {:032X?}", vif.code_reg(), cx.vu.programs, cx.vu.start_pc, cx.vu.running, a); } }
                             if std::env::var_os("VIF_PSTART").is_some() && cx.vu.programs != pp { println!("pstart {} {:X} top {:X} gs {}", cx.vu.programs, cx.vu.start_pc, cx.vu.top, cx.gs.len()); }
                             if !gs.is_empty() { scan(&mut gs, &vu, &vif, &mut all, &data); }
                         }

@@ -76,6 +76,17 @@ pub fn detect(data: &[u8], path: &str) -> Vec<Guess> {
                 Err(e) => println!("detect: not a Saturn disc: {e}"),
             }
         }
+        // 3DO: sector 0 starts with the OperaFS DiscLabel (0x01, 5x 0x5A, 0x01)
+        if matches!(ext.as_str(), "cue" | "iso" | "chd") {
+            if let Ok(title) = crate::threedo::open_disc(data) {
+                let why = if title.is_empty() {
+                    format!("3DO disc (.{ext})")
+                } else {
+                    format!("3DO disc \"{title}\" (.{ext})")
+                };
+                return vec![Guess { system: "3do", score: 100, why }];
+            }
+        }
         // Dreamcast discs: by extension (stage 2 boots the BIOS with the tray empty); a CHD
         // only when it holds a GD-ROM (a CD one is Sega CD, PlayStation or Saturn)
         let gd_chd = || crate::segacd::disc_path(data).and_then(|p| crate::common::disc::Disc::open(&p).ok()).is_some_and(|d| d.gd);

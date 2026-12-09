@@ -1,13 +1,33 @@
 use serde::{Deserialize, Serialize};
 
+// 3DO standard joypad bitmask (active-high, OR with JOYPAD_ID)
+pub const JOYPAD_ID: u16    = 0x8000;
+pub const JOYPAD_DOWN: u16  = 1 << 12;
+pub const JOYPAD_UP: u16    = 1 << 11;
+pub const JOYPAD_RIGHT: u16 = 1 << 10;
+pub const JOYPAD_LEFT: u16  = 1 << 9;
+pub const JOYPAD_A: u16     = 1 << 8;
+pub const JOYPAD_B: u16     = 1 << 7;
+pub const JOYPAD_C: u16     = 1 << 6;
+pub const JOYPAD_P: u16     = 1 << 5; // Play/Pause
+pub const JOYPAD_X: u16     = 1 << 4; // Stop (opens Storage Manager)
+pub const JOYPAD_R: u16     = 1 << 3;
+pub const JOYPAD_L: u16     = 1 << 2;
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Madam {
     pub msysbits: u32,
     pub mctl: u32,
     pub statbits: u32,
     pub pbus_in: [u32; 4],
+    pub sprcntl: u32,
+    pub regctl0: u32,
+    pub regctl1: u32,
+    pub regctl2: u32,
+    pub regctl3: u32,
     pub cel_next_ccb: u32,
     pub cel_status: u32,
+    pub cel_pending: bool,
     /// VDL DMA registers (0x0540 current, 0x0544 next)
     pub vdl_cur: u32,
     pub vdl_next: u32,
@@ -25,7 +45,7 @@ impl Madam {
             msysbits: 0x0000_0029, // 1 MB DRAM Set0 + 1 MB DRAM Set1 + 1 MB VRAM
             mctl: 0,
             statbits: 0,
-            pbus_in: [0; 4],
+            pbus_in: [0x8000_0000, 0, 0, 0],
             cel_next_ccb: 0,
             cel_status: 0,
             vdl_cur: 0,
@@ -35,10 +55,14 @@ impl Madam {
             pbus_in_addr: 0,
             pbus_len: 0,
             pbus_pending: false,
+            sprcntl: 0,
+            regctl0: 0, regctl1: 0, regctl2: 0, regctl3: 0,
+            cel_pending: false
         }
     }
 
     pub fn reset(&mut self) {
+        self.pbus_in = [0x8000_0000, 0, 0, 0];
         self.mctl = 0;
         self.statbits = 0;
         self.cel_next_ccb = 0;
@@ -49,6 +73,16 @@ impl Madam {
         self.pbus_in_addr = 0;
         self.pbus_len = 0;
         self.pbus_pending = false;
+        self.sprcntl = 0;
+        self.regctl0 = 0;
+        self.regctl1 = 0;
+        self.regctl2 = 0;
+        self.regctl3 = 0;
+        self.cel_pending = false;
+    }
+
+    pub fn take_cel_kick(&mut self) -> bool {
+        std::mem::take(&mut self.cel_pending)
     }
 
     /// Take a pending PBUS DMA request `(in_addr, len)` for the bus to execute.
@@ -63,7 +97,9 @@ impl Madam {
         }
     }
 
-    pub fn set_joypads(&mut self, p1: u16, p2: u16) {
+    pub fn set_joypads(&mut self, p1_buttons: u16, p2_buttons: Option<u16>) {
+        let p1 = JOYPAD_ID | (p1_buttons & 0x1FFC);
+        let p2 = p2_buttons.map_or(0, |b| JOYPAD_ID | (b & 0x1FFC));
         self.pbus_in[0] = ((p1 as u32) << 16) | (p2 as u32);
     }
 
@@ -74,7 +110,13 @@ impl Madam {
             0x0004 => self.msysbits,
             0x0008 => self.mctl,
             0x0010 => self.cel_status,
+            0x0028 | 0x002C => self.statbits,
             0x002C => self.statbits,
+            0x0110 => self.sprcntl,
+            0x0130 => self.regctl0,
+            0x0134 => self.regctl1,
+            0x0138 => self.regctl2,
+            0x013C => self.regctl3,
             0x01C0 => self.pbus_in[0],
             0x01C4 => self.pbus_in[1],
             0x01C8 => self.pbus_in[2],
@@ -84,6 +126,7 @@ impl Madam {
             0x0578 => self.pbus_in_addr,
             0x0580 => self.vdl_cur,
             0x0584 => self.vdl_next,
+            0x05A4 => self.cel_next_ccb,
             _ => return (0, false),
         };
         (val, true)
@@ -92,10 +135,8 @@ impl Madam {
     /// Returns `true` if the register was handled.
     pub fn write32(&mut self, addr: u32, val: u32) -> bool {
        let off = addr & 0xFFFF;
-if (0x0580..=0x05BF).contains(&off) || (0x0100..=0x013F).contains(&off) {
-    if self.dma_log.len() < 40 {
-        self.dma_log.push(format!("W 0x0330{off:04X} = {val:08X}"));
-    }
+if (0x0570..=0x057C).contains(&off) && self.dma_log.len() < 12 {
+    self.dma_log.push(format!("W 0x0330{off:04X} = {val:08X}"));
 }
         match addr & 0xFFFF {
             0x0000 => {} // Revision ID is read-only
@@ -103,8 +144,18 @@ if (0x0580..=0x05BF).contains(&off) || (0x0100..=0x013F).contains(&off) {
             0x0008 => self.mctl = val,
             0x000C => {} // SLIP / bus timeout
             0x0020 => {} // ARBORTBITS clear
-            0x0100 => self.cel_status = 0, // SPRSTRT (instant complete stub)
-            0x0110 => self.cel_next_ccb = val,
+            0x0100 => {
+                self.cel_pending = true;
+                self.cel_status = 0; 
+            }
+            0x0104 => {} // SPRSTOP
+            0x0108 => {} // SPRCNTU
+            0x010C => {} // SPRPAUS
+            0x0110 => self.sprcntl = val,
+            0x0130 => self.regctl0 = val,
+            0x0134 => self.regctl1 = val,
+            0x0138 => self.regctl2 = val,
+            0x013C => self.regctl3 = val,
             0x0200..=0x027F => {}   // Memory protection FENCE registers
             0x0540 => { 
                 self.vdl_cur = val
@@ -122,6 +173,7 @@ if (0x0580..=0x05BF).contains(&off) || (0x0100..=0x013F).contains(&off) {
             0x0578 => self.pbus_in_addr = val,
             0x0580 => self.vdl_cur = val,
             0x0584 => self.vdl_next = val,
+            0x05A4 => self.cel_next_ccb = val,
             0x0588..=0x05BF => {} // Remaining VDL / XBUS DMA regs
             _ => return false,
         }

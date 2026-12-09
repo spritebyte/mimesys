@@ -330,8 +330,8 @@ impl Clio {
         }
     }
 
-    /// Walk the 3DO Video Display List starting at `vdl_addr` (from MADAM 0x0540)
-    /// and render up to 240 lines into `self.framebuffer`.
+/// Walk the 3DO Video Display List starting at `vdl_addr` (from MADAM 0x0580)
+    /// and render up to 240 active lines into `self.framebuffer`.
     pub fn render_vdl(&mut self, dram: &[u8], vram: &[u8], vdl_addr: u32) {
         if vdl_addr == 0 {
             self.framebuffer.fill(0);
@@ -350,22 +350,26 @@ impl Clio {
         };
 
         let mut cur = vdl_addr;
-        let mut y = 0usize;
+        let mut vdl_line = 0usize;
         let mut guard = 0;
 
-        while y < FRAME_H && cur != 0 && guard < 256 {
+        while vdl_line < 16 + FRAME_H && cur != 0 && guard < 256 {
             guard += 1;
             let dma_ctrl = read_mem32(cur);
             let cur_fb = read_mem32(cur.wrapping_add(4));
             let _prev_fb = read_mem32(cur.wrapping_add(8));
             let next_raw = read_mem32(cur.wrapping_add(12));
 
-            let lines = ((dma_ctrl & 0x1FF) as usize).max(1);
-            let cmd_words = ((dma_ctrl >> 11) & 0x3F) as usize;
+            let raw_lines = (dma_ctrl & 0x1FF) as usize;
+            let lines = if raw_lines == 0 {
+                (16 + FRAME_H).saturating_sub(vdl_line)
+            } else {
+                raw_lines
+            };
+            let cmd_words = ((dma_ctrl >> 9) & 0x3F) as usize;
             let dma_en = (dma_ctrl & (1 << 21)) != 0;
-            let rel_next = (dma_ctrl & (1 << 16)) != 0;
+            let rel_next = (dma_ctrl & (1 << 18)) != 0;
 
-            // Process optional CLUT / display control words following the 4-word VDL header
             for i in 0..cmd_words {
                 let w = read_mem32(cur.wrapping_add(16 + (i as u32) * 4));
                 match w >> 24 {
@@ -387,31 +391,33 @@ impl Clio {
                 }
             }
 
-            // Render scanlines covered by this VDL entry
             for row in 0..lines {
-                if y >= FRAME_H {
+                if vdl_line >= 16 + FRAME_H {
                     break;
                 }
-                let dst_row = y * FRAME_W * 4;
-                if !dma_en || cur_fb < 0x0020_0000 {
-                    for x in 0..FRAME_W {
-                        let d = dst_row + x * 4;
-                        self.framebuffer[d..d + 4].copy_from_slice(&self.bg_color);
-                    }
-                } else {
-                    // 3DO VRAM stores pairs of scanlines interleaved (even/odd word stride)
-                    let base = (cur_fb as usize - 0x0020_0000) + row * FRAME_W * 2;
-                    for x in 0..FRAME_W {
-                        let off = (base + x * 2) & (vram.len() - 1);
-                        let px = u16::from_be_bytes([vram[off], vram[(off + 1) & (vram.len() - 1)]]);
-                        let r = self.clut_r[((px >> 10) & 0x1F) as usize];
-                        let g = self.clut_g[((px >> 5) & 0x1F) as usize];
-                        let b = self.clut_b[(px & 0x1F) as usize];
-                        let d = dst_row + x * 4;
-                        self.framebuffer[d..d + 4].copy_from_slice(&[r, g, b, 255]);
+                if vdl_line >= 16 {
+                    let y = vdl_line - 16;
+                    let dst_row = y * FRAME_W * 4;
+                    if !dma_en || cur_fb < 0x0020_0000 {
+                        for x in 0..FRAME_W {
+                            let d = dst_row + x * 4;
+                            self.framebuffer[d..d + 4].copy_from_slice(&self.bg_color);
+                        }
+                    } else {
+                        let pair_base = (cur_fb as usize - 0x0020_0000) + (row >> 1) * FRAME_W * 4;
+                        let odd_off = (row & 1) * 2;
+                        for x in 0..FRAME_W {
+                            let off = (pair_base + x * 4 + odd_off) & (vram.len() - 1);
+                            let px = u16::from_be_bytes([vram[off], vram[(off + 1) & (vram.len() - 1)]]);
+                            let r = self.clut_r[((px >> 10) & 0x1F) as usize];
+                            let g = self.clut_g[((px >> 5) & 0x1F) as usize];
+                            let b = self.clut_b[(px & 0x1F) as usize];
+                            let d = dst_row + x * 4;
+                            self.framebuffer[d..d + 4].copy_from_slice(&[r, g, b, 255]);
+                        }
                     }
                 }
-                y += 1;
+                vdl_line += 1;
             }
 
             cur = if rel_next {

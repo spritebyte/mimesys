@@ -55,6 +55,40 @@ fn a_32_bit_upload_through_gif_image_lands_where_it_should() {
     assert_eq!([px(&mut gs, 4, 2), px(&mut gs, 5, 2), px(&mut gs, 4, 3), px(&mut gs, 5, 3)], [1, 2, 3, 4]);
 }
 
+/// A DIRECT packet (VIF side) arriving while a PATH3 IMAGE packet is half way (Baldur's
+/// Gate: Dark Alliance, GIF_MODE IMT) is a packet of its own: its FINISH goes in, the image
+/// goes on where it left off, and no image data is taken for register writes
+#[test]
+fn a_direct_packet_inside_a_path3_image_keeps_both_apart() {
+    let mut gs = Gs::new();
+    gs.set_path(3);
+    gs.feed(gif_tag(4, false, None, 0, &[0xE]));
+    gs.feed(ad(BITBLTBUF, (0u64 << 32) | 1 << 48));                // DBP 0, DBW 1, PSMCT32
+    gs.feed(ad(TRXPOS, 0));
+    gs.feed(ad(TRXREG, 4 | 2 << 32));                              // 4 x 2
+    gs.feed(ad(TRXDIR, 0));
+    gs.feed(gif_tag(4, true, None, 2, &[]));                       // IMAGE, 4 quadwords
+    gs.feed(0x0000_0004_0000_0003_0000_0002_0000_0001);
+    // PATH2 cuts in: FINISH
+    gs.set_path(2);
+    gs.feed(gif_tag(1, true, None, 0, &[0xE]));
+    gs.feed(ad(FINISH, 0));
+    gs.set_path(3);
+    gs.feed(0x0000_0008_0000_0007_0000_0006_0000_0005);
+    // the image's last two quadwords: words that would read as A+D writes to FRAME_1
+    gs.feed(ad(FRAME_1, 0x1234));
+    gs.feed(ad(FRAME_1, 0x5678));
+    assert!(gs.events() & 2 != 0, "the FINISH went in");
+    assert_eq!(gs.regs[FRAME_1], 0, "image data taken for register writes");
+    let row = |gs: &mut Gs, y| [0, 1, 2, 3].map(|x| px(gs, x, y));
+    assert_eq!(row(&mut gs, 0), [1, 2, 3, 4]);
+    assert_eq!(row(&mut gs, 1), [5, 6, 7, 8]);
+    // and the next PATH3 packet starts with a tag
+    gs.feed(gif_tag(1, true, None, 0, &[0xE]));
+    gs.feed(ad(TEST_1, 0x30000));
+    assert_eq!(gs.regs[TEST_1], 0x30000);
+}
+
 /// An upload the game ends early (Silent Hill 2 / 3: 256 of a 64x64 CLUT's 1024
 /// quadwords) lands where it was meant to, even when the next upload is set up at once,
 /// and before a CLUT load that follows it
@@ -327,7 +361,7 @@ fn a_recorded_frame_replays() {
     gs.feed(ad(XYZ2, (16 * 16) | (16 * 16) << 16));
     gs.flush();
     let (state, qs) = gs.rec.take().unwrap();
-    let file = super::frame_file(&state, &qs, &gs.pregs);
+    let file = super::frame_file(&state, &qs, &gs.rec_sides, &gs.pregs);
     let mut back = super::replay(&file).expect("replays");
     back.flush();
     assert!(back.vram == gs.vram, "same VRAM");

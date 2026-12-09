@@ -153,7 +153,7 @@ struct Block {
 }
 
 /// To the translator thread: a block to translate, or start over (dropping all code)
-enum Msg { Tr { pc: u32, addr: usize, words: Box<[u64]>, epoch: u32, nf: bool, dead: Option<Vec<bool>>, foot: Box<[(u32, u64)]> }, Reset }
+enum Msg { Tr { pc: u32, addr: usize, words: Box<[u64]>, epoch: u32, nf: bool, vu0: bool, dead: Option<Vec<bool>>, foot: Box<[(u32, u64)]> }, Reset }
 /// A translation (valid while its epoch is current)
 struct Done { pc: u32, addr: usize, words: Box<[u64]>, f: usize, ns: u64, epoch: u32, nf: bool, foot: Box<[(u32, u64)]> }
 
@@ -221,6 +221,8 @@ pub struct VuJit {
     nf: bool,
     nf_gen: u64,
     pub flags_always: bool,
+    /// VU0's micro memory (4 KB): data accesses check for VU1's registers (`Vu::peer`)
+    vu0: bool,
 }
 
 unsafe impl Send for VuJit {}
@@ -278,6 +280,16 @@ unsafe extern "C" fn h_lower(c: *mut Ctx, lo: u32, f: usize, vit: u32) {
     let (vu, data, path1) = unsafe { parts(c) };
     let f: fn(&mut Vu, u32, &mut [u8], &mut Vec<u128>) = unsafe { std::mem::transmute(f) };
     vu.jit_lower(lo, f, vit, data, path1);
+}
+unsafe extern "C" fn h_peer_load(c: *mut Ctx, qa: u32) {
+    let (vu, _, _) = unsafe { parts(c) };
+    let v = vu.peer_load(qa);
+    unsafe { (*c).fm[0] = v; }
+}
+unsafe extern "C" fn h_peer_store(c: *mut Ctx, qa: u32, dest: u32) {
+    let v = unsafe { (*c).fm[0] };
+    let (vu, _, _) = unsafe { parts(c) };
+    vu.peer_store(qa, dest, v);
 }
 unsafe extern "C" fn h_qop(c: *mut Ctx, lo: u32) {
     let _rn = Rn::enter();
@@ -502,9 +514,9 @@ fn spawn() -> Option<(std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Do
         let mut t = Translator::new();
         while let Ok(m) = rx.recv() {
             match m {
-                Msg::Tr { pc, addr, words, epoch, nf, dead, foot } => {
+                Msg::Tr { pc, addr, words, epoch, nf, vu0, dead, foot } => {
                     let t0 = std::time::Instant::now();
-                    let f = t.emit(pc, &words, nf, dead) as usize;
+                    let f = t.emit(pc, &words, nf, vu0, dead) as usize;
                     let ns = t0.elapsed().as_nanos() as u64;
                     if dtx.send(Done { pc, addr, words, f, ns, epoch, nf, foot }).is_err() { break; }
                 }
@@ -517,7 +529,7 @@ fn spawn() -> Option<(std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Do
 
 impl VuJit {
     pub fn new() -> Self {
-        Self { table: Vec::new(), cold: Vec::new(), pending: Vec::new(), local: None, worker: None, epoch: 0, in_epoch: 0, sync: false, in_flight: 0, cgen: 0, quick: Vec::new(),
+        Self { table: Vec::new(), cold: Vec::new(), pending: Vec::new(), local: None, worker: None, vu0: false, epoch: 0, in_epoch: 0, sync: false, in_flight: 0, cgen: 0, quick: Vec::new(),
                translated: 0, stale: 0, runs: 0, last: None, compile_ns: 0, nf: false, nf_gen: u64::MAX, flags_always: false }
     }
 
@@ -553,6 +565,7 @@ impl VuJit {
     /// block), so a run of interpreted pairs doesn't queue a block at each one
     pub fn get(&mut self, code: &[u8], pc: u32, leader: bool, cgen: u64) -> Option<unsafe extern "C" fn(*mut Ctx)> {
         self.cgen = cgen;
+        self.vu0 = code.len() == 0x1000;
         if self.nf_gen != cgen {
             self.nf_gen = cgen;
             self.nf = !self.flags_always && nf_on() && flags_unread(code);
@@ -601,14 +614,14 @@ impl VuJit {
         if self.sync || sync_mode() {
             let t0 = std::time::Instant::now();
             let t = self.local.get_or_insert_with(Translator::new);
-            let f = t.emit(pc, &words, self.nf, dead) as usize;
+            let f = t.emit(pc, &words, self.nf, self.vu0, dead) as usize;
             let ns = t0.elapsed().as_nanos() as u64;
             self.add(Done { pc, addr, words, f, ns, epoch: self.epoch, nf: self.nf, foot }, n);
             return self.find(code, slot, pc);
         }
         if self.worker.is_none() { self.worker = spawn(); }
         let Some((tx, _)) = &self.worker else { return None };
-        if tx.send(Msg::Tr { pc, addr, words, epoch: self.epoch, nf: self.nf, dead, foot }).is_ok() { self.pending[slot] = true; self.in_flight += 1; }
+        if tx.send(Msg::Tr { pc, addr, words, epoch: self.epoch, nf: self.nf, vu0: self.vu0, dead, foot }).is_ok() { self.pending[slot] = true; self.in_flight += 1; }
         None
     }
 
@@ -696,7 +709,7 @@ impl Translator {
         Translator { module: JITModule::new(b), fctx: FunctionBuilderContext::new(), names: 0 }
     }
 
-    fn emit(&mut self, pc: u32, words: &[u64], nf: bool, dead: Option<Vec<bool>>) -> BlockFn {
+    fn emit(&mut self, pc: u32, words: &[u64], nf: bool, vu0: bool, dead: Option<Vec<bool>>) -> BlockFn {
         self.names += 1;
         let name = format!("vu{}", self.names);
         let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
@@ -722,13 +735,13 @@ impl Translator {
             let qn = b.ins().ushr_imm_u(len, 4);
             let qmask = b.ins().iadd_imm_s(qn, -1);
             let mut e = Em { b: &mut b, ptr, fl, ctx: c, vu, cc, sigs: HashMap::new(), data, qmask, o: Vu::jit_offsets(), kb: c,
-                             vwrites: Vec::new(), helper_lower: false, dead_push: false, cyc_var: None, hist_var: None, nf };
+                             vwrites: Vec::new(), helper_lower: false, dead_push: false, cyc_var: None, hist_var: None, nf, vu0 };
             if !cycle_mem() {
                 let v = e.b.declare_var(types::I64);
                 let x = e.ld(types::I64, e.o.cycle);
                 e.b.def_var(v, x);
                 e.cyc_var = Some(v);
-                let h = [0, 1, 2, 3].map(|k| {
+                let h = [0, 1, 2, 3, 4].map(|k| {
                     let hv = e.b.declare_var(types::I32);
                     let x = e.ld(types::I32, e.o.vi_hist + 4 * k);
                     e.b.def_var(hv, x);
@@ -783,7 +796,7 @@ struct Em<'a, 'b> {
     ctx: Value,
     vu: Value,
     cc: cranelift_codegen::isa::CallConv,
-    sigs: HashMap<(usize, bool), ir::SigRef>,
+    sigs: HashMap<(Vec<types::Type>, bool), ir::SigRef>,
     data: Value,
     qmask: Value,
     o: super::vu::JitOffsets,
@@ -796,11 +809,13 @@ struct Em<'a, 'b> {
     dead_push: bool,
     /// dead pushes skip the sticky status bits (nothing can read status: `flags_unread`)
     nf: bool,
+    /// VU0 code: quadwords 400h-43Fh are VU1's registers (`h_peer_load` / `h_peer_store`)
+    vu0: bool,
     /// Vu::cycle, kept in a variable through the block: stored before helper calls and
     /// exits, reloaded after calls (`VU_JIT_CYCLE_MEM=1`: always in memory)
     cyc_var: Option<Variable>,
-    /// Vu::vi_hist[0..4] the same way (`VU_JIT_CYCLE_MEM=1`: in memory)
-    hist_var: Option<[Variable; 4]>,
+    /// Vu::vi_hist[0..5] the same way (`VU_JIT_CYCLE_MEM=1`: in memory)
+    hist_var: Option<[Variable; 5]>,
 }
 
 /// Vector constants, loaded where used (shared values would stay live across the block
@@ -843,7 +858,8 @@ impl Em<'_, '_> {
     /// Call a helper taking the context and `args` (32-bit, or pointer-sized when `wide`
     /// is set for the second), returning a u32 when `ret`
     fn call(&mut self, f: usize, args: &[Value], ret: bool) -> Option<Value> {
-        let key = (args.len(), ret);
+        // (keyed by the argument types: h_upper passes a pointer where others pass an i32)
+        let key = (args.iter().map(|v| self.b.func.dfg.value_type(*v)).collect::<Vec<_>>(), ret);
         let sig = match self.sigs.get(&key) {
             Some(&s) => s,
             None => {
@@ -877,14 +893,14 @@ impl Em<'_, '_> {
     fn cyc_out(&mut self) {
         if let Some(v) = self.cyc_var { let x = self.b.use_var(v); self.st(x, self.o.cycle); }
         if let Some(h) = self.hist_var {
-            for k in 0..4 { let x = self.b.use_var(h[k]); self.st(x, self.o.vi_hist + 4 * k); }
+            for k in 0..5 { let x = self.b.use_var(h[k]); self.st(x, self.o.vi_hist + 4 * k); }
         }
     }
     /// The cycle and VI history back from memory (a helper may have changed them)
     fn cyc_in(&mut self) {
         if let Some(v) = self.cyc_var { let x = self.ld(types::I64, self.o.cycle); self.b.def_var(v, x); }
         if let Some(h) = self.hist_var {
-            for k in 0..4 { let x = self.ld(types::I32, self.o.vi_hist + 4 * k); self.b.def_var(h[k], x); }
+            for k in 0..5 { let x = self.ld(types::I32, self.o.vi_hist + 4 * k); self.b.def_var(h[k], x); }
         }
     }
     fn hist(&mut self, k: usize) -> Value {
@@ -930,7 +946,7 @@ impl Em<'_, '_> {
                 let (lo, hi) = (words[k - 1] as u32, (words[k - 1] >> 32) as u32);
                 if hi & (1 << 31) != 0 || !is_cond_branch(lo) { continue; }
                 let imm11 = ((lo as i32) << 21 >> 21) as u32;
-                let t = start.wrapping_add(8 * k as u32).wrapping_add(imm11.wrapping_mul(8));
+                let t = start.wrapping_add(8 * k as u32).wrapping_add(imm11.wrapping_mul(8)) & self.pcm();
                 if let Some(ti) = (0..n).find(|&i| start.wrapping_add(8 * i as u32) == t) {
                     jumps.insert(k, ti);
                     labels.entry(ti).or_insert_with(|| self.b.create_block());
@@ -971,7 +987,7 @@ impl Em<'_, '_> {
             } else { None };
             take_next = lower && is_branch(lo);
             self.kb = self.b.ins().load(self.ptr, self.fl, self.ctx, std::mem::offset_of!(Ctx, ktab) as i32);
-            let v = self.c32(a.wrapping_add(8));
+            let v = self.c32(a.wrapping_add(8) & self.pcm());
             self.st(v, o.pc);
             // stalls: the fields this pair reads that an FMAC / lower write hasn't finished.
             // Results land 4 cycles after their pair and the cycle moves on at least one a
@@ -1728,6 +1744,17 @@ impl Em<'_, '_> {
         let sg = self.b.ins().sshr_imm_u(x, 31);
         self.b.ins().bitselect(sg, neg, mag)
     }
+    /// MAX / MINI's order (`vu::minmax`): sign-magnitude on the raw bits, denormals kept
+    fn mm_key(&mut self, x: Value) -> Value {
+        if super::vu::mm_daz() { return self.key(x); }
+        let mm = self.sp32(0x7FFF_FFFF);
+        let mag = self.b.ins().band(x, mm);
+        let neg = self.b.ins().ineg(mag);
+        let sg = self.b.ins().sshr_imm_u(x, 31);
+        self.b.ins().bitselect(sg, neg, mag)
+    }
+    /// micro memory's address bits (`Vu::pc_mask`)
+    fn pcm(&self) -> u32 { if self.vu0 { 0xFFF } else { 0x3FFF } }
     fn minmax(&mut self, op: u32, max: bool, src: u8) -> Up {
         let o = self.o;
         let ft = (op >> 16 & 31) as usize;
@@ -1737,7 +1764,7 @@ impl Em<'_, '_> {
             I => { let x = self.ld(types::I32, o.i); self.b.ins().splat(types::I32X4, x) }
             _ => self.ldv(o.vf + ft * 16),
         };
-        let (ka, kb) = (self.key(s), self.key(b));
+        let (ka, kb) = (self.mm_key(s), self.mm_key(b));
         let pick_a = self.b.ins().icmp(if max { IntCC::SignedGreaterThanOrEqual } else { IntCC::SignedLessThanOrEqual }, ka, kb);
         let res = self.b.ins().bitselect(pick_a, s, b);
         Up::Fm { res, acc: false, fd: (op >> 6 & 31) as usize, dest: op >> 21 & 15 }
@@ -1900,12 +1927,56 @@ impl Em<'_, '_> {
         self.b.ins().iadd(self.data, a)
     }
     fn dload(&mut self, qa: Value) -> Value {
+        if !self.vu0 { return self.dload_mem(qa); }
+        // VU0: 400h-43Fh are VU1's registers (cold helper; its result in Ctx::fm[0])
+        let peer = self.b.create_block();
+        let mem = self.b.create_block();
+        let join = self.b.create_block();
+        self.b.append_block_param(join, types::I32X4);
+        let bit = self.b.ins().band_imm_u(qa, 0x400);
+        self.b.ins().brif(bit, peer, &[], mem, &[]);
+        self.b.set_cold_block(peer);
+        self.b.switch_to_block(peer);
+        self.b.seal_block(peer);
+        self.call(h_peer_load as *const () as usize, &[qa], false);
+        let v = self.b.ins().load(types::I32X4, vfl(), self.ctx, std::mem::offset_of!(Ctx, fm) as i32);
+        self.b.ins().jump(join, &[v.into()]);
+        self.b.switch_to_block(mem);
+        self.b.seal_block(mem);
+        let v = self.dload_mem(qa);
+        self.b.ins().jump(join, &[v.into()]);
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+        self.b.block_params(join)[0]
+    }
+    fn dload_mem(&mut self, qa: Value) -> Value {
         let p = self.daddr(qa);
         self.b.ins().load(types::I32X4, vfl(), p, 0)
     }
     fn dstore(&mut self, qa: Value, dest: u32, v: Value) {
         if dest == 0 { return; }
         self.kick_check();
+        if !self.vu0 { return self.dstore_mem(qa, dest, v); }
+        let peer = self.b.create_block();
+        let mem = self.b.create_block();
+        let join = self.b.create_block();
+        let bit = self.b.ins().band_imm_u(qa, 0x400);
+        self.b.ins().brif(bit, peer, &[], mem, &[]);
+        self.b.set_cold_block(peer);
+        self.b.switch_to_block(peer);
+        self.b.seal_block(peer);
+        self.b.ins().store(vfl(), v, self.ctx, std::mem::offset_of!(Ctx, fm) as i32);
+        let d = self.c32(dest);
+        self.call(h_peer_store as *const () as usize, &[qa, d], false);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(mem);
+        self.b.seal_block(mem);
+        self.dstore_mem(qa, dest, v);
+        self.b.ins().jump(join, &[]);
+        self.b.switch_to_block(join);
+        self.b.seal_block(join);
+    }
+    fn dstore_mem(&mut self, qa: Value, dest: u32, v: Value) {
         let p = self.daddr(qa);
         if dest == 15 { self.b.ins().store(vfl(), v, p, 0); return; }
         let cur = self.b.ins().load(types::I32X4, vfl(), p, 0);
@@ -1914,10 +1985,10 @@ impl Em<'_, '_> {
         self.b.ins().store(vfl(), n, p, 0);
     }
 
-    /// vi_hist: (h3, h2, h1) = (h2, h1, h0)
+    /// vi_hist: (h4, h3, h2, h1) = (h3, h2, h1, h0)
     fn hist_shift(&mut self) {
-        let o = self.o;
-        let _ = o;
+        let h3 = self.hist(3);
+        self.set_hist(4, h3);
         let h2 = self.hist(2);
         self.set_hist(3, h2);
         let h1 = self.hist(1);
@@ -1949,7 +2020,8 @@ impl Em<'_, '_> {
         let fs = (op >> 11 & 31) as usize;
         let imm11 = ((op as i32) << 21 >> 21) as u32;
         let fsf = (op >> 21 & 3) as usize;
-        let pc = a.wrapping_add(8);                     // self.pc while the lower half runs
+        let pcm = self.pcm();
+        let pc = a.wrapping_add(8) & pcm;               // self.pc while the lower half runs
         self.hist_shift();
         let vt = super::vu::lower_vi_target(op);
         let before = if vt != 0 { Some(self.vi(vt)) } else { None };
@@ -1960,8 +2032,13 @@ impl Em<'_, '_> {
             0x04 => {
                 let b = self.vi(is);
                 let q = self.b.ins().iadd_imm_s(b, imm11 as i32 as i64);
-                let p = self.daddr(q);
-                let v = self.b.ins().load(types::I32, vfl(), p, (first * 4) as i32);
+                let v = if self.vu0 {
+                    let x = self.dload(q);
+                    self.b.ins().extractlane(x, first as u8)
+                } else {
+                    let p = self.daddr(q);
+                    self.b.ins().load(types::I32, vfl(), p, (first * 4) as i32)
+                };
                 self.set_vi(it, v);
             }
             0x05 => {
@@ -2021,17 +2098,18 @@ impl Em<'_, '_> {
                 let v = if key == 0x08 { self.b.ins().iadd_imm_s(b, imm as i64) } else { self.b.ins().iadd_imm_s(b, -(imm as i64)) };
                 self.set_vi(it, v);
             }
-            0x20 => { let t = self.c32(pc.wrapping_add(imm11.wrapping_mul(8))); self.st(t, o.branch); }
+            0x20 => { let t = self.c32(pc.wrapping_add(imm11.wrapping_mul(8)) & pcm); self.st(t, o.branch); }
             0x21 => {
-                let l = self.c32(pc.wrapping_add(8) / 8);
+                let l = self.c32((pc.wrapping_add(8) & pcm) / 8);
                 self.set_vi(it, l);
-                let t = self.c32(pc.wrapping_add(imm11.wrapping_mul(8)));
+                let t = self.c32(pc.wrapping_add(imm11.wrapping_mul(8)) & pcm);
                 self.st(t, o.branch);
             }
             0x24 | 0x25 => {
                 let v = self.vi(is);
                 let t = self.b.ins().ishl_imm_u(v, 3);
-                if key == 0x25 { let l = self.c32(pc.wrapping_add(8) / 8); self.set_vi(it, l); }
+                let t = self.b.ins().band_imm_u(t, pcm as i64);
+                if key == 0x25 { let l = self.c32((pc.wrapping_add(8) & pcm) / 8); self.set_vi(it, l); }
                 self.st(t, o.branch);
             }
             0x28 | 0x29 | 0x2C..=0x2F => {
@@ -2071,7 +2149,7 @@ impl Em<'_, '_> {
                         self.b.ins().icmp_imm_s(cc, x, 0)
                     }
                 };
-                let t = self.c32(pc.wrapping_add(imm11.wrapping_mul(8)));
+                let t = self.c32(pc.wrapping_add(imm11.wrapping_mul(8)) & pcm);
                 let none = self.c32(NONE);
                 let v = self.b.ins().select(cond, t, none);
                 self.st(v, o.branch);
@@ -2470,4 +2548,164 @@ mod tests {
             }
         }
     }
+    /// VU0 micro mode reaches VU1's registers at qw 400h+ (Arc the Lad sets VU1 vf30 this
+    /// way), in the interpreter and translated code alike
+    #[test]
+    fn vu0_reaches_vu1_registers() {
+        let prog: [(u32, u32); 6] = [
+            (1 << 25 | 0xF << 21 | 1 << 16 | 3 << 11 | 0x1E, 0x2FF),   // SQ.xyzw vf3, 1Eh(vi1)  → VU1 vf30
+            (0xF << 21 | 2 << 16 | 1 << 11 | 0x05, 0x2FF),             // LQ.xyzw vf2, 05h(vi1)  ← VU1 vf5
+            (4 << 25 | 8 << 21 | 2 << 16 | 1 << 11 | 0x23, 0x2FF),     // ILW.x vi2, 23h(vi1)    ← VU1 vi3
+            (5 << 25 | 8 << 21 | 4 << 16 | 1 << 11 | 0x27, 0x2FF),     // ISW.x vi4, 27h(vi1)    → VU1 vi7
+            (0x8000_033C, 0x2FF | 1 << 30),
+            (0x8000_033C, 0x2FF),
+        ];
+        let mut code = vec![0u8; 4096];
+        for (k, (lo, hi)) in prog.iter().enumerate() {
+            code[8 * k..8 * k + 4].copy_from_slice(&lo.to_le_bytes());
+            code[8 * k + 4..8 * k + 8].copy_from_slice(&hi.to_le_bytes());
+        }
+        let fresh = || {
+            let mut one = Box::new(Vu::new(true));
+            one.vf[5] = [5, 6, 7, 8];
+            one.vi[3] = 0x123;
+            let mut zero = Vu::new(false);
+            zero.vi[1] = 0x400;
+            zero.vi[4] = 0x77;
+            zero.vf[3] = [0x3F80_0000, 2, 3, 4];
+            (zero, one)
+        };
+        let check = |zero: &Vu, one: &Vu, what: &str| {
+            assert_eq!(one.vf[30], [0x3F80_0000, 2, 3, 4], "{what}: VU1 vf30");
+            assert_eq!(zero.vf[2], [5, 6, 7, 8], "{what}: VU0 vf2");
+            assert_eq!(zero.vi[2], 0x123, "{what}: VU0 vi2");
+            assert_eq!(one.vi[7], 0x77, "{what}: VU1 vi7");
+        };
+        // interpreter
+        let (mut a, mut a1) = fresh();
+        let (mut da, mut pa) = (vec![0u8; 4096], Vec::new());
+        a.peer = crate::ps2::vu::Peer { vu: std::ptr::addr_of_mut!(*a1) as usize, mt: 0 };
+        a.start(0);
+        let mut steps = 0;
+        while a.running && steps < 50 { a.step(&code, &mut da, &mut pa); steps += 1; }
+        a.peer = Default::default();
+        check(&a, &a1, "interpreter");
+        assert!(da.iter().all(|&b| b == 0), "interpreter: VU0 memory untouched");
+        // translated
+        let (mut b, mut b1) = fresh();
+        let (mut db, mut pb) = (vec![0u8; 4096], Vec::new());
+        b.peer = crate::ps2::vu::Peer { vu: std::ptr::addr_of_mut!(*b1) as usize, mt: 0 };
+        let mut j = VuJit::new_sync();
+        assert!(j.get(&code, 0, true, 0).is_none());
+        b.start(0);
+        b.jit_prepare();
+        let mut guard = 0;
+        while b.running && guard < 50 {
+            match j.get(&code, b.pc, true, 0) {
+                Some(f) => { let mut ctx = Ctx::new(&mut b, &mut db, &mut pb); unsafe { call_block(f, &mut ctx) } }
+                None => { b.step(&code, &mut db, &mut pb); b.jit_prepare(); }
+            }
+            guard += 1;
+        }
+        assert!(j.runs > 0);
+        b.jit_land();
+        b.peer = Default::default();
+        check(&b, &b1, "JIT");
+        assert!(db.iter().all(|&x| x == 0), "JIT: VU0 memory untouched");
+    }
+
+    /// MAXi vf0, I keeps a denormal I's bits (Iron Man builds GIF tags with LOI 1 / 6 / Eh
+    /// and MAXi), in the interpreter and translated code alike
+    #[test]
+    fn max_keeps_denormal_bits() {
+        let maxi = |dest: u32, fd: u32| dest << 21 | 0 << 11 | fd << 6 | 0x1D;    // MAXi.dest vfd, vf0, I
+        let loi = 0x8000_033Cu32;                                            // (lower: NOP; I bit on upper)
+        let prog: [(u32, u32); 7] = [
+            (6, 1 << 31 | 0x2FF),                                            // LOI 6
+            (1, 1 << 31 | maxi(0x2, 30)),                                    // MAXi.z vf30 = 6; LOI 1
+            (0x8000_0000, 1 << 31 | maxi(0x8, 31)),                          // MAXi.x vf31 = 1; LOI -0 + 0 (8000_0000)
+            (loi, maxi(0x4, 31)),                                            // MAXi.y vf31 = max(0, -0) = vf0.y (0)
+            (loi, 0x2FF | 1 << 30),
+            (loi, 0x2FF), (loi, 0x2FF),
+        ];
+        let mut code = vec![0u8; 16 * 1024];
+        for (k, (lo, hi)) in prog.iter().enumerate() {
+            code[8 * k..8 * k + 4].copy_from_slice(&lo.to_le_bytes());
+            code[8 * k + 4..8 * k + 8].copy_from_slice(&hi.to_le_bytes());
+        }
+        let check = |v: &Vu, what: &str| {
+            assert_eq!(v.vf[30][2], 6, "{what}: MAXi.z vf30 = I (6)");
+            assert_eq!(v.vf[31][0], 1, "{what}: MAXi.x vf31 = I (1)");
+            assert_eq!(v.vf[31][1], 0, "{what}: max(+0, -0) keeps vf0's +0");
+        };
+        let (mut a, mut da, mut pa) = (Vu::new(true), vec![0u8; 16 * 1024], Vec::new());
+        a.start(0);
+        let mut n = 0;
+        while a.running && n < 50 { a.step(&code, &mut da, &mut pa); n += 1; }
+        a.jit_land();
+        check(&a, "interpreter");
+        let (mut b, mut db, mut pb) = (Vu::new(true), vec![0u8; 16 * 1024], Vec::new());
+        let mut j = VuJit::new_sync();
+        assert!(j.get(&code, 0, true, 0).is_none());
+        b.start(0);
+        b.jit_prepare();
+        let mut guard = 0;
+        while b.running && guard < 50 {
+            match j.get(&code, b.pc, true, 0) {
+                Some(f) => { let mut ctx = Ctx::new(&mut b, &mut db, &mut pb); unsafe { call_block(f, &mut ctx) } }
+                None => { b.step(&code, &mut db, &mut pb); b.jit_prepare(); }
+            }
+            guard += 1;
+        }
+        assert!(j.runs > 0);
+        b.jit_land();
+        check(&b, "JIT");
+    }
+
+    /// Baldur's Gate's clear loop: IADDIU vi3, vi2, 251; SQI x3; IBNE vi3, vi2; SQI (delay
+    /// slot). Interpreter and translated code end it at the same vi2
+    #[test]
+    fn sqi_loop_ends_alike() {
+        let nop = 0x8000_033Cu32;
+        let sqi = |fs: u32| 0x40 << 25 | 0xF << 21 | 2 << 16 | fs << 11 | (0x35 >> 2) << 6 | 0x3C | (0x35 & 3);
+        let ibne = |off: i32| 0x29 << 25 | 3 << 16 | 2 << 11 | (off as u32 & 0x7FF);
+        let prog: Vec<(u32, u32)> = vec![
+            (0x08 << 25 | 2 << 16 | 0 << 11, 0x2FF),                 // IADDIU vi2, vi0, 0
+            (0x08 << 25 | 3 << 16 | 2 << 11 | 251, 0x2FF),          // IADDIU vi3, vi2, 251
+            (sqi(1), 0x2FF), (sqi(2), 0x2FF), (sqi(3), 0x2FF),      // 2..4
+            (ibne(-4), 0x2FF),                                      // 5: IBNE vi3, vi2, 2
+            (sqi(4), 0x2FF),                                        // delay slot
+            (nop, 0x2FF | 1 << 30), (nop, 0x2FF),
+        ];
+        let mut code = vec![0u8; 16 * 1024];
+        for (k, (lo, hi)) in prog.iter().enumerate() {
+            code[8 * k..8 * k + 4].copy_from_slice(&lo.to_le_bytes());
+            code[8 * k + 4..8 * k + 8].copy_from_slice(&hi.to_le_bytes());
+        }
+        let (mut a, mut da, mut pa) = (Vu::new(true), vec![0u8; 16 * 1024], Vec::new());
+        a.start(0);
+        let mut n = 0;
+        while a.running && n < 5_000 {
+            a.step(&code, &mut da, &mut pa); n += 1;
+        }
+        let (mut b, mut db, mut pb) = (Vu::new(true), vec![0u8; 16 * 1024], Vec::new());
+        let mut j = VuJit::new_sync();
+        assert!(j.get(&code, 0, true, 0).is_none());
+        b.start(0);
+        b.jit_prepare();
+        let mut guard = 0;
+        while b.running && guard < 5_000 {
+            match j.get(&code, b.pc, true, 0) {
+                Some(f) => { let mut ctx = Ctx::new(&mut b, &mut db, &mut pb); unsafe { call_block(f, &mut ctx) } }
+                None => { b.step(&code, &mut db, &mut pb); b.jit_prepare(); }
+            }
+            guard += 1;
+        }
+        assert!(!a.running && !b.running, "the loop ran away (interpreter vi2 {:X}, JIT vi2 {:X})", a.vi[2], b.vi[2]);
+        assert_eq!(a.vi[2], b.vi[2], "interpreter / JIT end the loop at different vi2");
+        // the last check reads vi2 from before the four SQIs back (FB) at vi2 = FF; the
+        // delay slot's SQI makes it 100
+        assert_eq!(a.vi[2], 0x100);
+    }
+
 }

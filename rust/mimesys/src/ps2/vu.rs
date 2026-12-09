@@ -121,6 +121,10 @@ pub struct Vu {
     /// debugging: copy the VU and its data memory as program number `snap_at` starts
     #[serde(skip)]
     pub snap_at: u64,
+    /// VU0 only: VU1's registers, which VU0 micro programs reach at quadwords 400h-43Fh
+    /// (set by `Hw::run_vu0` around a program; 0: none)
+    #[serde(skip)]
+    pub peer: Peer,
     #[serde(skip)]
     pub snap: Option<(Box<Vu>, Vec<u8>, Vec<u8>)>,
     /// VU1: VIF1's TOP / ITOP, read by XTOP / XITOP
@@ -139,7 +143,7 @@ pub struct Vu {
     dec: Vec<Dec>,
     /// the last four pairs' VI writes (register, value before, a flag read)
     #[serde(skip)]
-    pub(crate) vi_hist: [u32; 4],
+    pub(crate) vi_hist: [u32; 5],
     #[serde(skip)]
     br_stalled: bool,
     #[serde(skip)]
@@ -283,7 +287,7 @@ impl Vu {
             vu1, vf, vi: [0; 16], acc: [0; 4], q: 0, p: 0, i: 0, r: 0, status: 0, mac: 0, clip: 0,
             pc: 0, tpc: 0, running: false, cycle: 0, vf_ready: [[0; 4]; 32], acc_ready: 0, vf_ready_old: [0; 32], acc_ready_old: 0,
             flags: FlagQ::default(), q_pend: None, p_pend: None, branch: NO_BRANCH, ending: 0,
-            snap_at: 0, snap: None, host_ns: 0, reads: Vec::new(), dec: Vec::new(), vi_hist: [0; 4], br_stalled: false, start_pc: 0, kick: None, top: 0, itop: 0, programs: 0, kicks: 0, illegal: 0, total_cycles: 0, next_due: 0, qp_due: 0, code_gen: 0, jit_cycles: 0, interp_cycles: 0, kick_on: false, up_pend: None, jit: JitCell(None),
+            snap_at: 0, peer: Peer::default(), snap: None, host_ns: 0, reads: Vec::new(), dec: Vec::new(), vi_hist: [0; 5], br_stalled: false, start_pc: 0, kick: None, top: 0, itop: 0, programs: 0, kicks: 0, illegal: 0, total_cycles: 0, next_due: 0, qp_due: 0, code_gen: 0, jit_cycles: 0, interp_cycles: 0, kick_on: false, up_pend: None, jit: JitCell(None),
         }
     }
 
@@ -336,7 +340,7 @@ impl Vu {
         self.land_q();
         self.land_p();
         self.vf_ready = [[0; 4]; 32];
-        self.vi_hist = [0; 4];
+        self.vi_hist = [0; 5];
         self.acc_ready = 0;
         self.cycle = 0;
     }
@@ -375,6 +379,7 @@ impl Vu {
 
     /// Start a micro program at `addr` (bytes)
     pub fn start(&mut self, addr: u32) {
+        let addr = addr & self.pc_mask();
         self.start_pc = addr;
         self.pc = addr;
         self.running = true;
@@ -491,7 +496,7 @@ impl Vu {
         let hi = u32::from_le_bytes(code[a + 4..a + 8].try_into().unwrap());
         // a branch in the pair before: this pair is its delay slot
         let delay = std::mem::replace(&mut self.branch, NO_BRANCH);
-        self.pc = self.pc.wrapping_add(8);
+        self.pc = self.pc.wrapping_add(8) & self.pc_mask();
 
         // stalls: VF sources an FMAC is still writing
         // (per field, as PCSX2 does; vf0 never stalls; ACC chains don't stall)
@@ -534,7 +539,7 @@ impl Vu {
 
         let up = (d.up)(self, hi);
         let h = &mut self.vi_hist;
-        (h[3], h[2], h[1]) = (h[2], h[1], h[0]);
+        (h[4], h[3], h[2], h[1]) = (h[3], h[2], h[1], h[0]);
         if hi & (1 << 31) != 0 {
             self.i = lo;                                     // I bit: the lower word is I
             self.vi_hist[0] = 0;
@@ -614,7 +619,7 @@ impl Vu {
         self.land_q();
         self.land_p();
         let h = &mut self.vi_hist;
-        (h[3], h[2], h[1]) = (h[2], h[1], h[0]);
+        (h[4], h[3], h[2], h[1]) = (h[3], h[2], h[1], h[0]);
         let r = (vit & 0xFF) as usize;
         let before = self.vi[r];
         f(self, lo, data, path1);
@@ -745,23 +750,23 @@ impl Vu {
         match key {
             0x00 => {                                                     // LQ
                 let a = vi(self, is).wrapping_add(imm11);
-                let v = self.load(data, a & qmask);
+                let v = self.lq(data, a, qmask);
                 self.write_vf(ft, dest, v);
             }
             0x01 => {                                                     // SQ
                 let a = vi(self, it).wrapping_add(imm11);
                 let v = self.vf[fs];
-                self.store(data, a & qmask, dest, v);
+                self.sq(data, a, qmask, dest, v);
             }
             0x04 => {                                                     // ILW
                 let a = vi(self, is).wrapping_add(imm11);
-                let v = self.load(data, a & qmask);
+                let v = self.lq(data, a, qmask);
                 self.set_vi(it, v[first_field(dest)]);
             }
             0x05 => {                                                     // ISW
                 let a = vi(self, is).wrapping_add(imm11);
                 let v = vi(self, it);
-                self.store(data, a & qmask, dest, [v; 4]);
+                self.sq(data, a, qmask, dest, [v; 4]);
             }
             0x08 => { let v = vi(self, is).wrapping_add(imm15(op)); self.set_vi(it, v); }   // IADDIU
             0x09 => { let v = vi(self, is).wrapping_sub(imm15(op)); self.set_vi(it, v); }   // ISUBIU
@@ -778,11 +783,11 @@ impl Vu {
             0x1B => { let v = self.mac | vi(self, is); self.set_vi(it, v); }               // FMOR
             0x1C => { let c = self.clip_now(); self.set_vi(it, c & 0xFFF); }               // FCGET
             0x20 => self.jump_rel(imm11),                                                  // B
-            0x21 => { let l = self.pc.wrapping_add(8) / 8; self.set_vi(it, l); self.jump_rel(imm11); } // BAL
-            0x24 => self.branch = vi(self, is) * 8,                                  // JR
+            0x21 => { let l = (self.pc.wrapping_add(8) & self.pc_mask()) / 8; self.set_vi(it, l); self.jump_rel(imm11); } // BAL
+            0x24 => self.branch = vi(self, is) * 8 & self.pc_mask(),                 // JR
             0x25 => {                                                                      // JALR
-                let t = vi(self, is) * 8;
-                let l = self.pc.wrapping_add(8) / 8;
+                let t = vi(self, is) * 8 & self.pc_mask();
+                let l = (self.pc.wrapping_add(8) & self.pc_mask()) / 8;
                 self.set_vi(it, l);
                 self.branch = t;
             }
@@ -821,22 +826,22 @@ impl Vu {
                     0x30 => self.write_vf(ft, dest, s),                                     // MOVE
                     0x31 => self.write_vf(ft, dest, [s[1], s[2], s[3], s[0]]),              // MR32
                     0x34 => {                                                               // LQI
-                        let v = self.load(data, vi(self, is) & qmask);
+                        let v = self.lq(data, vi(self, is), qmask);
                         self.write_vf(ft, dest, v);
                         if is != 0 { self.vi[is] = self.vi[is].wrapping_add(1); }
                     }
                     0x35 => {                                                               // SQI
-                        self.store(data, vi(self, it) & qmask, dest, s);
+                        self.sq(data, vi(self, it), qmask, dest, s);
                         if it != 0 { self.vi[it] = self.vi[it].wrapping_add(1); }
                     }
                     0x36 => {                                                               // LQD
                         if is != 0 { self.vi[is] = self.vi[is].wrapping_sub(1); }
-                        let v = self.load(data, vi(self, is) & qmask);
+                        let v = self.lq(data, vi(self, is), qmask);
                         self.write_vf(ft, dest, v);
                     }
                     0x37 => {                                                               // SQD
                         if it != 0 { self.vi[it] = self.vi[it].wrapping_sub(1); }
-                        self.store(data, vi(self, it) & qmask, dest, s);
+                        self.sq(data, vi(self, it), qmask, dest, s);
                     }
                     0x38..=0x3A => self.qop(op),                                           // DIV SQRT RSQRT
                     0x3B => {                                                               // WAITQ
@@ -846,10 +851,10 @@ impl Vu {
                     0x3C => self.set_vi(it, s[fsf] & 0xFFFF),                                // MTIR
                     0x3D => { let v = self.vi[is] as i16 as i32 as u32; self.write_vf(ft, dest, [v; 4]); } // MFIR
                     0x3E => {                                                               // ILWR
-                        let v = self.load(data, vi(self, is) & qmask);
+                        let v = self.lq(data, vi(self, is), qmask);
                         self.set_vi(it, v[first_field(dest)]);
                     }
-                    0x3F => { let v = vi(self, it); self.store(data, vi(self, is) & qmask, dest, [v; 4]); } // ISWR
+                    0x3F => { let v = vi(self, it); self.sq(data, vi(self, is), qmask, dest, [v; 4]); } // ISWR
                     0x40 => {                                                               // RNEXT
                         let r = self.r;
                         let x = (r >> 4 & 1) ^ (r >> 22 & 1);
@@ -950,9 +955,14 @@ impl Vu {
     fn land_all_clip(&mut self) { self.flags.drop_clips(); }
 
     fn jump_rel(&mut self, imm: u32) {
-        // relative to the instruction after the branch
-        self.branch = self.pc.wrapping_add(imm.wrapping_mul(8));
+        // relative to the instruction after the branch, wrapping inside micro memory
+        self.branch = self.pc.wrapping_add(imm.wrapping_mul(8)) & self.pc_mask();
     }
+
+    /// Micro memory's address bits: the PC, branch targets and BAL / JALR links wrap inside
+    /// it (Baldur's Gate: Dark Alliance branches back over address 0; the PC went to
+    /// FFFFxxxx and BAL's link came out wrong)
+    pub(crate) fn pc_mask(&self) -> u32 { if self.vu1 { 0x3FFF } else { 0xFFF } }
 
     /// A VI register as a branch sees it. Branches read VI a stage early (PCSX2's
     /// analyzeBranchVI): when the pair just before wrote it (not a flag read), the branch
@@ -961,10 +971,13 @@ impl Vu {
     /// PCSX2). PS2_VU_BRANCH_VI=0: off
     fn bvi(&self, r: usize) -> u16 {
         if r == 0 || !branch_vi_on() || self.br_stalled { return self.vi[r]; }
-        let h0 = self.vi_hist[0];
+        // runs inside the branch's own pair, after its shift: [1..5] are the four pairs
+        // before it, newest first ([0] is a copy of [1]); patch 0431: [1..4] lost the
+        // fourth (Baldur's Gate's SQI clear loop compared vi2 - 3 and never ended)
+        let h0 = self.vi_hist[1];
         if !(h0 >> 31 != 0 && (h0 >> 16 & 15) as usize == r && h0 >> 24 & 1 == 0) { return self.vi[r]; }
         let mut v = self.vi[r];
-        for (k, &h) in self.vi_hist.iter().enumerate() {
+        for (k, &h) in self.vi_hist[1..].iter().enumerate() {
             if h >> 31 != 0 && (h >> 16 & 15) as usize == r {
                 if h >> 24 & 1 != 0 && k > 0 { break; }
                 v = h as u16;
@@ -991,6 +1004,68 @@ impl Vu {
         }
     }
 
+    /// A quadword load / store at `a` (VI units): VU0's 400h-43Fh are VU1's registers
+    #[inline(always)]
+    fn lq(&mut self, data: &[u8], a: u32, qmask: u32) -> [u32; 4] {
+        if !self.vu1 && a & 0x400 != 0 && self.peer.vu != 0 { return self.peer_load(a); }
+        self.load(data, a & qmask)
+    }
+    #[inline(always)]
+    fn sq(&mut self, data: &mut [u8], a: u32, qmask: u32, dest: u32, v: [u32; 4]) {
+        if !self.vu1 && a & 0x400 != 0 && self.peer.vu != 0 { return self.peer_store(a, dest, v); }
+        self.store(data, a & qmask, dest, v)
+    }
+
+    /// VU1 (finished running, on its own thread too)
+    fn peer_vu(&mut self) -> &mut Vu {
+        PEER_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if self.peer.mt != 0 {
+            // SAFETY: Hw::run_vu0 set these from fields of Hw other than VU0's, alive
+            // for the program's run
+            let mt = unsafe { &mut *(self.peer.mt as *mut Option<Box<super::mtvu::Mtvu>>) };
+            if let Some(m) = mt.as_deref_mut() { if !m.idle { m.wait_for(super::mtvu::W_OTHER); } }
+        }
+        unsafe { &mut *(self.peer.vu as *mut Vu) }
+    }
+
+    /// VU1's register `a & 3Fh` as VU0 reads it: VF00-VF31, then VI00-VI15 and the control
+    /// registers in CTC2 order (status 16, MAC 17, clip 18, R 20, I 21, Q 22, P 23, TPC 26)
+    #[cold]
+    pub(crate) fn peer_load(&mut self, a: u32) -> [u32; 4] {
+        let p = self.peer_vu();
+        let r = (a & 0x3F) as usize;
+        if r < 32 { return p.vf[r]; }
+        let v = match r - 32 {
+            k @ 0..=15 => p.vi[k] as u32,
+            16 => p.status & 0xFFF, 17 => p.mac, 18 => p.clip, 20 => p.r, 21 => p.i, 22 => p.q, 23 => p.p,
+            26 => p.tpc / 8,
+            _ => 0,
+        };
+        [v, 0, 0, 0]
+    }
+    #[cold]
+    pub(crate) fn peer_store(&mut self, a: u32, dest: u32, v: [u32; 4]) {
+        let p = self.peer_vu();
+        let r = (a & 0x3F) as usize;
+        if r < 32 {
+            if r == 0 { return; }
+            for k in 0..4 { if dest & (8 >> k) != 0 { p.vf[r][k] = v[k]; } }
+            return;
+        }
+        if dest & 8 == 0 { return; }                  // (registers live in the x field)
+        match r - 32 {
+            0 => {}
+            k @ 1..=15 => p.vi[k] = v[0] as u16,
+            16 => p.status = (p.status & !0xFC0) | (v[0] & 0xFC0),
+            17 => p.mac = v[0] & 0xFFFF,
+            18 => p.clip = v[0] & 0xFF_FFFF,
+            20 => p.r = v[0] & 0x7F_FFFF,
+            21 => p.i = v[0],
+            22 => p.q = v[0],
+            _ => {}
+        }
+    }
+
     fn load(&self, data: &[u8], qa: u32) -> [u32; 4] {
         let a = qa as usize * 16;
         std::array::from_fn(|k| u32::from_le_bytes(data[a + 4 * k..a + 4 * k + 4].try_into().unwrap()))
@@ -1010,6 +1085,12 @@ impl Vu {
             self.pump_kick(data, path1, u64::MAX);
         }
         let qmask = (data.len() / 16 - 1) as u32;
+        // debugging: VU_KICK_LOG=1 prints each XGKICK (program, pc, address, output so far)
+        static KL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *KL.get_or_init(|| std::env::var_os("VU_KICK_LOG").is_some()) {
+            let tag = u128::from_le_bytes(data[(qa & qmask) as usize * 16..(qa & qmask) as usize * 16 + 16].try_into().unwrap());
+            println!("XGKICK prog {} (start {:04X}) pc {:04X} qa {:03X} out {} cycle {} tag {:032X}", self.programs, self.start_pc, self.pc, qa & qmask, path1.len(), self.cycle, tag);
+        }
         self.kick = Some(Kick { addr: qa & qmask, left: None, eop: false, at: self.cycle + 1, tags: 0 });
     }
 
@@ -1060,12 +1141,28 @@ pub enum Dst { Vf(usize, u32), Acc(u32) }
 #[derive(Clone, Copy)]
 enum Arith { Add, Sub, Mul, Madd, Msub }
 
-/// MAX / MINI compare the values (PS2 floats compare like sign-magnitude integers)
+/// MAX / MINI compare the bits as sign-magnitude integers: denormals are not zero here
+/// (Iron Man builds GIF tags with LOI 1 / 6 / Eh and MAXi vf0, I). `PS2_VU_MM_DAZ=1`: the
+/// old compare with denormals as 0
 fn minmax(a: [u32; 4], b: [u32; 4], max: bool) -> [u32; 4] {
+    if mm_daz() {
+        return std::array::from_fn(|k| {
+            let (x, y) = (to_f64(a[k]), to_f64(b[k]));
+            if (x > y) == max { a[k] } else if x == y { a[k] } else { b[k] }
+        });
+    }
     std::array::from_fn(|k| {
-        let (x, y) = (to_f64(a[k]), to_f64(b[k]));
-        if (x > y) == max { a[k] } else if x == y { a[k] } else { b[k] }
+        let (x, y) = (mm_key(a[k]), mm_key(b[k]));
+        if (x > y) == max || x == y { a[k] } else { b[k] }
     })
+}
+
+/// MAX / MINI's order: sign-magnitude, -0 = +0
+pub(crate) fn mm_key(x: u32) -> i32 { let m = (x & 0x7FFF_FFFF) as i32; if x >> 31 != 0 { -m } else { m } }
+
+pub(crate) fn mm_daz() -> bool {
+    static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *D.get_or_init(|| std::env::var("PS2_VU_MM_DAZ").is_ok_and(|v| v != "0"))
 }
 
 fn first_field(dest: u32) -> usize { (0..4).find(|k| dest & (8 >> k) != 0).unwrap_or(0) }
@@ -1553,3 +1650,11 @@ fn lower_reads(op: u32) -> [(usize, u32); 2] {
     }
 }
 
+
+
+/// VU0's accesses to VU1's registers (report line)
+pub(crate) static PEER_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `Vu::peer`: pointers (as usize: Vu stays Send) to VU1 and Hw's VU1 thread handle
+#[derive(Clone, Copy, Default)]
+pub struct Peer { pub vu: usize, pub mt: usize }

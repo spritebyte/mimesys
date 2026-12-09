@@ -11,6 +11,36 @@
 use serde::{Deserialize, Serialize};
 
 use super::hw::Sif;
+
+/// Debugging (with PS2_DMA_WATCH): who last wrote each IOP RAM word: kind << 56 | value
+/// (1 CDVD DMA: lba, 2 IOP store: pc, 3 SIF1 DMA: EE-side count). Lets a watched SIF0
+/// write name where its IOP data came from
+fn iop_wr() -> &'static [std::sync::atomic::AtomicU64] {
+    static T: std::sync::OnceLock<Box<[std::sync::atomic::AtomicU64]>> = std::sync::OnceLock::new();
+    T.get_or_init(|| (0..0x8_0000).map(|_| std::sync::atomic::AtomicU64::new(0)).collect())
+}
+pub fn iop_wr_on() -> bool { !super::dmac::dma_watch().is_empty() }
+pub fn iop_wr_note(a: u32, n: u32, kind: u64, v: u32) {
+    if !iop_wr_on() { return; }
+    let t = iop_wr();
+    let mut w = a & 0x1F_FFFC;
+    while w < (a & 0x1F_FFFF) + n.max(1) {
+        t[(w >> 2) as usize & 0x7_FFFF].store(kind << 56 | v as u64, std::sync::atomic::Ordering::Relaxed);
+        w += 4;
+    }
+}
+pub fn iop_wr_desc(a: u32) -> String {
+    let t = iop_wr()[(a >> 2) as usize & 0x7_FFFF].load(std::sync::atomic::Ordering::Relaxed);
+    let v = t as u32;
+    match t >> 56 {
+        1 => format!("CDVD lba {v}"),
+        2 => format!("IOP store pc {v:08X}"),
+        3 => "SIF1 DMA".to_string(),
+        _ => "nobody seen".to_string(),
+    }
+}
+/// The CDVD sector `cdvd_put` is writing (for `iop_wr_note`)
+pub static CDVD_LBA: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 use super::sio2::Sio2;
 use super::spu2::Spu2;
 
@@ -278,6 +308,7 @@ impl IopDma {
     /// share; the channel ends when the count runs out (or at once for `last`: the TOC)
     pub fn cdvd_put(&mut self, ram: &mut [u8], data: &[u8], last: bool) {
         let c = &mut self.ch[CDVD];
+        iop_wr_note(c.madr & 0x1F_FFFF, data.len() as u32, 1, CDVD_LBA.load(std::sync::atomic::Ordering::Relaxed));
         for &b in data {
             ram[(c.madr & 0x1F_FFFF) as usize] = b;
             c.madr = (c.madr + 1) & 0xFF_FFFF;
@@ -325,6 +356,7 @@ impl IopDma {
             while c.words > 0 {
                 let o = (c.madr & 0x1F_FFFC) as usize;
                 sif.fifo0.push_back(u32::from_le_bytes(ram[o..o + 4].try_into().unwrap()));
+                if iop_wr_on() { sif.fifo0_src.push_back(o as u32); }
                 c.madr = (c.madr + 4) & 0xFF_FFFF;
                 c.words -= 1;
             }
@@ -346,6 +378,7 @@ impl IopDma {
                 for k in 2..6 {
                     let a = (t + 4 * k) & 0x1F_FFFC;
                     sif.fifo0.push_back(u32::from_le_bytes(ram[a..a + 4].try_into().unwrap()));
+                    if iop_wr_on() { sif.fifo0_src.push_back(u32::MAX); }
                 }
                 c.tadr = (c.tadr + 16) & 0xFF_FFFF;
             } else {
@@ -361,6 +394,7 @@ impl IopDma {
                 let Some(v) = sif.fifo1.pop_front() else { return };
                 let o = (c.madr & 0x1F_FFFC) as usize;
                 ram[o..o + 4].copy_from_slice(&v.to_le_bytes());
+                iop_wr_note(o as u32, 4, 3, 0);
                 c.madr = (c.madr + 4) & 0xFF_FFFF;
                 c.words -= 1;
                 if c.words == 0 {

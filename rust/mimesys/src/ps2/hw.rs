@@ -59,6 +59,9 @@ pub struct Sif {
     /// SIF0: IOP -> EE; SIF1: EE -> IOP
     pub fifo0: VecDeque<u32>,
     pub fifo1: VecDeque<u32>,
+    /// debugging (PS2_DMA_WATCH): the IOP address of each fifo0 word (MAX: a tag word)
+    #[serde(skip)]
+    pub fifo0_src: VecDeque<u32>,
     /// debugging: SIF commands / RPCs seen (bind sid, call sid + function, replies)
     #[serde(skip)]
     pub rpc: RpcLog,
@@ -896,7 +899,7 @@ impl EeBus for EeView<'_> {
             0x10..=0x1F => match op & 0x3F {
                 0x38 => h.run_vu0((op >> 6 & 0x7FFF) * 8),   // VCALLMS
                 0x39 => { let a = h.cmsar0 * 8; h.run_vu0(a); } // VCALLMSR
-                _ => h.vu0.macro_op(op, &mut h.vu0_data),
+                _ => h.vu0_macro(op),
             },
             _ => {}
         }
@@ -976,6 +979,7 @@ impl Hw {
             let mut src = vec![u32::MAX; gs.len()];
             for (i, a) in srcs { if i < src.len() { src[i] = a; } }
             super::gs::set_feed_path(2);
+            self.gs.set_path(2);
             for (q, a) in gs.into_iter().zip(src) {
                 super::gs::set_feed_src(a);
                 self.gs.feed(q);
@@ -1004,10 +1008,26 @@ impl Hw {
         self.to_gs(gs);
     }
 
+    /// VU0 reaches VU1's registers at quadwords 400h+ (micro programs and macro VLQI /
+    /// VSQI / VILWR / VISWR alike; Arc the Lad: Twilight of the Spirits sets VU1's vf30 with
+    /// macro VSQI); VU1 is waited for only if one is touched
+    fn vu0_peer(&mut self) -> super::vu::Peer {
+        super::vu::Peer { vu: std::ptr::addr_of_mut!(self.vu1) as usize, mt: std::ptr::addr_of_mut!(self.mt) as usize }
+    }
+
     pub fn run_vu0(&mut self, addr: u32) {
         let mut none = Vec::new();
+        self.vu0.peer = self.vu0_peer();
         self.vu0.start(addr);
         self.vu0.run(&self.vu0_code, &mut self.vu0_data, &mut none);
+        self.vu0.peer = super::vu::Peer::default();
+    }
+
+    /// One COP2 macro instruction (not VCALLMS / VCALLMSR)
+    pub fn vu0_macro(&mut self, op: u32) {
+        self.vu0.peer = self.vu0_peer();
+        self.vu0.macro_op(op, &mut self.vu0_data);
+        self.vu0.peer = super::vu::Peer::default();
     }
 
     /// VU1 on its own thread for this (not while recording or debugging VIF1 / VU1);
@@ -1081,6 +1101,7 @@ impl Hw {
         let t = std::time::Instant::now();
         'feed: while let Some((path, q)) = mt.ready.pop_front() {
             super::gs::set_feed_path(path);
+            gs.set_path(path);
             for (i, &v) in q.iter().enumerate() {
                 gs.feed(v);
                 any = true;
@@ -1142,6 +1163,7 @@ impl Hw {
             return;
         }
         super::gs::set_feed_path(path);
+        self.gs.set_path(path);
         for v in q { self.gs.feed(v); }
         self.update_gs_irq();
     }
@@ -1149,6 +1171,7 @@ impl Hw {
     fn to_gs(&mut self, qs: Vec<u128>) {
         if qs.is_empty() { return; }
         super::gs::set_feed_path(2);
+        self.gs.set_path(2);
         for q in qs { self.gs.feed(q); }
         self.update_gs_irq();
     }
@@ -1181,6 +1204,7 @@ impl IopView<'_> {
         match pa {
             0x0000_0000..=0x007F_FFFF => {
                 if iop_watch_hit(pa) { iop_watch_note(pa, v & mask); }
+                if super::iop_dma::iop_wr_on() { super::iop_dma::iop_wr_note(pa & 0x1F_FFFF, 4, 2, crate::common::cpu::r3000::IOP_PC.load(std::sync::atomic::Ordering::Relaxed)); }
                 wr32m(&mut h.iop_ram, pa as usize & (IOP_RAM_SIZE - 1), v, mask)
             }
             0x1D00_0000..=0x1D00_00FF => h.sif_iop_write(pa, v),
@@ -1231,12 +1255,20 @@ impl R3000Bus for IopView<'_> {
     }
     fn read32(&mut self, pa: u32) -> u32 { self.rd32(pa) }
     fn write8(&mut self, pa: u32, v: u8) {
-        if pa < 0x80_0000 { if iop_watch_hit(pa) { iop_watch_note(pa, v as u32); } self.0.iop_ram[pa as usize & (IOP_RAM_SIZE - 1)] = v; return; }
+        if pa < 0x80_0000 {
+            if iop_watch_hit(pa) { iop_watch_note(pa, v as u32); }
+            if super::iop_dma::iop_wr_on() { super::iop_dma::iop_wr_note(pa & 0x1F_FFFF, 1, 2, crate::common::cpu::r3000::IOP_PC.load(std::sync::atomic::Ordering::Relaxed)); }
+            self.0.iop_ram[pa as usize & (IOP_RAM_SIZE - 1)] = v; return;
+        }
         let sh = 8 * (pa & 3);
         self.wr32(pa & !3, (v as u32) << sh, 0xFF << sh);
     }
     fn write16(&mut self, pa: u32, v: u16) {
-        if pa < 0x80_0000 { if iop_watch_hit(pa) { iop_watch_note(pa, v as u32); } let o = pa as usize & (IOP_RAM_SIZE - 1); self.0.iop_ram[o..o + 2].copy_from_slice(&v.to_le_bytes()); return; }
+        if pa < 0x80_0000 {
+            if iop_watch_hit(pa) { iop_watch_note(pa, v as u32); }
+            if super::iop_dma::iop_wr_on() { super::iop_dma::iop_wr_note(pa & 0x1F_FFFF, 2, 2, crate::common::cpu::r3000::IOP_PC.load(std::sync::atomic::Ordering::Relaxed)); }
+            let o = pa as usize & (IOP_RAM_SIZE - 1); self.0.iop_ram[o..o + 2].copy_from_slice(&v.to_le_bytes()); return;
+        }
         let sh = 8 * (pa & 2);
         self.wr32(pa & !3, (v as u32) << sh, 0xFFFF << sh);
     }
