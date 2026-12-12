@@ -129,7 +129,33 @@ impl Drop for Rn {
 
 type BlockFn = unsafe extern "C" fn(*mut Ctx);
 
-const MAX_PAIRS: usize = 32;
+/// The longest block (`VU_JIT_PAIRS=n`). 64 since 0451: with the VI history known when
+/// translating and no pointers spanning helper calls, longer superblocks spill less
+/// than they used to (32 before)
+const MAX_PAIRS: usize = 64;
+/// VI history entries known when translating (a pair with no VI write: 0) stay
+/// constants instead of live variables; helpers other than `h_lower` / `h_bvi` don't
+/// store or reload the history (`VU_JIT_HIST_KNOWN=0`: all five live, stored and
+/// reloaded around every helper call)
+fn hist_known_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VU_JIT_HIST_KNOWN").map_or(true, |v| v != "0"))
+}
+
+/// The context, VU and data memory pointers are variables reloaded after every helper
+/// call (the context from a stack slot), so nothing long-lived spans a call and the
+/// hot path can keep them in caller-saved registers; the constants table and the data
+/// memory mask are constants (`VU_JIT_RELOAD=0`: values live through the block)
+fn reload_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VU_JIT_RELOAD").map_or(true, |v| v != "0"))
+}
+
+fn const_hoist() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VU_JIT_CONST_HOIST").is_ok_and(|v| v != "0"))
+}
+
 fn max_pairs() -> usize { std::env::var("VU_JIT_PAIRS").ok().and_then(|v| v.parse().ok()).unwrap_or(MAX_PAIRS) }
 /// Starts before a block is translated
 const HOT: u32 = 2;
@@ -392,6 +418,13 @@ fn dead_local() -> bool {
 /// way on another push comes before anything that reads the flags, up to 3 pairs after
 /// it. JR / JALR, an E bit, or a long way (48 pairs) count as reading. Also the pairs
 /// read (address, word): the answer holds while they're unchanged
+/// 0451 fix: a push in a B / BAL delay slot is dead only if it is on the way through
+/// too (`VU_JIT_DEAD_SLOT_ONLY=1`: only the branch's way, as before)
+fn dead_slot_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VU_JIT_DEAD_SLOT_ONLY").is_ok_and(|v| v != "0"))
+}
+
 fn dead_pushes_global(code: &[u8], start: u32, words: &[u64]) -> (Vec<bool>, Vec<(u32, u64)>) {
     let n = words.len();
     let mut dead = vec![false; n];
@@ -466,7 +499,10 @@ fn dead_pushes_global(code: &[u8], start: u32, words: &[u64]) -> (Vec<bool>, Vec
                 let imm11 = ((plo as i32) << 21 >> 21) as u32;
                 let t = a.wrapping_add(imm11.wrapping_mul(8));
                 let taken = walk(t, None, &mut budget, &at, &mut foot, &push, &touch);
-                taken && (matches!(plo >> 25, 0x20 | 0x21) || walk(a.wrapping_add(8), None, &mut budget, &at, &mut foot, &push, &touch))
+                // (after B / BAL too: the pair also runs on its own when something jumps
+                // to it, e.g. B to its own delay slot; then the next pair follows)
+                taken && ((matches!(plo >> 25, 0x20 | 0x21) && dead_slot_only())
+                    || walk(a.wrapping_add(8), None, &mut budget, &at, &mut foot, &push, &touch))
             }
         } else {
             walk(a.wrapping_add(8), None, &mut budget, &at, &mut foot, &push, &touch)
@@ -734,8 +770,17 @@ impl Translator {
             let len = b.ins().ireduce(types::I32, len);
             let qn = b.ins().ushr_imm_u(len, 4);
             let qmask = b.ins().iadd_imm_s(qn, -1);
-            let mut e = Em { b: &mut b, ptr, fl, ctx: c, vu, cc, sigs: HashMap::new(), data, qmask, o: Vu::jit_offsets(), kb: c,
-                             vwrites: Vec::new(), helper_lower: false, dead_push: false, cyc_var: None, hist_var: None, nf, vu0 };
+            let (ctx_v, vu_v, data_v) = (b.declare_var(ptr), b.declare_var(ptr), b.declare_var(ptr));
+            b.def_var(ctx_v, c);
+            b.def_var(vu_v, vu);
+            b.def_var(data_v, data);
+            let slot = reload_on().then(|| {
+                let s = b.create_sized_stack_slot(ir::StackSlotData::new(ir::StackSlotKind::ExplicitSlot, 8, 3));
+                b.ins().stack_store(ptr, c, s, 0);
+                s
+            });
+            let mut e = Em { b: &mut b, ptr, fl, ctx_v, vu_v, data_v, slot, cc, sigs: HashMap::new(), qmask, o: Vu::jit_offsets(), kb: c,
+                             vwrites: Vec::new(), helper_lower: false, dead_push: false, cyc_var: None, hist_var: None, hk: [None; 5], nf, vu0 };
             if !cycle_mem() {
                 let v = e.b.declare_var(types::I64);
                 let x = e.ld(types::I64, e.o.cycle);
@@ -793,11 +838,14 @@ struct Em<'a, 'b> {
     b: &'a mut FunctionBuilder<'b>,
     ptr: ir::Type,
     fl: MemFlagsData,
-    ctx: Value,
-    vu: Value,
+    /// the context, VU and data memory pointers (variables: see `reload_on`)
+    ctx_v: Variable,
+    vu_v: Variable,
+    data_v: Variable,
+    /// the context pointer's stack slot (`reload_on`)
+    slot: Option<ir::StackSlot>,
     cc: cranelift_codegen::isa::CallConv,
     sigs: HashMap<(Vec<types::Type>, bool), ir::SigRef>,
-    data: Value,
     qmask: Value,
     o: super::vu::JitOffsets,
     kb: Value,
@@ -816,6 +864,8 @@ struct Em<'a, 'b> {
     cyc_var: Option<Variable>,
     /// Vu::vi_hist[0..5] the same way (`VU_JIT_CYCLE_MEM=1`: in memory)
     hist_var: Option<[Variable; 5]>,
+    /// vi_hist entries known when translating (`hist_known_on`); None: in `hist_var`
+    hk: [Option<u32>; 5],
 }
 
 /// Vector constants, loaded where used (shared values would stay live across the block
@@ -854,6 +904,20 @@ fn vfl() -> MemFlagsData { MemFlagsData::new().with_notrap() }
 
 impl Em<'_, '_> {
     fn c32(&mut self, v: u32) -> Value { self.b.ins().iconst(types::I32, v as i32 as i64) }
+    fn cx(&mut self) -> Value { self.b.use_var(self.ctx_v) }
+    fn vup(&mut self) -> Value { self.b.use_var(self.vu_v) }
+    fn dat(&mut self) -> Value { self.b.use_var(self.data_v) }
+    /// After a call: the pointers again (`reload_on`)
+    fn reload(&mut self) {
+        if let Some(s) = self.slot {
+            let c = self.b.ins().stack_load(self.ptr, self.ptr, s, 0);
+            self.b.def_var(self.ctx_v, c);
+            let v = self.b.ins().load(self.ptr, self.fl, c, std::mem::offset_of!(Ctx, vu) as i32);
+            self.b.def_var(self.vu_v, v);
+            let d = self.b.ins().load(self.ptr, self.fl, c, std::mem::offset_of!(Ctx, data) as i32);
+            self.b.def_var(self.data_v, d);
+        }
+    }
 
     /// Call a helper taking the context and `args` (32-bit, or pointer-sized when `wide`
     /// is set for the second), returning a u32 when `ret`
@@ -873,12 +937,17 @@ impl Em<'_, '_> {
             }
         };
         let fv = self.b.ins().iconst(self.ptr, f as i64);
-        let mut all = vec![self.ctx];
+        let mut all = vec![self.cx()];
         all.extend_from_slice(args);
-        self.cyc_out();
+        // (only h_lower changes the VI history and only it and h_bvi read it; the entries
+        // not known when translating go through memory anyway, so they don't span the call)
+        let lower = f == h_lower as *const () as usize;
+        let hist = !hist_known_on() || lower || f == h_bvi as *const () as usize;
+        self.cyc_out_with(hist);
         let call = self.b.ins().call_indirect(sig, fv, &all);
         let r = if ret { Some(self.b.inst_results(call)[0]) } else { None };
-        self.cyc_in();
+        self.reload();
+        self.cyc_in_with(!hist_known_on() || lower);
         r
     }
 
@@ -889,25 +958,46 @@ impl Em<'_, '_> {
     fn set_cyc(&mut self, x: Value) {
         match self.cyc_var { Some(v) => self.b.def_var(v, x), None => self.st(x, self.o.cycle) }
     }
-    /// The variables' cycle and VI history to memory (before a call or an exit)
-    fn cyc_out(&mut self) {
+    /// The variables' cycle and VI history to memory (before an exit)
+    fn cyc_out(&mut self) { self.cyc_out_with(true); }
+    /// The cycle (and the VI history when `hist`) to memory
+    fn cyc_out_with(&mut self, hist: bool) {
         if let Some(v) = self.cyc_var { let x = self.b.use_var(v); self.st(x, self.o.cycle); }
-        if let Some(h) = self.hist_var {
-            for k in 0..5 { let x = self.b.use_var(h[k]); self.st(x, self.o.vi_hist + 4 * k); }
+        if self.hist_var.is_some() {
+            for k in 0..5 {
+                if hist || self.hk[k].is_none() { let x = self.hist(k); self.st(x, self.o.vi_hist + 4 * k); }
+            }
         }
     }
-    /// The cycle and VI history back from memory (a helper may have changed them)
-    fn cyc_in(&mut self) {
+    /// The cycle (and the VI history when `hist`) back from memory (a helper may have
+    /// changed them)
+    fn cyc_in_with(&mut self, hist: bool) {
         if let Some(v) = self.cyc_var { let x = self.ld(types::I64, self.o.cycle); self.b.def_var(v, x); }
         if let Some(h) = self.hist_var {
-            for k in 0..5 { let x = self.ld(types::I32, self.o.vi_hist + 4 * k); self.b.def_var(h[k], x); }
+            for k in 0..5 {
+                if hist || self.hk[k].is_none() { let x = self.ld(types::I32, self.o.vi_hist + 4 * k); self.b.def_var(h[k], x); }
+            }
+            if hist { self.hk = [None; 5]; }
         }
     }
     fn hist(&mut self, k: usize) -> Value {
+        if let Some(c) = self.hk[k] { return self.c32(c); }
         match self.hist_var { Some(h) => self.b.use_var(h[k]), None => self.ld(types::I32, self.o.vi_hist + 4 * k) }
     }
     fn set_hist(&mut self, k: usize, x: Value) {
+        self.hk[k] = None;
         match self.hist_var { Some(h) => self.b.def_var(h[k], x), None => self.st(x, self.o.vi_hist + 4 * k) }
+    }
+    /// A history entry known when translating
+    fn set_hist_c(&mut self, k: usize, c: u32) {
+        if self.hist_var.is_some() && hist_known_on() { self.hk[k] = Some(c); } else { let x = self.c32(c); self.set_hist(k, x); }
+    }
+    /// Known history entries into their variables (before a jump to a loop head, where
+    /// paths with different known entries meet); they stay known on this path
+    fn hist_sync(&mut self) {
+        if let Some(h) = self.hist_var {
+            for k in 0..5 { if let Some(c) = self.hk[k] { let x = self.c32(c); self.b.def_var(h[k], x); } }
+        }
     }
     /// Pump a running PATH1 transfer up to the cycle
     fn kick_check(&mut self) {
@@ -925,8 +1015,8 @@ impl Em<'_, '_> {
 
     /// Debugging (VU_JIT_PROF): the part of the pair the next instructions belong to
     fn cat(&mut self, c: u32) { if prof_path().is_some() { self.b.set_srcloc(ir::SourceLoc::new(c)); } }
-    fn ld(&mut self, ty: ir::Type, off: usize) -> Value { self.b.ins().load(ty, self.fl, self.vu, off as i32) }
-    fn st(&mut self, v: Value, off: usize) { self.b.ins().store(self.fl, v, self.vu, off as i32); }
+    fn ld(&mut self, ty: ir::Type, off: usize) -> Value { let p = self.vup(); self.b.ins().load(ty, self.fl, p, off as i32) }
+    fn st(&mut self, v: Value, off: usize) { let p = self.vup(); self.b.ins().store(self.fl, v, p, off as i32); }
 
     fn pairs(&mut self, start: u32, words: &[u64], dead: Option<Vec<bool>>) {
         let o = Vu::jit_offsets();
@@ -968,8 +1058,10 @@ impl Em<'_, '_> {
         }
         for (i, &w) in words.iter().enumerate() {
             if let Some(&l) = labels.get(&i) {
+                self.hist_sync();
                 self.b.ins().jump(l, &[]);
                 self.b.switch_to_block(l);
+                self.hk = [None; 5];
                 since_target = Some(i);
             }
             self.vwrites.clear();
@@ -986,7 +1078,10 @@ impl Em<'_, '_> {
                 Some(t)
             } else { None };
             take_next = lower && is_branch(lo);
-            self.kb = self.b.ins().load(self.ptr, self.fl, self.ctx, std::mem::offset_of!(Ctx, ktab) as i32);
+            self.kb = if reload_on() { self.b.ins().iconst(self.ptr, KT.0.as_ptr() as i64) } else {
+                let c = self.cx();
+                self.b.ins().load(self.ptr, self.fl, c, std::mem::offset_of!(Ctx, ktab) as i32)
+            };
             let v = self.c32(a.wrapping_add(8) & self.pcm());
             self.st(v, o.pc);
             // stalls: the fields this pair reads that an FMAC / lower write hasn't finished.
@@ -1069,8 +1164,7 @@ impl Em<'_, '_> {
                 let v = self.c32(lo);
                 self.st(v, o.i);
                 self.hist_shift();
-                let z = self.c32(0);
-                self.set_hist(0, z);
+                self.set_hist_c(0, 0);
             }
             self.helper_lower = lower && !(inline_on() && self.lower_inline(lo, a));
             if self.helper_lower {
@@ -1108,7 +1202,8 @@ impl Em<'_, '_> {
                         // (no E bit in the branch's pair or here: nothing to count down)
                         if ti <= i {
                             let cyc = e.cyc();
-                            let lim = e.b.ins().load(types::I64, e.fl, e.ctx, std::mem::offset_of!(Ctx, limit) as i32);
+                            let c = e.cx();
+                            let lim = e.b.ins().load(types::I64, e.fl, c, std::mem::offset_of!(Ctx, limit) as i32);
                             let over = e.b.ins().icmp(IntCC::UnsignedGreaterThan, cyc, lim);
                             let (out, go) = (e.b.create_block(), e.b.create_block());
                             e.b.ins().brif(over, out, &[], go, &[]);
@@ -1116,6 +1211,7 @@ impl Em<'_, '_> {
                             e.ret();
                             e.b.switch_to_block(go);
                         }
+                        e.hist_sync();
                         e.b.ins().jump(l, &[]);
                         let dead = e.b.create_block();
                         e.b.switch_to_block(dead);
@@ -1169,7 +1265,11 @@ impl Em<'_, '_> {
 
     fn kload(&mut self, i: usize, ty: ir::Type) -> Value {
         let kb = self.kb;
-        self.b.ins().load(ty, MemFlagsData::new().with_notrap().with_aligned().with_readonly().with_can_move(), kb, (i * 16) as i32)
+        // (not `can_move`: Cranelift would share them across the block, hoisted to its
+        // start, and they spilled; `VU_JIT_CONST_HOIST=1` allows it)
+        let fl = MemFlagsData::new().with_notrap().with_aligned().with_readonly();
+        let fl = if const_hoist() { fl.with_can_move() } else { fl };
+        self.b.ins().load(ty, fl, kb, (i * 16) as i32)
     }
     fn sp32(&mut self, v: u32) -> Value {
         let i = K32.iter().position(|&k| k == v).expect("VU JIT constant");
@@ -1197,8 +1297,8 @@ impl Em<'_, '_> {
     }
     /// lanes -1 where `dest` has the field (x = lane 0)
     fn dmask(&mut self, dest: u32) -> Value { self.kload(K32.len() + K64.len() + dest as usize, types::I32X4) }
-    fn ldv(&mut self, off: usize) -> Value { self.b.ins().load(types::I32X4, vfl(), self.vu, off as i32) }
-    fn stv(&mut self, v: Value, off: usize) { self.b.ins().store(vfl(), v, self.vu, off as i32); }
+    fn ldv(&mut self, off: usize) -> Value { let p = self.vup(); self.b.ins().load(types::I32X4, vfl(), p, off as i32) }
+    fn stv(&mut self, v: Value, off: usize) { let p = self.vup(); self.b.ins().store(vfl(), v, p, off as i32); }
 
     /// 4 PS2 floats → two f64 pairs (as `vu_simd::widen`)
     fn widen(&mut self, x: Value) -> (Value, Value) {
@@ -1567,13 +1667,15 @@ impl Em<'_, '_> {
         self.b.switch_to_block(slow);
         let off = std::mem::offset_of!(Ctx, fm) as i32;
         let fl = vfl();
-        self.b.ins().store(fl, s, self.ctx, off);
-        self.b.ins().store(fl, bv, self.ctx, off + 16);
-        if let Some(a) = av { self.b.ins().store(fl, a, self.ctx, off + 32); }
+        let c = self.cx();
+        self.b.ins().store(fl, s, c, off);
+        self.b.ins().store(fl, bv, c, off + 16);
+        if let Some(a) = av { self.b.ins().store(fl, a, c, off + 32); }
         let kv = self.c32(k as u32);
         self.call(h_fmac as *const () as usize, &[kv], false);
-        let v = self.b.ins().load(types::I32X4, fl, self.ctx, off + 48);
-        let f = self.b.ins().load(types::I32X4, fl, self.ctx, off + 64);
+        let c = self.cx();
+        let v = self.b.ins().load(types::I32X4, fl, c, off + 48);
+        let f = self.b.ins().load(types::I32X4, fl, c, off + 64);
         let uo = self.uo_bits(f);
         self.b.ins().jump(join, &[ir::BlockArg::Value(v), ir::BlockArg::Value(uo)]);
         self.b.switch_to_block(join);
@@ -1691,7 +1793,8 @@ impl Em<'_, '_> {
         let head = self.ld(types::I32, o.fl_head);
         let idx = self.b.ins().imul_imm_u(head, 24);
         let idx = self.b.ins().uextend(self.ptr, idx);
-        let ea = self.b.ins().iadd(self.vu, idx);
+        let p = self.vup();
+        let ea = self.b.ins().iadd(p, idx);
         let fl0 = self.fl;
         let base = o.flags as i32;
         // (an empty ring: the slot is stale, len decides)
@@ -1713,6 +1816,10 @@ impl Em<'_, '_> {
         let c = self.b.ins().load(types::I32, fl0, ea, base + 16);
         let old = self.ld(types::I32, o.clip);
         let old = self.b.ins().ishl_imm_u(old, 6);
+        // (an FCSET entry, CLIP_SET: replaces the flag)
+        let set = self.b.ins().band_imm_u(c, super::vu::CLIP_SET as i64);
+        let zero = self.b.ins().iconst(types::I32, 0);
+        let old = self.b.ins().select(set, zero, old);
         let n = self.b.ins().bor(old, c);
         let n = self.b.ins().band_imm_u(n, 0xFF_FFFF);
         self.st(n, o.clip);
@@ -1863,7 +1970,8 @@ impl Em<'_, '_> {
         let idx = self.b.ins().band_imm_u(idx, 15);
         let idx = self.b.ins().imul_imm_u(idx, 24);
         let idx = self.b.ins().uextend(self.ptr, idx);
-        let ea = self.b.ins().iadd(self.vu, idx);
+        let p = self.vup();
+        let ea = self.b.ins().iadd(p, idx);
         let fl0 = self.fl;
         let base = o.flags as i32;
         self.b.ins().store(fl0, at, ea, base);
@@ -1912,19 +2020,22 @@ impl Em<'_, '_> {
     fn vi(&mut self, r: usize) -> Value {
         if r == 0 { return self.c32(0); }
         let o = self.o;
-        self.b.ins().uload16(types::I32, self.fl, self.vu, (o.vi + r * 2) as i32)
+        let p = self.vup();
+        self.b.ins().uload16(types::I32, self.fl, p, (o.vi + r * 2) as i32)
     }
     fn set_vi(&mut self, r: usize, v: Value) {
         if r == 0 { return; }
         let o = self.o;
-        self.b.ins().istore16(self.fl, v, self.vu, (o.vi + r * 2) as i32);
+        let p = self.vup();
+        self.b.ins().istore16(self.fl, v, p, (o.vi + r * 2) as i32);
     }
     /// data memory address of quadword `qa` (masked)
     fn daddr(&mut self, qa: Value) -> Value {
-        let a = self.b.ins().band(qa, self.qmask);
+        let a = if reload_on() { self.b.ins().band_imm_u(qa, if self.vu0 { 0xFF } else { 0x3FF }) } else { self.b.ins().band(qa, self.qmask) };
         let a = self.b.ins().uextend(self.ptr, a);
         let a = self.b.ins().ishl_imm_u(a, 4);
-        self.b.ins().iadd(self.data, a)
+        let d = self.dat();
+        self.b.ins().iadd(d, a)
     }
     fn dload(&mut self, qa: Value) -> Value {
         if !self.vu0 { return self.dload_mem(qa); }
@@ -1939,7 +2050,8 @@ impl Em<'_, '_> {
         self.b.switch_to_block(peer);
         self.b.seal_block(peer);
         self.call(h_peer_load as *const () as usize, &[qa], false);
-        let v = self.b.ins().load(types::I32X4, vfl(), self.ctx, std::mem::offset_of!(Ctx, fm) as i32);
+        let c = self.cx();
+        let v = self.b.ins().load(types::I32X4, vfl(), c, std::mem::offset_of!(Ctx, fm) as i32);
         self.b.ins().jump(join, &[v.into()]);
         self.b.switch_to_block(mem);
         self.b.seal_block(mem);
@@ -1965,7 +2077,8 @@ impl Em<'_, '_> {
         self.b.set_cold_block(peer);
         self.b.switch_to_block(peer);
         self.b.seal_block(peer);
-        self.b.ins().store(vfl(), v, self.ctx, std::mem::offset_of!(Ctx, fm) as i32);
+        let c = self.cx();
+        self.b.ins().store(vfl(), v, c, std::mem::offset_of!(Ctx, fm) as i32);
         let d = self.c32(dest);
         self.call(h_peer_store as *const () as usize, &[qa, d], false);
         self.b.ins().jump(join, &[]);
@@ -1987,14 +2100,12 @@ impl Em<'_, '_> {
 
     /// vi_hist: (h4, h3, h2, h1) = (h3, h2, h1, h0)
     fn hist_shift(&mut self) {
-        let h3 = self.hist(3);
-        self.set_hist(4, h3);
-        let h2 = self.hist(2);
-        self.set_hist(3, h2);
-        let h1 = self.hist(1);
-        self.set_hist(2, h1);
-        let h0 = self.hist(0);
-        self.set_hist(1, h0);
+        for k in (1..5).rev() {
+            match self.hk[k - 1] {
+                Some(c) => self.set_hist_c(k, c),
+                None => { let x = self.hist(k - 1); self.set_hist(k, x); }
+            }
+        }
     }
 
     /// The common lower instructions (pair at `a`); false: not one of them
@@ -2219,17 +2330,17 @@ impl Em<'_, '_> {
             },
         }
         // the VI this pair changed, for a branch in the next pair
-        let h0 = match before {
-            None => self.c32(0),
+        match before {
+            None => self.set_hist_c(0, 0),
             Some(b) => {
                 let now = self.vi(vt);
                 let ch = self.b.ins().icmp(IntCC::NotEqual, now, b);
                 let h = self.b.ins().bor_imm_u(b, super::vu::hist(vt, 0, super::vu::vi_late(op)) as i64);
                 let z = self.c32(0);
-                self.b.ins().select(ch, h, z)
+                let h0 = self.b.ins().select(ch, h, z);
+                self.set_hist(0, h0);
             }
-        };
-        self.set_hist(0, h0);
+        }
         true
     }
 
@@ -2420,7 +2531,10 @@ impl Em<'_, '_> {
         let (then, next) = (self.b.create_block(), self.b.create_block());
         self.b.ins().brif(cond, then, &[], next, &[]);
         self.b.switch_to_block(then);
+        let hk = self.hk;
         f(self);
+        debug_assert!(hk == self.hk, "VU JIT: known VI history changed on one path only");
+        self.hk = hk;
         self.b.ins().jump(next, &[]);
         self.b.switch_to_block(next);
     }
@@ -2470,8 +2584,12 @@ mod tests {
         let dest = r.below(16);
         let (ft, fs) = (r.below(32), r.below(32));
         let sp = |n: u32| 0x40 << 25 | dest << 21 | ft << 16 | fs << 11 | (n >> 2) << 6 | 0x3C | (n & 3);
-        match r.below(18) {
+        match r.below(19) {
             0 => 0x8000_033C,
+            18 => match r.below(5) {                                                           // FCEQ / FCSET / FCAND / FCOR / FCGET
+                4 => 0x1C << 25 | (ft & 15) << 16,
+                k => (0x10 + k) << 25 | r.below(0x100_0000),
+            },
             16 => [0x14u32, 0x15, 0x16, 0x17][r.below(4) as usize] << 25 | r.below(2) << 21 | (ft & 15) << 16 | r.below(0x800), // FSEQ / FSSET / FSAND / FSOR
             17 => [0x18u32, 0x1A, 0x1B][r.below(3) as usize] << 25 | (ft & 15) << 16 | (fs & 15) << 11,                   // FMEQ / FMAND / FMOR
             1 => sp(0x30), 2 => sp(0x31), 3 => sp(0x34), 4 => sp(0x35), 5 => sp(0x36), 6 => sp(0x37),
@@ -2496,17 +2614,32 @@ mod tests {
 
     /// Random straight-line programs: translated code ends exactly as the interpreter
     #[test]
-    fn jit_matches_the_interpreter() {
-        let mut r = Rng(0x2545_F491);
+    fn jit_matches_the_interpreter() { random_programs(0x2545_F491, false); }
+
+    /// The same with forward branches (all kinds, any VI, often right after the VI was
+    /// written): side exits, jumps inside a block, the branch's VI history
+    #[test]
+    fn jit_matches_the_interpreter_with_branches() { random_programs(0x1234_5679, true); }
+
+    fn random_programs(seed: u32, branches: bool) {
+        let mut r = Rng(seed);
         let progs: usize = std::env::var("VU_JIT_PROGS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
         for prog in 0..progs {
             let mut code = vec![0u8; 16 * 1024];
             let n = 8 + r.below(40) as usize;
+            let mut after_branch = false;
             for k in 0..n + 2 {
                 let (mut lo, mut hi) = (lower(&mut r), upper(&mut r));
                 if k >= n { lo = 0x8000_033C; hi = 0x2FF; }
                 if k == n { hi |= 1 << 30; }
                 if k < n && r.below(12) == 0 { hi |= 1 << 31; lo = r.float(); }      // I bit
+                else if branches && k + 1 < n && !after_branch && r.below(5) == 0 {
+                    // B / IBEQ / IBNE / IBLTZ / IBGTZ / IBLEZ / IBGEZ to a later pair (0: the delay slot)
+                    let op = [0x20u32, 0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F][r.below(7) as usize];
+                    let off = r.below((n - k - 1).min(8) as u32);
+                    lo = op << 25 | r.below(16) << 16 | r.below(16) << 11 | off;
+                }
+                after_branch = hi & (1 << 31) == 0 && branches && k < n && (lo >> 25 == 0x20 || lo >> 25 >= 0x28 && lo >> 25 <= 0x2F);
                 code[8 * k..8 * k + 4].copy_from_slice(&lo.to_le_bytes());
                 code[8 * k + 4..8 * k + 8].copy_from_slice(&hi.to_le_bytes());
             }

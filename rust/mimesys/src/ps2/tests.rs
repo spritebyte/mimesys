@@ -40,6 +40,25 @@ fn boot_bios() {
     println!("{frames} frames in {secs:.1} s ({:.1} fps, {:.0}% of full speed)", frames as f64 / secs, 100.0 * frames as f64 / secs / 59.94);
 }
 
+/// NTSC interlaced: fields of 262 and 263 lines, so a Timer 0 counting HBLANKs and
+/// wrapping at 525 (Guitar Hero's movie player) is back where it was every frame; non-
+/// interlaced fields stay 262
+#[test]
+fn interlaced_ntsc_frames_have_525_lines() {
+    assert_eq!(field_lines(1, false) + field_lines(1, true), 525);
+    assert_eq!(field_lines(0, false) + field_lines(0, true), 524);
+    let mut t = super::timers::EeTimer::default();
+    t.write(0x10, 0xC3); // HBLANK, ZRET, CUE
+    t.write(0x20, 0x20D);
+    t.write(0x00, 100);
+    let mut field = false;
+    for _ in 0..1000 {
+        for _ in 0..field_lines(1, field) { t.tick(0, 1); }
+        field = !field;
+        if !field { assert_eq!(t.count, 100, "the same phase every frame"); }
+    }
+}
+
 fn qw(words: [u32; 4]) -> u128 { words.iter().rev().fold(0u128, |a, &w| a << 32 | w as u128) }
 
 fn put(ram: &mut [u8], a: usize, q: u128) { ram[a..a + 16].copy_from_slice(&q.to_le_bytes()); }
@@ -406,6 +425,34 @@ fn vu_branch_after_ilw_sees_the_loaded_value() {
     assert_eq!(vu.vi[9], 1, "IBNE read the loaded 0: no branch");
 }
 
+/// FCSET writes the clip flag with CLIP's latency, in order with the CLIPs: CLIP, CLIP,
+/// 2 pairs, FCSET 0, FCGET gets the vertex's judgement twice (Guitar Hero's clipper reads
+/// 5 planes from bits 5-9 this way; 0 meant nothing clipped, vertices behind the camera
+/// drawn as screen-filling triangles). (Translated code: `jit_matches_the_interpreter` has
+/// FC* ops)
+#[test]
+fn vu_fcset_lands_in_order_with_clip() {
+    {
+        let mut vu = super::vu::Vu::new(true);
+        let (mut code, mut data) = (vec![0u8; 0x4000], vec![0u8; 0x4000]);
+        vu.vf[1] = [fl(2.0), fl(0.0), fl(-3.0), fl(1.0)];     // x > w, z < -w: planes x+, z-
+        let clip = 0xE << 21 | 1 << 16 | 1 << 11 | 0x1FF;     // CLIPw.xyz vf1, vf1w
+        load_prog(&mut code, &[
+            (clip, LNOP),
+            (clip, LNOP),
+            (UNOP, LNOP), (UNOP, LNOP),
+            (UNOP, lo(0x11, 0)),                                // FCSET 0
+            (UNOP, lo(0x1C, 2 << 16)),                          // FCGET vi2
+            (UNOP | EBIT, LNOP),
+            (UNOP, LNOP),
+        ]);
+        let mut p1 = Vec::new();
+        vu.start(0);
+        vu.run(&code, &mut data, &mut p1);
+        assert_eq!(vu.vi[2], 0x21 << 6 | 0x21, "both CLIPs land after FCSET's 0");
+    }
+}
+
 /// MAC flags arrive 4 cycles after the FMAC; Q waits for WAITQ; I-bit immediates; XGKICK
 #[test]
 fn vu_flags_q_and_xgkick() {
@@ -541,11 +588,38 @@ fn vif1_mscal_runs_vu1_with_tops() {
     {
         let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
         for &w in &[0x0300_0010u32, 0x0200_0020, 0x1400_0000] { vif.word(w, &mut cx); }  // BASE 16, OFFSET 32, MSCAL 0
+        vif.run_later_now(&mut cx);
         assert_eq!(cx.vu.vi[1], 16);
         vif.word(0x1400_0000, &mut cx);
+        vif.run_later_now(&mut cx);
         assert_eq!(cx.vu.vi[1], 48, "second buffer");
     }
     assert_eq!(vif.mscal, 2);
+}
+
+/// VU1 runs alongside the VIF: a FLG UNPACK into the other buffer right after MSCAL lands
+/// before the program reads it (Baldur's Gate: Dark Alliance's strip programs kick a GIF
+/// packet in the TOPS buffer whose UVs the VIF unpacks after the MSCAL); anything else
+/// (here a DIRECT) runs the program first
+#[test]
+fn vif1_unpack_after_mscal_lands_before_the_program() {
+    let mut vu = super::vu::Vu::new(true);
+    let (mut code, mut data, mut gs) = (vec![0u8; 0x4000], vec![0u8; 0x4000], Vec::new());
+    load_prog(&mut code, &[
+        (UNOP, lo(0x04, 0x8 << 21 | 2 << 16 | 48)),     // ILW.x vi2, 48(vi0): TOPS buffer
+        (UNOP, LNOP), (UNOP, LNOP), (UNOP, LNOP), (UNOP, LNOP),
+        (UNOP | EBIT, LNOP), (UNOP, LNOP),
+    ]);
+    let mut vif = super::vif::Vif::new(true);
+    {
+        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
+        // STCYCL 1/1, BASE 16, OFFSET 32, MSCAL 0 (TOP 16, TOPS 48), UNPACK V4-32 FLG at 0: 1 qw
+        for &w in &[0x0100_0101u32, 0x0300_0010, 0x0200_0020, 0x1400_0000, 0x6C01_8000, 0x1234, 0, 0, 0] { vif.word(w, &mut cx); }
+        assert_eq!(cx.vu.programs, 0, "not run yet");
+        vif.word(0x5000_0001, &mut cx);                 // DIRECT 1 qw: runs it first
+        assert_eq!(cx.vu.programs, 1);
+        assert_eq!(cx.vu.vi[2], 0x1234, "the program saw the UNPACK");
+    }
 }
 
 /// The idle loops from the Sony BIOS logs are recognised; a polling loop isn't
@@ -1038,6 +1112,48 @@ fn mfifo_vif1_drains_the_ring() {
     assert_eq!(d.ch[super::dmac::SPR_FROM].madr, 0x80_0000);
 }
 
+/// The MFIFO drain waits inside a tag's data until SPR_FROM has written it (Guitar Hero
+/// sends tag and data with separate 1-qw transfers)
+#[test]
+fn mfifo_drain_waits_for_a_tags_data() {
+    use super::dmac::{Dmac, SPR_FROM, VIF1};
+    let mut d = Dmac::default();
+    let mut ram = vec![0u8; 0x200_0000];
+    let mut spr = vec![0u8; 0x4000];
+    let mut sif = super::hw::Sif::default();
+    let w = |d: &mut Dmac, a: u32, v: u32| d.write(a & 0xFFFF, v, u32::MAX);
+    w(&mut d, 0x1000_E000, 1 | 2 << 2);
+    w(&mut d, 0x1000_E050, 0x80_0000);
+    w(&mut d, 0x1000_E040, 0xFF0);                       // 256 qw
+    w(&mut d, 0x1000_9030, 0x80_0000);
+    w(&mut d, 0x1000_9000, 0x1C5);
+    let put = |spr: &mut Vec<u8>, i: usize, q: u128| spr[i * 16..i * 16 + 16].copy_from_slice(&q.to_le_bytes());
+    // stale END tag in the ring where the data will go
+    ram[0x80_0010..0x80_0020].copy_from_slice(&(0x7000_0000u128).to_le_bytes());
+    // CNT 1 qw: only the tag is written first
+    put(&mut spr, 0, 0x1000_0001 | 0x1111u128 << 64);
+    put(&mut spr, 1, 0xAAAA);
+    w(&mut d, 0x1000_D010, 0x80_0000);
+    w(&mut d, 0x1000_D080, 0);
+    w(&mut d, 0x1000_D020, 1);
+    w(&mut d, 0x1000_D000, 0x100);
+    d.step(&mut ram, &mut spr, &mut sif);
+    d.step(&mut ram, &mut spr, &mut sif);
+    assert_eq!(d.vif1_out, vec![0x1111, 0], "the tag's VIF codes, no data yet");
+    assert_eq!(d.ch[VIF1].qwc, 1);
+    assert_eq!(d.ch[VIF1].tadr, 0x80_0010, "TADR at the CNT's unread data, not past it");
+    // its data now
+    w(&mut d, 0x1000_D080, 0x10);
+    w(&mut d, 0x1000_D020, 1);
+    w(&mut d, 0x1000_D000, 0x100);
+    d.step(&mut ram, &mut spr, &mut sif);
+    d.step(&mut ram, &mut spr, &mut sif);
+    assert_eq!(d.vif1_out, vec![0x1111, 0, 0xAAAA, 0, 0, 0]);
+    assert_eq!(d.ch[VIF1].tadr, 0x80_0020);
+    assert_eq!(d.ch[SPR_FROM].madr, 0x80_0020);
+    assert!(d.ch[VIF1].chcr & 0x100 != 0, "still running, waiting for more");
+}
+
 /// SPR_FROM destination chain (CHCR MOD 1): CNT / END tags in the scratchpad, each
 /// followed by its data, ADDR = where it goes. GoW II sends Kratos's bone matrices this
 /// way (CHCR 104, QWC 0); copying nothing left them zero and Kratos invisible
@@ -1345,6 +1461,46 @@ fn vif1_ends_after_its_data() {
     assert_ne!(h.dmac.stat & 2, 0);
 }
 
+/// A VIF1 transfer waiting to end (data moved) that the EE starts again ends at once and
+/// runs the new chain (Soul Calibur II restarts VIF1 past each END tag from its GS
+/// interrupt handler; the start was dropped and the menu never drawn)
+#[test]
+fn restarting_a_vif1_transfer_that_waits_to_end_starts_the_new_chain() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let mut spr = vec![0u8; 0x4000];
+    let end = 2u128 | 7 << 28;                  // END, 2 qw of NOPs
+    h.ram[0x2000..0x2010].copy_from_slice(&end.to_le_bytes());
+    h.ram[0x2030..0x2040].copy_from_slice(&(1u128 | 7 << 28).to_le_bytes());
+    h.ee_io_write(0x1000_E000, 1, !0);
+    h.ee_io_write(0x1000_9030, 0x2000, !0);
+    h.ee_io_write(0x1000_9020, 0, !0);
+    h.ee_io_write(0x1000_9000, 0x105, !0);
+    h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    assert!(h.dmac.ending(super::dmac::VIF1));
+    // the game: TADR past the END tag's data, QWC 0, CHCR | STR
+    h.ee_io_write(0x1000_9030, 0x2030, !0);
+    h.ee_io_write(0x1000_9020, 0, !0);
+    h.ee_io_write(0x1000_9000, 0x145, !0);
+    assert_ne!(h.dmac.stat & 2, 0, "the old transfer ended");
+    assert_ne!(h.dmac.ch[super::dmac::VIF1].chcr & 0x100, 0, "the new one runs");
+    h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    assert_eq!(h.dmac.ch[super::dmac::VIF1].tadr, 0x2030, "it read the new chain's END tag");
+    assert_eq!(h.dmac.ch[super::dmac::VIF1].madr, 0x2050);
+}
+
+/// With BUSDIR set (GS -> EE), VIF1_STAT shows FDR and FQC = the GS readback quadwords
+/// waiting (up to 16) for the CPU at 1000_5000 (Soul Calibur II polls FQC before its LQs)
+#[test]
+fn vif1_stat_counts_gs_readback_data() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    for k in 0..3u128 { h.gs.readback.push_back(k); }
+    assert_eq!(h.ee_io_read(0x1000_3C00) >> 24 & 0x1F, 0, "BUSDIR not set");
+    h.gs.busdir = 1;
+    let st = h.ee_io_read(0x1000_3C00);
+    assert_eq!(st >> 24 & 0x1F, 3);
+    assert_ne!(st & 1 << 23, 0, "FDR");
+}
+
 /// EE SIF1 stops while the SIF FIFO is full (128 words) and goes on as the IOP drains it
 #[test]
 fn sif1_waits_for_room_in_the_fifo() {
@@ -1422,6 +1578,34 @@ fn vif1_dma_waits_while_the_vif_is_blocked() {
     d.vif1_blocked = false;
     d.end_tick(10_000);
     assert_eq!(d.ch[dmac::VIF1].chcr & 0x100, 0);
+}
+
+/// Driver 3's movie chain: a tag whose VIF code (TTE) has the I bit stops the channel's
+/// step there, so the VIF stalls before the channel reads the next REF's data
+#[test]
+fn vif1_dma_stops_at_a_tag_with_the_i_bit() {
+    use super::dmac::Dmac;
+    use super::hw::Sif;
+    let mut ram = vec![0u8; 0x10000];
+    let mut spr = vec![0u8; 0x4000];
+    let mut d = Dmac::default();
+    let mut sif = Sif::default();
+    // NEXT 0 qw with NOP+I as its VIF code, then REF 1 qw, then END
+    let t0 = 2u128 << 28 | (0x2010u128 << 32) | (0x8000_0000u128 << 64);
+    let t1 = 1u128 | 3 << 28 | (0x3000u128 << 32);
+    let t2 = 7u128 << 28;
+    ram[0x2000..0x2010].copy_from_slice(&t0.to_le_bytes());
+    ram[0x2010..0x2020].copy_from_slice(&t1.to_le_bytes());
+    ram[0x2020..0x2030].copy_from_slice(&t2.to_le_bytes());
+    d.write(0xE000, 1, u32::MAX);
+    d.write(0x9030, 0x2000, u32::MAX);
+    d.write(0x9020, 0, u32::MAX);
+    d.write(0x9000, 0x145, u32::MAX);             // chain, TTE, STR
+    d.step(&mut ram, &mut spr, &mut sif);
+    assert_eq!(d.vif1_out, vec![0x8000_0000, 0], "only the tag's codes");
+    d.vif1_out.clear();
+    d.step(&mut ram, &mut spr, &mut sif);
+    assert_eq!(d.vif1_out.len(), 2 + 4 + 2, "then the REF and the END");
 }
 
 /// Persona 3 FES's title: MSKPATH3 0 then FLUSHA, then the draws that use the textures
@@ -1569,6 +1753,45 @@ fn vif1_dma_fills_the_fifo_of_a_stalled_vif() {
     h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
     assert_eq!(h.dmac.vif1_out.len() as u32, 4 * room);
     assert_eq!(h.dmac.ch[super::dmac::VIF1].qwc, 20 - room);
+}
+
+/// A VIF0 chain doesn't end (D_STAT CIS0) while more than the VIF's 8-qw FIFO waits
+/// behind an I-bit stall: Hitman: Blood Money's handler (DMAC 0 + INTC VIF0) marks the chain done only
+/// when it finds the VIF not stalled; ending at once made that call come first
+#[test]
+fn vif0_dma_ends_after_the_vif_takes_its_data() {
+    use super::dmac;
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let mut spr = vec![0u8; 0x4000];
+    // CNT 12 qw: NOP with the I bit + 47 NOPs (more than the 8-qw FIFO); then END
+    let cnt = 12u128 | 1 << 28;
+    h.ram[0x2000..0x2010].copy_from_slice(&cnt.to_le_bytes());
+    h.ram[0x2010..0x2014].copy_from_slice(&0x8000_0000u32.to_le_bytes());
+    h.ram[0x20D0..0x20E0].copy_from_slice(&(7u128 << 28).to_le_bytes());
+    h.ee_io_write(0x1000_E000, 1, !0);
+    h.ee_io_write(0x1000_8030, 0x2000, !0);
+    h.ee_io_write(0x1000_8020, 0, !0);
+    h.ee_io_write(0x1000_8000, 0x105, !0);
+    // one tick's DMA part (as `Ps2System::tick`)
+    let tick = |h: &mut Hw, spr: &mut Vec<u8>| {
+        let room = h.vif0.fifo_room();
+        h.dmac.vif0_room = room.unwrap_or(u32::MAX);
+        if room.is_none() { h.dmac.vif0_hold = false; }
+        h.dmac.vif0_blocked = room == Some(0) || room.is_some() && h.dmac.vif0_hold;
+        h.dmac.end_tick(100);
+        h.dmac.step(&mut h.ram, spr, &mut h.sif);
+        let w = std::mem::take(&mut h.dmac.vif0_out);
+        h.vif_feed(false, &w);
+    };
+    tick(&mut h, &mut spr);
+    tick(&mut h, &mut spr);
+    assert!(h.vif0.stat() >> 10 & 1 == 1, "VIF0 stalled at the I bit");
+    assert_eq!(h.dmac.stat & 1, 0, "no CIS0 while the VIF holds the chain's data");
+    assert!(h.dmac.ch[dmac::VIF0].chcr & 0x100 != 0);
+    h.ee_io_write(0x1000_3810, 8, !0);   // FBRST STC
+    tick(&mut h, &mut spr);
+    assert_eq!(h.dmac.stat & 1, 1, "ends once the VIF has taken it");
+    assert_eq!(h.dmac.ch[dmac::VIF0].chcr & 0x100, 0);
 }
 
 // ---- SPU2
@@ -1723,14 +1946,14 @@ fn unpack_v2_and_v3_fill_the_rest_like_hardware() {
     let mut gs = Vec::new();
     {
         let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
-        // STCYCL 1,1; V2-32 ×2 at 0; V3-32 ×2 at 10h
-        for &w in &[0x0100_0101u32, 0x6402_0000, 1, 2, 3, 4, 0x6802_0010, 5, 6, 7, 8, 9, 10] { vif.word(w, &mut cx); }
+        // STCYCL 1,1; V2-32 ×2 at 0; V3-32 ×2 at 10h; NOP (the last row's W)
+        for &w in &[0x0100_0101u32, 0x6402_0000, 1, 2, 3, 4, 0x6802_0010, 5, 6, 7, 8, 9, 10, 0] { vif.word(w, &mut cx); }
     }
     let w = |q: usize, k: usize| u32::from_le_bytes(data[q * 16 + 4 * k..][..4].try_into().unwrap());
     assert_eq!([w(0, 0), w(0, 1), w(0, 2), w(0, 3)], [1, 2, 1, 2]);
     assert_eq!([w(1, 0), w(1, 1), w(1, 2), w(1, 3)], [3, 4, 3, 4]);
     assert_eq!([w(0x10, 0), w(0x10, 1), w(0x10, 2), w(0x10, 3)], [5, 6, 7, 8]);
-    assert_eq!([w(0x11, 0), w(0x11, 1), w(0x11, 2)], [8, 9, 10]);
+    assert_eq!([w(0x11, 0), w(0x11, 1), w(0x11, 2), w(0x11, 3)], [8, 9, 10, 0]);
 }
 
 /// Debugging: play back a vif1_frame.bin (PS2_VIF_FRAME): VIF1 + VU1 from the frame's
@@ -1820,6 +2043,10 @@ fn vif1_frame_replay() {
                     }
                 }
                 VifEvent::Run(a) => {
+                    {
+                        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
+                        vif.run_later_now(&mut cx);
+                    }
                     vu.start(a);
                     vu.run(&code, &mut data, &mut gs);
                     if std::env::var("VIF_CYC").is_ok() { println!("prog {} at {:04X}: total cycles {} gs {}", vu.programs, a, vu.total_cycles, gs.len()); }
@@ -1827,9 +2054,16 @@ fn vif1_frame_replay() {
                 }
             }
         }
+        {
+            let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
+            vif.run_later_now(&mut cx);
+        }
+        if !gs.is_empty() { scan(&mut gs, &vu, &vif, &mut all, &data); }
         if let Ok(p) = std::env::var("VIF_OUT") { std::fs::write(p, &out).unwrap(); }
         // VIF_DATA_OUT=file: VU1 data memory at the end
         if let Ok(p) = std::env::var("VIF_DATA_OUT") { std::fs::write(p, &data).unwrap(); }
+        // VIF_CODE_OUT=file: VU1 micro memory at the end
+        if let Ok(p) = std::env::var("VIF_CODE_OUT") { std::fs::write(p, &code).unwrap(); }
         println!("{} GS quadwords, {} programs, {} bad vertices", all, vu.programs - p0, bad);
         let ns = t0.elapsed().as_nanos() as f64;
         let cns = vu.jit.0.as_ref().map_or(0, |j| j.compile_ns) as f64;
@@ -1910,6 +2144,28 @@ fn vif1_frame_replay() {
         std::fs::write("vif_dump_out.bin", f).unwrap();
     }
     }
+}
+
+/// V3 UNPACKs run as V4: each row's W is the next word in the stream, the last row's the
+/// word after the UNPACK (Driver 3's light matrix rows: a stale W made the player's
+/// vertex alpha junk, the chair behind showed through his shirt)
+#[test]
+fn vif_v3_unpack_w_is_the_next_word() {
+    let mut vif = super::vif::Vif::new(true);
+    let mut vu = super::vu::Vu::new(true);
+    let mut code = vec![0u8; 0x4000];
+    let mut data = vec![0u8; 0x4000];
+    data[28..32].copy_from_slice(&0xDEADu32.to_le_bytes());
+    let mut gs = Vec::new();
+    let w = |d: &[u8], q: usize, k: usize| u32::from_le_bytes(d[q * 16 + 4 * k..][..4].try_into().unwrap());
+    {
+        let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
+        // STCYCL CL 1 WL 1; UNPACK V3-32 x2 at 0; then STCYCL CL 4 WL 4
+        for &x in &[0x0100_0101u32, 0x6802_0000, 1, 2, 3, 4, 5, 6, 0x0100_0404] { vif.word(x, &mut cx); }
+    }
+    assert_eq!((0..4).map(|k| w(&data, 0, k)).collect::<Vec<_>>(), [1, 2, 3, 4], "row 0: W is row 1's X");
+    assert_eq!((0..4).map(|k| w(&data, 1, k)).collect::<Vec<_>>(), [4, 5, 6, 0x0100_0404], "row 1: W is the next word");
+    assert_eq!((vif.cl, vif.wl), (4, 4), "and that word still runs");
 }
 
 /// STCYCL WL 0 means 256: UNPACK S-8 with CL 1 / WL 0 reads one element and fills the rest
@@ -2017,10 +2273,23 @@ fn vif1_frame_replay_mtvu() {
                     vif.feed(&words, &mut cx);
                     assert!(gs.is_empty());
                 }
-                VifEvent::Run(a) => mt.batch.push(Cmd::Call { pc: Some(a), top: None, itop: None }),
+                VifEvent::Run(a) => {
+                    let Mtvu { batch, dummy_code, dummy_data, dummy_vu, .. } = &mut mt;
+                    let mut gs = Vec::new();
+                    let mut cx = super::vif::VifCtx { code: dummy_code, data: dummy_data, vu: dummy_vu, gs: &mut gs, gif_running: false, gif_held: false, q: Some(batch) };
+                    vif.run_later_now(&mut cx);
+                    mt.batch.push(Cmd::Call { pc: Some(a), top: None, itop: None });
+                }
             }
             mt.send(p);
             take(&mut mt, &mut out);
+        }
+        {
+            let Mtvu { batch, dummy_code, dummy_data, dummy_vu, .. } = &mut mt;
+            let mut gs = Vec::new();
+            let mut cx = super::vif::VifCtx { code: dummy_code, data: dummy_data, vu: dummy_vu, gs: &mut gs, gif_running: false, gif_held: false, q: Some(batch) };
+            vif.run_later_now(&mut cx);
+            mt.send(p);
         }
         let t1 = t0.elapsed();
         mt.wait();

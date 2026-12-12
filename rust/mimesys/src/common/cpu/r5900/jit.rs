@@ -104,6 +104,12 @@ fn cop1_off() -> bool {
 }
 
 /// PS2_EE_MMI=0: MMI instructions through the interpreter (debugging)
+/// PMADDH / PMSUBH / PMULTH and PMFHL (not SLW) translated (PS2_EE_MMI_MUL=0: interpreted)
+fn mmi_mul_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OFF.get_or_init(|| std::env::var("PS2_EE_MMI_MUL").is_ok_and(|v| v == "0"))
+}
+
 fn mmi_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *OFF.get_or_init(|| std::env::var("PS2_EE_MMI").is_ok_and(|v| v == "0"))
@@ -1346,6 +1352,13 @@ impl Em<'_, '_> {
         use types::{I16X8, I32X4, I8X16};
         // Bin: 0 add, 1 sub, 2 sadd_sat, 3 ssub_sat, 4 uadd_sat, 5 usub_sat, 6 cgt, 7 ceq, 8 smax, 9 smin
         // (Sh: shuffle(rt, rs); Un: shuffle of rt alone)
+        if !mmi_mul_off() {
+            match (f, sa) {
+                (0x09, 0x10 | 0x14 | 0x1C) => { self.pmulth(i, sa); return true; }
+                (0x30, 0 | 1 | 3 | 4) => { self.pmfhl(rd, sa); return true; }
+                _ => {}
+            }
+        }
         let op = match (f, sa) {
             (0x08, 0x00) => Op::Bin(0, I32X4), (0x08, 0x01) => Op::Bin(1, I32X4),
             (0x08, 0x02) => Op::Bin(6, I32X4), (0x08, 0x03) => Op::Bin(8, I32X4),
@@ -1411,6 +1424,70 @@ impl Em<'_, '_> {
         self.b.ins().store(self.fl.with_endianness(ir::Endianness::Little), v, self.cpu, off_gpr(rd));
         self.reload1(rd);
         true
+    }
+
+    /// PMADDH / PMSUBH / PMULTH: the 8 halfword products (i16 × i16) into LO / HI words
+    /// as mmi.rs lays them out (products 0 1 4 5 → LO, 2 3 6 7 → HI), added / subtracted /
+    /// replacing; rd = LO0 HI0 LO2 HI2; 3 cycles
+    fn pmulth(&mut self, i: u32, sa: u32) {
+        use types::{I16X8, I32X4, I8X16};
+        let (rs, rt, rd) = (i >> 21 & 31, i >> 16 & 31, i >> 11 & 31);
+        let (x, y) = (self.gvec(rs), self.gvec(rt));
+        let (a, b) = (self.vt(I16X8, x), self.vt(I16X8, y));
+        let (al, ah) = (self.b.ins().swiden_low(a), self.b.ins().swiden_high(a));
+        let (bl, bh) = (self.b.ins().swiden_low(b), self.b.ins().swiden_high(b));
+        let (p0, p1) = (self.b.ins().imul(al, bl), self.b.ins().imul(ah, bh));
+        let (p0, p1) = (self.vt(I8X16, p0), self.vt(I8X16, p1));
+        let w = |l: [u8; 4]| -> [u8; 16] { core::array::from_fn(|k| l[k / 4] * 4 + (k % 4) as u8) };
+        let mut lo = self.sh(p0, p1, w([0, 1, 4, 5]));
+        let mut hi = self.sh(p0, p1, w([2, 3, 6, 7]));
+        let le = self.fl.with_endianness(ir::Endianness::Little);
+        if sa != 0x1C {
+            let ol = self.b.ins().load(I32X4, le, self.cpu, off_lo());
+            let oh = self.b.ins().load(I32X4, le, self.cpu, off_hi());
+            let (l, h) = (self.vt(I32X4, lo), self.vt(I32X4, hi));
+            let (l, h) = if sa == 0x10 { (self.b.ins().iadd(ol, l), self.b.ins().iadd(oh, h)) }
+                else { (self.b.ins().isub(ol, l), self.b.ins().isub(oh, h)) };
+            lo = self.vt(I8X16, l);
+            hi = self.vt(I8X16, h);
+        }
+        self.b.ins().store(le, lo, self.cpu, off_lo());
+        self.b.ins().store(le, hi, self.cpu, off_hi());
+        if rd != 0 {
+            let v = self.sh(lo, hi, w([0, 4, 2, 6]));
+            self.b.ins().store(le, v, self.cpu, off_gpr(rd));
+            self.reload1(rd);
+        }
+        let old = self.b.use_var(self.cyc);
+        let sum = self.b.ins().iadd_imm_u(old, 2);
+        self.b.def_var(self.cyc, sum);
+    }
+
+    /// PMFHL.LW / UW / LH / SH (sa 0 / 1 / 3 / 4; SLW stays interpreted)
+    fn pmfhl(&mut self, rd: u32, sa: u32) {
+        use types::{I32X4, I8X16};
+        if rd == 0 { return; }
+        let le = self.fl.with_endianness(ir::Endianness::Little);
+        let l = self.b.ins().load(I8X16, le, self.cpu, off_lo());
+        let h = self.b.ins().load(I8X16, le, self.cpu, off_hi());
+        let w = |l: [u8; 4]| -> [u8; 16] { core::array::from_fn(|k| l[k / 4] * 4 + (k % 4) as u8) };
+        let hh = |x: [u8; 8]| -> [u8; 16] { core::array::from_fn(|k| x[k / 2] * 2 + (k % 2) as u8) };
+        let v = match sa {
+            0 => self.sh(l, h, w([0, 4, 2, 6])),
+            1 => self.sh(l, h, w([1, 5, 3, 7])),
+            // LH: halfwords LO0 LO2 HI0 HI2 LO4 LO6 HI4 HI6 (HI's halfwords from 8)
+            3 => self.sh(l, h, hh([0, 2, 8, 10, 4, 6, 12, 14])),
+            _ => {
+                // SH: each word saturated to 16 bits: LO0 LO1 HI0 HI1 LO2 LO3 HI2 HI3
+                let a = self.sh(l, h, w([0, 1, 4, 5]));
+                let b = self.sh(l, h, w([2, 3, 6, 7]));
+                let (a, b) = (self.vt(I32X4, a), self.vt(I32X4, b));
+                let n = self.b.ins().snarrow(a, b);
+                self.vt(I8X16, n)
+            }
+        };
+        self.b.ins().store(le, v, self.cpu, off_gpr(rd));
+        self.reload1(rd);
     }
 
     // ---------------------------------------------------------------- COP1 (as fpu.rs)
@@ -2280,7 +2357,10 @@ mod tests {
             }
             6 => {
                 // MMI0-3: the translated sub-ops and some interpreted ones
-                const OPS: [(u32, u32); 71] = [(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 6), (8, 7), (8, 8), (8, 9), (8, 0x0A),
+                const OPS: [(u32, u32); 79] = [
+                    // PMADDH / PMSUBH / PMULTH (twice: often in a row), PMFHL LW / UW / LH / SH
+                    (9, 0x10), (9, 0x14), (9, 0x1C), (9, 0x1C), (0x30, 0), (0x30, 1), (0x30, 3), (0x30, 4),
+(8, 0), (8, 1), (8, 2), (8, 3), (8, 4), (8, 5), (8, 6), (8, 7), (8, 8), (8, 9), (8, 0x0A),
                     (8, 0x12), (8, 0x13), (8, 0x14), (8, 0x15), (8, 0x16), (8, 0x17), (8, 0x18), (8, 0x19), (8, 0x1A), (8, 0x1B), (8, 0x10),
                     (0x28, 2), (0x28, 3), (0x28, 6), (0x28, 7), (0x28, 0x0A), (0x28, 0x12), (0x28, 0x14), (0x28, 0x15), (0x28, 0x16),
                     (0x28, 0x18), (0x28, 0x19), (0x28, 0x1A), (0x28, 0x10), (0x28, 1),

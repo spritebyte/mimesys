@@ -32,6 +32,9 @@ pub fn fmac4<const K: u8>(a: [u32; 4], b: [u32; 4], acc: [u32; 4]) -> ([u32; 4],
     {
         // SAFETY: SSE2 is part of the x86-64 baseline
         unsafe {
+            if !vu_add_mask() && rz_on() {
+                if let Some(r) = sse::rz4::<K>(a, b, acc) { return r; }
+            }
             if vu_add_mask() {
                 return match K {
                     ADD | SUB => { let (a, b) = mask4(a, b); sse::fmac4::<K>(a, b, acc) }
@@ -51,6 +54,13 @@ pub fn fmac4<const K: u8>(a: [u32; 4], b: [u32; 4], acc: [u32; 4]) -> ([u32; 4],
     {
         scalar::<K>(a, b, acc)
     }
+}
+
+/// Host f32 rounding toward zero (MXCSR RZ + DAZ around the operation) when that gives the
+/// VU's exact result, as the VU JIT's `fmac_rz` (`PS2_VU_FMAC_RZ=0`: always the f64 path)
+pub fn rz_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_VU_FMAC_RZ").map_or(true, |v| v != "0"))
 }
 
 /// `add_mask` on four fields
@@ -150,6 +160,68 @@ mod sse {
         }
     }
 
+    /// The FMAC on host floats rounding toward zero with sub-normal operands read as ±0;
+    /// None when a field may differ from the VU's (then the f64 path): a result past f32's
+    /// top (RZ gives the largest finite) or with exponent 255 (an exponent-255 operand),
+    /// below the normal range from nonzero operands (products) / nonzero (sums), or a sum
+    /// of nonzero operands more than 52 binades apart (the f64 sum rounds there)
+    #[inline(always)]
+    pub unsafe fn rz4<const K: u8>(a: [u32; 4], b: [u32; 4], acc: [u32; 4]) -> Option<([u32; 4], [u32; 4])> {
+        unsafe {
+            let ld = |x: [u32; 4]| _mm_loadu_si128(x.as_ptr() as *const __m128i);
+            let (ia, ib, ic) = (ld(a), ld(b), ld(acc));
+            let old: u32 = _mm_getcsr();
+            let rz: u32 = old | 0x6000 | 0x40;
+            let (mut r, mut m) = (_mm_castsi128_ps(ia), _mm_castsi128_ps(ib));
+            let c = _mm_castsi128_ps(ic);
+            // (one asm block: the compiler can't move the arithmetic past the MXCSR writes)
+            match K {
+                super::ADD => std::arch::asm!("ldmxcsr [{p}]", "addps {r}, {m}", "ldmxcsr [{q}]",
+                    p = in(reg) &rz, q = in(reg) &old, r = inout(xmm_reg) r, m = in(xmm_reg) m, options(nostack, readonly, preserves_flags)),
+                super::SUB => std::arch::asm!("ldmxcsr [{p}]", "subps {r}, {m}", "ldmxcsr [{q}]",
+                    p = in(reg) &rz, q = in(reg) &old, r = inout(xmm_reg) r, m = in(xmm_reg) m, options(nostack, readonly, preserves_flags)),
+                super::MUL => std::arch::asm!("ldmxcsr [{p}]", "mulps {r}, {m}", "ldmxcsr [{q}]",
+                    p = in(reg) &rz, q = in(reg) &old, r = inout(xmm_reg) r, m = in(xmm_reg) m, options(nostack, readonly, preserves_flags)),
+                super::MADD => std::arch::asm!("ldmxcsr [{p}]", "mulps {m}, {r}", "movaps {r}, {c}", "addps {r}, {m}", "ldmxcsr [{q}]",
+                    p = in(reg) &rz, q = in(reg) &old, r = inout(xmm_reg) r, m = inout(xmm_reg) m, c = in(xmm_reg) c, options(nostack, readonly, preserves_flags)),
+                _ => std::arch::asm!("ldmxcsr [{p}]", "mulps {m}, {r}", "movaps {r}, {c}", "subps {r}, {m}", "ldmxcsr [{q}]",
+                    p = in(reg) &rz, q = in(reg) &old, r = inout(xmm_reg) r, m = inout(xmm_reg) m, c = in(xmm_reg) c, options(nostack, readonly, preserves_flags)),
+            }
+            let (ri, mi) = (_mm_castps_si128(r), _mm_castps_si128(m));
+            let em = _mm_set1_epi32(0x7F80_0000);
+            let mm = _mm_set1_epi32(0x7FFF_FFFF);
+            let zero = _mm_setzero_si128();
+            let top = _mm_set1_epi32(0x7F7F_FFFF);
+            let ex = |v: __m128i| _mm_and_si128(v, em);
+            let is0 = |v: __m128i| _mm_cmpeq_epi32(v, zero);
+            // past the top / exponent 255 (|v| ≥ 7F7FFFFF)
+            let high = |v: __m128i| _mm_or_si128(_mm_cmpeq_epi32(_mm_and_si128(v, mm), top), _mm_cmpeq_epi32(ex(v), em));
+            let mul_bad = |p: __m128i, ea: __m128i, eb: __m128i| {
+                let und = _mm_andnot_si128(is0(eb), _mm_andnot_si128(is0(ea), is0(ex(p))));
+                _mm_or_si128(high(p), und)
+            };
+            let add_bad = |s: __m128i, ea: __m128i, eb: __m128i| {
+                let den = _mm_andnot_si128(is0(_mm_and_si128(s, mm)), is0(ex(s)));
+                let d = _mm_sub_epi32(ea, eb);
+                // |d| > 52 binades (pabsd is SSSE3: max(d, -d) by compare)
+                let nd = _mm_sub_epi32(zero, d);
+                let far = _mm_or_si128(_mm_cmpgt_epi32(d, _mm_set1_epi32(52 << 23)), _mm_cmpgt_epi32(nd, _mm_set1_epi32(52 << 23)));
+                let far = _mm_andnot_si128(is0(eb), _mm_andnot_si128(is0(ea), far));
+                _mm_or_si128(_mm_or_si128(high(s), den), far)
+            };
+            let (ea, eb) = (ex(ia), ex(ib));
+            let bad = match K {
+                super::ADD | super::SUB => add_bad(ri, ea, eb),
+                super::MUL => mul_bad(ri, ea, eb),
+                _ => _mm_or_si128(mul_bad(mi, ea, eb), add_bad(ri, ex(ic), ex(mi))),
+            };
+            if _mm_movemask_epi8(bad) != 0 { return None; }
+            let mut out = [0u32; 4];
+            _mm_storeu_si128(out.as_mut_ptr() as *mut __m128i, ri);
+            Some((out, [0; 4]))
+        }
+    }
+
     #[inline(always)]
     pub unsafe fn fmac4<const K: u8>(a: [u32; 4], b: [u32; 4], acc: [u32; 4]) -> ([u32; 4], [u32; 4]) {
         unsafe {
@@ -183,6 +255,44 @@ mod tests {
 
     fn check<const K: u8>(a: [u32; 4], b: [u32; 4], c: [u32; 4]) {
         assert_eq!(fmac4::<K>(a, b, c), scalar::<K>(a, b, c), "op {K} {a:08X?} {b:08X?} {c:08X?}");
+    }
+
+    /// 0457: the round-toward-zero path, where it answers, is the exact VU result
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn rz_fmac_matches_scalar_where_it_answers() {
+        let mut x = 0x9E37_79B9u32;
+        let mut rnd = || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+        let (mut fast, mut all) = (0u32, 0u32);
+        for i in 0..400_000u32 {
+            let mut pick = |k: usize| {
+                let r = rnd();
+                match r % 8 {
+                    0 => [0, 0x8000_0000, 0x3F80_0000, 0xBF80_0000, 0x0000_0123, 0x8040_0000][(r >> 8) as usize % 6],
+                    // the same magnitude as another field / its negative (cancellation)
+                    1 => if k > 0 { 0x3F80_0000 ^ (r & 0x8000_0000) } else { r & 0x807F_FFFF | 0x3F00_0000 },
+                    // typical game values: exponents 100 .. 160
+                    _ => r & 0x807F_FFFF | (100 + (r >> 23) % 60) << 23,
+                }
+            };
+            let a: [u32; 4] = std::array::from_fn(&mut pick);
+            let b: [u32; 4] = std::array::from_fn(&mut pick);
+            let c: [u32; 4] = std::array::from_fn(&mut pick);
+            let (b, c) = if i % 7 == 0 { (a.map(|v| v ^ 0x8000_0000), a) } else { (b, c) };
+            all += 1;
+            let r = unsafe { match i % 5 {
+                0 => sse::rz4::<ADD>(a, b, c).map(|r| (r, scalar::<ADD>(a, b, c))),
+                1 => sse::rz4::<SUB>(a, b, c).map(|r| (r, scalar::<SUB>(a, b, c))),
+                2 => sse::rz4::<MUL>(a, b, c).map(|r| (r, scalar::<MUL>(a, b, c))),
+                3 => sse::rz4::<MADD>(a, b, c).map(|r| (r, scalar::<MADD>(a, b, c))),
+                _ => sse::rz4::<MSUB>(a, b, c).map(|r| (r, scalar::<MSUB>(a, b, c))),
+            } };
+            if let Some((got, want)) = r {
+                fast += 1;
+                assert_eq!(got, want, "op {} {a:08X?} {b:08X?} {c:08X?}", i % 5);
+            }
+        }
+        assert!(fast * 2 > all, "fast path used {fast} of {all}");
     }
 
     #[test]

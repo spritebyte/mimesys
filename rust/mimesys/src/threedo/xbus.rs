@@ -11,6 +11,7 @@ const POL_NEW_STATUS: u8 = 0x80; // New status ready
 const CD_DOOR_CLOSED: u8 = 0x80;
 const CD_DISC_IN: u8 = 0x40;
 const CD_SPINNING: u8 = 0x20;
+const CD_FOCUS: u8 = 0x04;
 const CD_DOUBLE_SPEED: u8 = 0x02;
 const CD_READY: u8 = 0x01;
 
@@ -27,6 +28,7 @@ pub struct Xbus {
     #[serde(skip)]
     pub log: Vec<String>,
     pub irq_pending: bool,
+    pub read_status_pending: bool,
     #[serde(skip)]
     pub cmd_log: Vec<String>,
     #[serde(skip)]
@@ -46,6 +48,7 @@ impl Xbus {
             log: Vec::new(),
             irq_pending: false,
             cmd_log: Vec::new(), reg_log: Vec::new(),
+            read_status_pending: false,
         }
     }
 
@@ -57,6 +60,7 @@ impl Xbus {
         self.data_fifo.clear();
         self.current_lba = 0;
         self.irq_pending = false;
+        self.read_status_pending = false;
     }
 
     pub fn take_irq(&mut self) -> bool {
@@ -167,7 +171,7 @@ impl Xbus {
                 let m = cmd[1] as u32;
                 let s = cmd[2] as u32;
                 let f = cmd[3] as u32;
-                let count = ((cmd[4] as u32) << 8) | (cmd[5] as u32);
+                let count = ((cmd[4] as u32) << 16) | ((cmd[5] as u32) << 8) | (cmd[6] as u32);
                 let lba = (m * 60 + s) * 75 + f;
                 self.current_lba = lba.saturating_sub(150);
                 if let Some(disc) = self.disc.as_mut() {
@@ -178,7 +182,15 @@ impl Xbus {
                         }
                     }
                 }
-                self.status_fifo.extend([0x10, st]);
+                if self.data_fifo.is_empty() {
+                    self.status_fifo.extend([0x10, st]);
+                } else {
+                    self.read_status_pending = true;
+                }
+            }
+            // 0x80: Data Path Check (echo + 0xAA + 0x55 + status = 4 bytes)
+            0x80 => {
+                self.status_fifo.extend([0x80, 0xAA, 0x55, st]);
             }
             // 0x81: Read Status (echo + status = 2 bytes)
             0x81 => {
@@ -200,6 +212,12 @@ impl Xbus {
                     st,
                 ]);
             }
+            // 0x85: Read Capacity (echo + leadout MSF + 2048-byte block size + status = 7 bytes)
+            0x85 => {
+                let leadout = self.disc.as_ref().map(|d| d.leadout).unwrap_or(150);
+                let (m, s, f) = lba_to_msf(leadout);
+                self.status_fifo.extend([0x85, m, s, f, 0x08, 0x00, st]);
+            }
             // 0x8B: Read Disc Info (echo + disc_id + first/last track + leadout MSF + status = 8 bytes)
             0x8B => {
                 if let Some(disc) = &self.disc {
@@ -216,7 +234,7 @@ impl Xbus {
                 let trk_num = cmd[2];
                 if let Some(t) = self.disc.as_ref().and_then(|d| d.tracks.iter().find(|t| t.number == trk_num)) {
                     let (m, s, f) = lba_to_msf(t.start);
-                    let ctrl = if t.is_audio() { 0x00 } else { 0x40 };
+                    let ctrl = if t.is_audio() { 0x10 } else { 0x14 }; // ADR=1 (high nibble), Control=4 for data (low nibble)
                     self.status_fifo.extend([0x8C, 0x00, ctrl, t.number, 0x00, m, s, f, 0x00, st]);
                 } else {
                     self.status_fifo.extend([0x8C, 0, 0, 0, 0, 0, 0, 0, 0, st]);
@@ -238,9 +256,20 @@ impl Xbus {
         }
         if self.cmd_log.len() < 40 {
             self.cmd_log.push(format!(
-                "dev={:02X} cmd={:02X?} -> stat={} data={}",
+                "dev={:02X} cmd={:02X?} st={st:02X} -> stat={} data={}",
                 self.selected_dev, cmd, self.status_fifo.len(), self.data_fifo.len()
             ));
+        }
+    }
+
+    pub fn complete_read_status(&mut self) {
+        if self.read_status_pending && self.data_fifo.is_empty() {
+            self.read_status_pending = false;
+            let st = self.cd_status_byte();
+            self.status_fifo.extend([0x10, st]);
+            if (self.poll_ctrl & 0x01) != 0 {
+                self.irq_pending = true;
+            }
         }
     }
 }

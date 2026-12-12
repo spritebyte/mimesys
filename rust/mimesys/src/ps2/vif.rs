@@ -10,8 +10,9 @@
 //!   ERR.MII) and stalls the VIF: later words wait in `pending` until FBRST.STC. The DMA
 //!   channel has already finished by then; STAT's FQC shows the waiting words.
 //!
-//! Undefined fields (V2's Z / W, V3's W, write-filled rows with the mask off) are left
-//! as they were.
+//! Undefined fields (V2's Z / W, write-filled rows with the mask off) are left as they
+//! were. V3 runs as V4: W is the next element in the stream (for the last row, the word
+//! after the UNPACK).
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -57,6 +58,12 @@ impl VifCtx<'_> {
     }
 }
 
+/// PS2_VU1_DEFER=0: VIF1's MSCAL runs the program at once (before 0434)
+pub fn defer_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_VU1_DEFER").map_or(true, |v| v != "0"))
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub struct Vif {
     pub vif1: bool,
@@ -100,11 +107,31 @@ pub struct Vif {
     addr: u32,
     /// DIRECT: words gathered for the current quadword; UNPACK: all its data
     buf: Vec<u32>,
+    /// a V3 UNPACK whose last row's W is the stream's next word (V3 runs as V4, PCSX2):
+    /// it waits in `buf` for that word (`word`). Driver 3's light matrix rows come as
+    /// V3-32: left as they were, a stale W turned the player's vertex alpha into junk
+    /// (the chair behind showed through his shirt). (Skipped: save states and recordings
+    /// keep their layout)
+    #[serde(skip)]
+    tail_wait: bool,
     /// debugging
     #[serde(skip)]
     pub direct_qw: u64,
     #[serde(skip)]
     pub mscal: u64,
+    /// VIF1: a program started by MSCAL / MSCALF / MSCNT that hasn't run yet: (pc or None
+    /// for MSCNT, TOP, ITOP). It runs before the next VIF command that isn't a FLG UNPACK
+    /// into the other buffer (or a register setting), and when Hw syncs with VU1 (see
+    /// `run_later_now`). On the console VU1 runs alongside the VIF, which goes on
+    /// unpacking into TOPS while the program works: Baldur's Gate: Dark Alliance's strip
+    /// programs write their vertices into the TOPS buffer's GIF packet and kick it at the
+    /// end, and the VIF unpacks that packet's UVs right after the MSCAL (run at once,
+    /// every strip got the UVs of two strips before). PS2_VU1_DEFER=0: run at once
+    #[serde(skip)]
+    pub run_later: Option<(Option<u32>, u16, u16)>,
+    /// EE cycles `run_later` has waited (Hw runs it after a while)
+    #[serde(skip)]
+    pub later_age: u32,
     #[serde(skip)]
     pub unpacks: u64,
     #[serde(skip)]
@@ -145,7 +172,8 @@ impl Vif {
     /// DMA outright held its frames up until the interrupt handler gave up)
     pub fn fifo_room(&self) -> Option<u32> {
         if !self.blocked() { return None; }
-        Some((64usize.saturating_sub(self.pending.len()) / 4) as u32)
+        let fifo = if self.vif1 { 64 } else { 32 };   // VIF1 16 qw, VIF0 8 qw
+        Some((fifo as usize).saturating_sub(self.pending.len()) as u32 / 4)
     }
 
     /// STAT as the CPU reads it
@@ -266,6 +294,11 @@ impl Vif {
             if self.left > 0 && self.buf.is_empty() { self.dbg_first = src; }
             self.dbg_word_src = src;
         }
+        if self.tail_wait {
+            self.tail_wait = false;
+            self.buf.push(w);
+            self.unpack_go(cx);
+        }
         if self.left > 0 && self.vif1 && vif_log() && std::env::var_os("VIF_LOG_DATA").is_some() {
             println!("VIF1   data {w:08X}");
         }
@@ -278,6 +311,16 @@ impl Vif {
         let num = (w >> 16) & 0xFF;
         self.code = w;
         self.buf.clear();
+        // a deferred program runs before anything but register settings and FLG UNPACKs
+        // into the other buffer (the I bit stalls: it runs first too)
+        if self.run_later.is_some() {
+            let keep = w >> 31 == 0 && match cmd {
+                0x00..=0x05 | 0x07 | 0x20 | 0x30 | 0x31 => true,
+                0x60..=0x7F => imm & 0x8000 != 0 && self.run_later.is_some_and(|(_, top, _)| self.tops != top as u32),
+                _ => false,
+            };
+            if !keep { self.run_later_now(cx); }
+        }
         if self.vif1 && vif_log() {
             println!("VIF1 {w:08X} cl {} wl {} mode {} tops {:X} top {:X} itop {:X} mask {:08X} vu programs {}",
                 self.cl, self.wl, self.mode, self.tops, self.top, self.itop, self.mask, cx.vu.programs);
@@ -353,6 +396,7 @@ impl Vif {
     }
 
     fn call(&mut self, addr: Option<u32>, cx: &mut VifCtx) {
+        self.run_later_now(cx);
         self.mscal += 1;
         if self.vif1 {
             self.top = self.tops;
@@ -362,11 +406,27 @@ impl Vif {
             self.tops = (self.base + if self.dbf { self.ofst } else { 0 }) & 0x3FF;
             cx.vu.top = self.top as u16;
         }
-        if let Some(q) = cx.q.as_deref_mut() {
-            q.push(Cmd::Call { pc: addr, top: self.vif1.then_some(self.top as u16), itop: Some(self.itop as u16) });
+        if self.vif1 && defer_on() {
+            self.run_later = Some((addr, self.top as u16, self.itop as u16));
+            self.later_age = 0;
             return;
         }
-        cx.vu.itop = self.itop as u16;
+        self.run_program(addr, self.top as u16, self.itop as u16, cx);
+    }
+
+    /// The deferred VU1 program (`run_later`), if any, runs now
+    pub fn run_later_now(&mut self, cx: &mut VifCtx) {
+        self.flush_tail(cx);
+        if let Some((addr, top, itop)) = self.run_later.take() { self.run_program(addr, top, itop, cx); }
+    }
+
+    fn run_program(&mut self, addr: Option<u32>, top: u16, itop: u16, cx: &mut VifCtx) {
+        if let Some(q) = cx.q.as_deref_mut() {
+            q.push(Cmd::Call { pc: addr, top: self.vif1.then_some(top), itop: Some(itop) });
+            return;
+        }
+        if self.vif1 { cx.vu.top = top; }
+        cx.vu.itop = itop;
         let pc = addr.unwrap_or(cx.vu.tpc);
         let vfw = if self.vif1 { super::hw::vu1_watch_vf() } else { None };
         let vf_before = vfw.map(|r| cx.vu.vf[r]);
@@ -426,8 +486,28 @@ impl Vif {
         }
     }
 
-    /// Write a whole UNPACK's rows into VU data memory
+    /// Write a whole UNPACK's rows into VU data memory (a V3 one whose last W comes from
+    /// the next word waits for it: `tail_wait`)
     fn unpack(&mut self, cx: &mut VifCtx) {
+        let cmd = self.code >> 24 & 0x7F;
+        let (vn, vl) = (cmd >> 2 & 3, cmd & 3);
+        if vn == 2 && vl != 3 && self.code >> 31 == 0 && v3_tail_on() {
+            let rows = self.rows_read(self.code >> 16 & 0xFF) as usize;
+            let bits = 32usize >> vl;
+            if rows > 0 && rows * 3 * bits + bits > self.buf.len() * 32 {
+                self.tail_wait = true;
+                return;
+            }
+        }
+        self.unpack_go(cx);
+    }
+
+    /// A V3 UNPACK still waiting for the word after it runs now (its last W left as it was)
+    pub fn flush_tail(&mut self, cx: &mut VifCtx) {
+        if std::mem::take(&mut self.tail_wait) { self.unpack_go(cx); }
+    }
+
+    fn unpack_go(&mut self, cx: &mut VifCtx) {
         self.unpacks += 1;
         if let Some(q) = cx.q.as_deref_mut() {
             q.push(Cmd::Unpack(Unpack {
@@ -543,7 +623,7 @@ impl Vif {
                     let w3 = u32::from_le_bytes(cx.data[a + 12..a + 16].try_into().unwrap());
                     let w0 = u32::from_le_bytes(cx.data[a..a + 4].try_into().unwrap());
                     if (q == u32::MAX || q == addr & qmask) && want.is_none_or(|x| x == w3)
-                        && crate::common::cpu::r5900::vu1_src_w0_ok(w0) {
+                        && crate::common::cpu::r5900::vu1_src_w0_ok(w0) && crate::common::cpu::r5900::vu1_src_w3_ok(w3) {
                         let words: Vec<String> = (0..4).map(|k| format!("{:08X}", u32::from_le_bytes(cx.data[a + 4 * k..a + 4 * k + 4].try_into().unwrap()))).collect();
                         let src = if self.dbg_first == u32::MAX { u32::MAX } else { self.dbg_first.wrapping_add((row_bit / 8) as u32) };
                         let who = if src == u32::MAX { "unknown".to_string() } else { crate::common::cpu::r5900::wr_describe(src) };
@@ -611,6 +691,12 @@ fn fast<const VN: usize, const VL: usize>(v: &mut Vif, buf: &mut Vec<u32>, data:
             row[4 * k..4 * k + 4].copy_from_slice(&x.to_le_bytes());
         }
     }
+}
+
+/// PS2_VIF_V3_TAIL=0: a V3 UNPACK's last W stays as it was (before 0440)
+fn v3_tail_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_VIF_V3_TAIL").map_or(true, |v| v != "0"))
 }
 
 /// Debugging: VIF_SLOW_UNPACK=1 sends every UNPACK through the general loop

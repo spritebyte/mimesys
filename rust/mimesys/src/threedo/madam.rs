@@ -35,6 +35,10 @@ pub struct Madam {
     pub pbus_in_addr: u32,
     pub pbus_len: u32,
     pub pbus_pending: bool,
+    pub xbus_dma_addr: u32,
+    pub xbus_dma_len: u32,
+    pub xbus_dma_next_addr: u32,
+    pub xbus_dma_next_len: u32,
     #[serde(skip)]
     pub dma_log: Vec<String>,
 }
@@ -57,7 +61,11 @@ impl Madam {
             pbus_pending: false,
             sprcntl: 0,
             regctl0: 0, regctl1: 0, regctl2: 0, regctl3: 0,
-            cel_pending: false
+            cel_pending: false,
+            xbus_dma_addr: 0,
+            xbus_dma_len: 0,
+            xbus_dma_next_addr: 0,
+            xbus_dma_next_len: 0,
         }
     }
 
@@ -79,6 +87,10 @@ impl Madam {
         self.regctl2 = 0;
         self.regctl3 = 0;
         self.cel_pending = false;
+        self.xbus_dma_addr = 0;
+        self.xbus_dma_len = 0;
+        self.xbus_dma_next_addr = 0;
+        self.xbus_dma_next_len = 0;
     }
 
     pub fn take_cel_kick(&mut self) -> bool {
@@ -111,7 +123,6 @@ impl Madam {
             0x0008 => self.mctl,
             0x0010 => self.cel_status,
             0x0028 | 0x002C => self.statbits,
-            0x002C => self.statbits,
             0x0110 => self.sprcntl,
             0x0130 => self.regctl0,
             0x0134 => self.regctl1,
@@ -121,9 +132,13 @@ impl Madam {
             0x01C4 => self.pbus_in[1],
             0x01C8 => self.pbus_in[2],
             0x01CC => self.pbus_in[3],
-            0x0570 => self.pbus_out_addr,
+            0x0540 => self.xbus_dma_addr,
+            0x0544 => self.xbus_dma_len,
+            0x0548 => self.xbus_dma_next_addr,
+            0x054C => self.xbus_dma_next_len,
+            0x0570 => self.pbus_in_addr,
             0x0574 => self.pbus_len,
-            0x0578 => self.pbus_in_addr,
+            0x0578 => self.pbus_out_addr,
             0x0580 => self.vdl_cur,
             0x0584 => self.vdl_next,
             0x05A4 => self.cel_next_ccb,
@@ -157,20 +172,18 @@ if (0x0570..=0x057C).contains(&off) && self.dma_log.len() < 12 {
             0x0138 => self.regctl2 = val,
             0x013C => self.regctl3 = val,
             0x0200..=0x027F => {}   // Memory protection FENCE registers
-            0x0540 => { 
-                self.vdl_cur = val
-            },
-            0x0544 => {
-                self.vdl_next = val
-            },
-            0x0570 => self.pbus_out_addr = val,
+            0x0540 => self.xbus_dma_addr = val,
+            0x0544 => self.xbus_dma_len = val,
+            0x0548 => self.xbus_dma_next_addr = val,
+            0x054C => self.xbus_dma_next_len = val,
+            0x0570 => self.pbus_in_addr = val,
             0x0574 => {
                 self.pbus_len = val & 0xFFFF;
                 if self.pbus_len > 0 {
                     self.pbus_pending = true;
                 }
             }
-            0x0578 => self.pbus_in_addr = val,
+            0x0578 => self.pbus_out_addr = val,
             0x0580 => self.vdl_cur = val,
             0x0584 => self.vdl_next = val,
             0x05A4 => self.cel_next_ccb = val,

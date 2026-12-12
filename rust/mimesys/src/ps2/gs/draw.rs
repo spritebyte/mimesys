@@ -5,7 +5,7 @@
 //! Bilinear filtering, mipmaps and dithering come later (stage 5).
 
 use super::mem::{self, *};
-use super::{bits, Gs, Vertex, ALPHA_1, CLAMP_1, COLCLAMP, FBA_1, FOGCOL, FRAME_1, PABE, RGBAQ, SCISSOR_1, TEST_1, TEX0_1, TEX1_1, TEXA, ZBUF_1};
+use super::{bits, GsDraw, Vertex, ALPHA_1, CLAMP_1, COLCLAMP, FBA_1, FOGCOL, FRAME_1, PABE, RGBAQ, SCISSOR_1, TEST_1, TEX0_1, TEX1_1, TEXA, ZBUF_1};
 
 /// A primitive's settings, decoded once (everything the pixel pipeline needs per pixel)
 #[derive(Clone, Copy)]
@@ -26,6 +26,8 @@ pub struct Ctx {
     // the texture
     tbp: u32, tbw: u32, tpsm: u32, tcc: bool, tfx: u32,
     cpsm: u32, clut_base: u32,
+    /// which of the batch's CLUT versions it reads (`Batch::cl`; 0 = as the batch starts)
+    cv: u32,
     /// the wrap modes as (lo, hi, and, or): `wrap_k`
     wu: Wrap, wv: Wrap,
     ta0: i32, ta1: i32, aem: bool,
@@ -56,7 +58,7 @@ fn is16(psm: u32) -> bool { matches!(psm, PSMCT16 | PSMCT16S | PSMZ16 | PSMZ16S)
 
 fn pack16(c: u32) -> u32 { (c >> 3 & 31) | (c >> 11 & 31) << 5 | (c >> 19 & 31) << 10 | (c >> 31) << 15 }
 
-impl Gs {
+impl GsDraw {
     /// Bilinear filtering for context `k`, and whether that depends on RGBAQ's Q
     fn tex_linear(&self, k: usize) -> (bool, bool) {
         let r = &self.regs;
@@ -77,22 +79,24 @@ impl Gs {
     }
 
     /// The drawing settings, from the cache while no register they read has changed
-    fn ctx_now(&mut self) -> Ctx {
-        let (c, q_dep) = match self.ctx_cache {
-            Some(x) if cache_on() => x,
+    /// (shared, not copied: a Ctx is several hundred bytes and Jak and Daxter's title
+    /// queues ~130 K primitives a frame)
+    fn ctx_now(&mut self) -> std::sync::Arc<Ctx> {
+        let (c, q_dep) = match &self.ctx_cache {
+            Some((c, q)) if cache_on() => (c.clone(), *q),
             _ => {
-                let c = self.ctx();
+                let c = std::sync::Arc::new(self.ctx());
                 let k = bits(self.prim_attr(), 9, 1) as usize;
-                let x = (c, self.tex_linear(k).1);
-                self.ctx_cache = Some(x);
+                let q = self.tex_linear(k).1;
+                self.ctx_cache = Some((c.clone(), q));
                 self.ctx_gen += 1;
-                x
+                (c, q)
             }
         };
         if !q_dep { return c; }
         let k = bits(self.prim_attr(), 9, 1) as usize;
         self.ctx_gen += 1;
-        Ctx { linear: self.tex_linear(k).0, ..c }
+        std::sync::Arc::new(Ctx { linear: self.tex_linear(k).0, ..*c })
     }
 
     fn ctx(&self) -> Ctx {
@@ -137,6 +141,7 @@ impl Gs {
             tcc: tex0 >> 34 & 1 != 0, tfx: bits(tex0, 35, 2),
             // CPSM 1 (CT24) is a 32-bit CLUT too (PCSX2; KH1's logo screens use it)
             cpsm: if cpsm == 1 { 0 } else { cpsm }, clut_base: if cpsm <= 1 { (csa & 15) * 16 } else { csa * 16 },
+            cv: 0,
             wu: Wrap::new(bits(cl, 0, 2), 1 << bits(tex0, 26, 4).min(10), bits(cl, 4, 10), bits(cl, 14, 10)),
             wv: Wrap::new(bits(cl, 2, 2), 1 << bits(tex0, 30, 4).min(10), bits(cl, 24, 10), bits(cl, 34, 10)),
             ta0: bits(texa, 0, 8) as i32, ta1: bits(texa, 32, 8) as i32, aem: texa >> 15 & 1 != 0,
@@ -186,7 +191,10 @@ impl Gs {
         // already draws to (or this frame sharing pages with this Z buffer) could put one
         // byte in two threads' rows, so that flushes / draws alone
         let fr = Target { bp: c.fbp, bw: c.fbw, psm: c.fpsm, pages: pages_of(c.fbp, c.fbw, ph(c.fpsm), y0, y1) };
-        let zr = c.zte.then(|| Target { bp: c.zbp, bw: c.fbw, psm: c.zpsm, pages: pages_of(c.zbp, c.fbw, ph(c.zpsm), y0, y1) });
+        // (a Z buffer it neither tests (ALWAYS) nor writes (ZMSK) isn't touched: The Simpsons
+        // Hit & Run's loading screen copies to a CT16 frame at 0 with ZBUF 0 masked, so 660
+        // full-height columns a frame were drawn alone)
+        let zr = (c.zte && !(c.zmsk && c.ztst == 1 && z_unused_on())).then(|| Target { bp: c.zbp, bw: c.fbw, psm: c.zpsm, pages: pages_of(c.zbp, c.fbw, ph(c.zpsm), y0, y1) });
         let zalone = zr.as_ref().is_some_and(|z| z.pages.overlaps(&fr.pages));
         let mut alone = zalone;
         // (pixels in order, one at a time: its frame, Z or texture share pages)
@@ -264,8 +272,9 @@ impl Gs {
         self.batch.area += area;
         // (settings shared by consecutive primitives are stored once)
         let cg = self.ctx_gen;
-        if self.batch.ctxs.is_empty() || self.batch.last_gen != cg {
-            self.batch.ctxs.push(c);
+        let cv = self.batch.cl.len() as u32;
+        if self.batch.ctxs.is_empty() || self.batch.last_gen != cg || self.batch.ctxs.last().is_some_and(|x| x.cv != cv) {
+            self.batch.ctxs.push(Ctx { cv, ..*c });
             self.batch.last_gen = cg;
         }
         let ci = (self.batch.ctxs.len() - 1) as u32;
@@ -365,7 +374,7 @@ impl Gs {
         let nb = ((hi - lo) / band + 1) as usize;
         let single = n <= 1;
         let job = std::sync::Arc::new(Job {
-            cmds: batch.cmds, ctxs: batch.ctxs, clut: Default::default(), pclut: self.pend.clut.clone(),
+            cmds: batch.cmds, ctxs: batch.ctxs, cl: batch.cl, clut: Default::default(), pclut: self.pend.clut.clone(),
             vram: VramPtr(self.vram.as_mut_ptr()), snap: batch.snap, lo, nb, band, single,
             threads: if single { 1 } else { n.min(nb) },
             next: Default::default(), total: Default::default(), busy: Default::default(),
@@ -459,7 +468,23 @@ fn dispatcher() -> &'static std::sync::mpsc::Sender<Op> {
                 let done = match op {
                     Op::Draw(job, done) => {
                         let t0 = std::time::Instant::now();
-                        let _ = job.clut.set(job.pclut.lock().unwrap().clone());
+                        {
+                            // the batch's CLUT versions, each load reading VRAM as it is now
+                            // (earlier work is done; the batch writes no page a load reads
+                            // before it: `Gs::load_clut` flushes then)
+                            let mut p = job.pclut.lock().unwrap();
+                            let mut v: Vec<Box<[u32; 512]>> = Vec::with_capacity(job.cl.len() + 1);
+                            v.push(Box::new(p.as_slice().try_into().expect("CLUT size")));
+                            // SAFETY: as for tasks: the GS waits before touching VRAM itself
+                            let mem = unsafe { std::slice::from_raw_parts(job.vram.ptr() as *const u8, mem::VRAM_SIZE) };
+                            for l in &job.cl {
+                                let mut n = v.last().unwrap().clone();
+                                l.apply(mem, &mut n[..]);
+                                v.push(n);
+                            }
+                            p.copy_from_slice(&v.last().unwrap()[..]);
+                            let _ = job.clut.set(v);
+                        }
                         if let Some(p) = &job.snap {
                             // SAFETY: earlier work is done and this batch hasn't started
                             let (from, to) = (job.vram.ptr() as *const u8, snap_buf().ptr());
@@ -537,8 +562,10 @@ struct Job {
     lag: std::sync::atomic::AtomicU64,
     cmds: Vec<Cmd>,
     ctxs: Vec<Ctx>,
-    /// the CLUT as it is when the batch's turn comes
-    clut: std::sync::OnceLock<Vec<u32>>,
+    /// CLUT loads inside the batch, in order (`Batch::cl`)
+    cl: Vec<ClutLoad>,
+    /// the CLUT as it is when the batch's turn comes, then after each of `cl`
+    clut: std::sync::OnceLock<Vec<Box<[u32; 512]>>>,
     pclut: std::sync::Arc<std::sync::Mutex<Vec<u32>>>,
     vram: VramPtr,
     /// texture pages to read from a copy taken at the batch's turn (`snap_buf`)
@@ -581,7 +608,8 @@ impl Job {
         // the read: `push` flushes on either)
         let mem = unsafe { std::slice::from_raw_parts_mut(self.vram.ptr(), mem::VRAM_SIZE) };
         let mem: &mut [u8; mem::VRAM_SIZE] = mem.try_into().expect("VRAM");
-        let clut: &[u32; 512] = self.clut.get().expect("CLUT").as_slice().try_into().expect("CLUT size");
+        let cluts = self.clut.get().expect("CLUT");
+        let clut: &[u32; 512] = &cluts[0];
         // textures: the copy for a snapshot batch, else VRAM itself
         let tex = if self.snap.is_some() { snap_buf().ptr() as *const u8 } else { self.vram.ptr() as *const u8 };
         let mut r = Raster { vram: mem, tex, clut, y0: 0, y1: 2048, pixels: 0, sp: None };
@@ -592,20 +620,20 @@ impl Job {
                 let t = std::time::Instant::now();
                 r.y0 = self.lo + k as i32 * self.band;
                 r.y1 = r.y0 + self.band;
-                for cmd in &self.cmds { if cmd.y1 >= r.y0 && cmd.y0 < r.y1 { r.draw(&self.ctxs[cmd.ci as usize], cmd); } }
+                for cmd in &self.cmds { if cmd.y1 >= r.y0 && cmd.y0 < r.y1 { let c = &self.ctxs[cmd.ci as usize]; r.clut = &cluts[c.cv as usize]; r.draw(c, cmd); } }
                 v.push(t.elapsed().as_nanos() as u64);
             }
             let n = if self.alone { 1 } else { ((self.area / split_area()) as usize).clamp(1, bs.1) };
             bs.0.lock().unwrap().push((n, v));
         } else if self.single {
-            for cmd in &self.cmds { r.draw(&self.ctxs[cmd.ci as usize], cmd); }
+            for cmd in &self.cmds { let c = &self.ctxs[cmd.ci as usize]; r.clut = &cluts[c.cv as usize]; r.draw(c, cmd); }
         } else {
             loop {
                 let k = self.next.fetch_add(1, Relaxed);
                 if k >= self.nb { break; }
                 r.y0 = self.lo + k as i32 * self.band;
                 r.y1 = r.y0 + self.band;
-                for cmd in &self.cmds { if cmd.y1 >= r.y0 && cmd.y0 < r.y1 { r.draw(&self.ctxs[cmd.ci as usize], cmd); } }
+                for cmd in &self.cmds { if cmd.y1 >= r.y0 && cmd.y0 < r.y1 { let c = &self.ctxs[cmd.ci as usize]; r.clut = &cluts[c.cv as usize]; r.draw(c, cmd); } }
             }
         }
         self.total.fetch_add(r.pixels, Relaxed);
@@ -743,7 +771,87 @@ pub struct Cmd { ci: u32, k: Kind, y0: i32, y1: i32, seq: bool }
 /// `rl`: pages row-local sprites read from their own frame buffer (bp, bw, psm): each pixel
 /// row reads only itself, so the thread drawing that row keeps every read in order
 pub struct Batch { cmds: Vec<Cmd>, ctxs: Vec<Ctx>, last_gen: u64, area: u64, written: Pages, read: Pages, targets: Vec<Target>, snap: Option<Pages>,
-    rl: Option<(u32, u32, u32, Pages)> }
+    rl: Option<(u32, u32, u32, Pages)>,
+    /// CLUT loads between its primitives (`Gs::load_clut`, `clut_in_batch_on`)
+    pub(super) cl: Vec<ClutLoad> }
+
+/// A CLUT load (TEX0 CLD): `entries` from the buffer at `cbp` (CSM1) into the CLUT at CSA
+#[derive(Clone, Copy)]
+pub(super) struct ClutLoad { pub cbp: u32, pub cformat: u32, pub csa: u32, pub eight: bool }
+
+impl ClutLoad {
+    pub(super) fn apply(&self, vram: &[u8], clut: &mut [u32]) {
+        let entries = if self.eight { 256 } else { 16 };
+        if clut_fast_on() { self.apply_fast(vram, clut) } else { self.apply_slow(vram, clut) }
+    }
+    pub(super) fn apply_fast(&self, vram: &[u8], clut: &mut [u32]) {
+        let entries = if self.eight { 256 } else { 16 };
+        {
+            // the buffer's row / column address parts once (`Swz`), then each entry
+            let s = mem::Swz::new(self.cformat, self.cbp, 1);
+            let rows: [(usize, u32); 16] = std::array::from_fn(|y| s.row(y as u32));
+            let cols: [(usize, u32); 16] = std::array::from_fn(|x| s.col(x as u32));
+            let base = if self.cformat == mem::PSMCT32 { (self.csa & 15) * 16 } else { self.csa * 16 } as usize;
+            // CSM1 positions, y·16 + x: 8-bit indices swap bits 3 and 4 (16 x 16), 4-bit 8 x 2
+            const P8: [u8; 256] = {
+                let mut t = [0u8; 256];
+                let mut i = 0;
+                while i < 256 { t[i] = ((i & 0xE7) | (i & 8) << 1 | (i & 0x10) >> 1) as u8; i += 1; }
+                t
+            };
+            const P4: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23];
+            let perm: &[u8] = if self.eight { &P8 } else { &P4 };
+            let at = |p: u8| s.at(rows[(p >> 4) as usize], cols[(p & 15) as usize]);
+            if self.cformat == mem::PSMCT32 {
+                for (i, &p) in perm.iter().enumerate() { clut[(base + i) & 511] = mem::read_at(vram, mem::PSMCT32, at(p)); }
+            } else {
+                for (i, &p) in perm.iter().enumerate() { clut[(base + i) & 511] = mem::read_at(vram, mem::PSMCT16, at(p)); }
+            }
+            let _ = entries;
+        }
+    }
+    pub(super) fn apply_slow(&self, vram: &[u8], clut: &mut [u32]) {
+        let entries = if self.eight { 256 } else { 16 };
+        for i in 0..entries {
+            // CSM1: 8-bit indices swap bits 3 and 4 and fill 16 x 16; 4-bit fill 8 x 2
+            let (x, y) = if self.eight {
+                let j = (i & 0xE7) | (i & 8) << 1 | (i & 0x10) >> 1;
+                (j & 15, j >> 4)
+            } else {
+                (i & 7, i >> 3)
+            };
+            let v = mem::read(vram, self.cformat, x, y, self.cbp, 1);
+            // CSA offsets in 16-entry units (32-bit CLUTs use the first 256 slots)
+            let slot = (if self.cformat == mem::PSMCT32 { (self.csa & 15) * 16 } else { self.csa * 16 } + i) as usize % 512;
+            clut[slot] = v;
+        }
+    }
+    /// The pages it reads (its block's page and the next: an overestimate only flushes)
+    pub(super) fn pages(&self) -> Pages {
+        let mut p = Pages::default();
+        for n in [self.cbp >> 5, (self.cbp >> 5) + 1] { let n = (n & 511) as usize; p.0[n >> 6] |= 1 << (n & 63); }
+        p
+    }
+}
+
+impl Batch {
+    pub(super) fn has_cmds(&self) -> bool { !self.cmds.is_empty() }
+    pub(super) fn wrote(&self, p: &Pages) -> bool { self.written.overlaps(p) }
+}
+
+/// CLUT loads join the batch (each primitive reads the CLUT as it was when queued) unless
+/// the batch wrote the pages a load reads (Jak and Daxter's title loads ~7 400 CLUTs a
+/// frame, one per few primitives: each was a batch end). PS2_GS_CLUT_IN_BATCH=0 old
+/// CLUT loads through `Swz` address parts (PS2_GS_CLUT_FAST=0: `mem::read` per entry)
+fn clut_fast_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_GS_CLUT_FAST").map_or(true, |v| v.trim() != "0"))
+}
+
+pub(super) fn clut_in_batch_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_GS_CLUT_IN_BATCH").map_or(true, |v| v.trim() != "0"))
+}
 
 /// A buffer the batch draws to
 #[derive(Clone, Copy)]
@@ -751,7 +859,7 @@ struct Target { bp: u32, bw: u32, psm: u32, pages: Pages }
 
 /// A set of the 512 8 KB pages
 #[derive(Clone, Copy, Default)]
-pub struct Pages([u64; 8]);
+pub struct Pages(pub(super) [u64; 8]);
 
 impl std::ops::BitOr for Pages {
     type Output = Pages;
@@ -760,6 +868,21 @@ impl std::ops::BitOr for Pages {
 
 impl Pages {
     fn overlaps(&self, o: &Pages) -> bool { (0..8).any(|k| self.0[k] & o.0[k] != 0) }
+    /// `count` pages from `first` (< 512) on, wrapping at 512
+    pub(super) fn run(first: u32, count: u32) -> Pages {
+        if count >= 512 { return Pages([!0; 8]); }
+        let mut p = Pages::default();
+        let (mut n, mut left) = (first as usize, count as usize);
+        while left > 0 {
+            let (w, b) = (n >> 6, n & 63);
+            let take = (64 - b).min(left);
+            let m = if take == 64 { !0u64 } else { ((1u64 << take) - 1) << b };
+            p.0[w] |= m;
+            n = (n + take) & 511;
+            left -= take;
+        }
+        p
+    }
 }
 
 /// Page height of a format (pages are 64 or 128 pixels wide; `bw` is in 64s)
@@ -770,16 +893,29 @@ fn ph(psm: u32) -> i32 {
 /// The pages rows y0..=y1 of a buffer at block `bp` with width `bw` cover (whole rows of
 /// pages: an overestimate is only a needless flush)
 fn pages_of(bp: u32, bw: u32, ph: i32, y0: i32, y1: i32) -> Pages {
-    let mut p = Pages::default();
     let w = bw.max(1);
     let (r0, r1) = ((y0.max(0) / ph) as u32, (y1.max(0) / ph) as u32);
-    for r in r0..=r1.min(r0 + 64) {
-        for k in 0..w {
-            let n = ((bp / 32 + r * w + k) & 511) as usize;
-            p.0[n >> 6] |= 1 << (n & 63);
+    let r1 = r1.min(r0 + 64);
+    if !pages_run_on() {
+        let mut p = Pages::default();
+        for r in r0..=r1 {
+            for k in 0..w {
+                let n = ((bp / 32 + r * w + k) & 511) as usize;
+                p.0[n >> 6] |= 1 << (n & 63);
+            }
         }
+        return p;
     }
-    p
+    // rows r0..=r1, all w pages each: one run of page numbers (mod 512)
+    let first = bp / 32 + r0 * w;
+    let count = (r1 - r0 + 1) * w;
+    Pages::run(first & 511, count)
+}
+
+/// `pages_of` as one run of pages (PS2_GS_PAGES_RUN=0: page by page, as before)
+fn pages_run_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_GS_PAGES_RUN").map_or(true, |v| v.trim() != "0"))
 }
 
 /// Where a batch draws: the memory, the CLUT, the rows this thread owns
@@ -807,6 +943,7 @@ const T_32: u8 = 1;
 const T_8: u8 = 2;
 const T_4: u8 = 3;
 const T_ANY: u8 = 4;
+const T_16: u8 = 5;
 
 /// Z formats likewise (for the Z buffer's reads and writes): Z32, Z24, Z16, Z16S, any
 const Z_32: u8 = 0;
@@ -961,7 +1098,7 @@ fn fpsm_of<const F: u8>(c: &Ctx) -> u32 { match F { F_32 => PSMCT32, F_24 => PSM
 #[inline(always)]
 fn f16_of<const F: u8>(c: &Ctx) -> bool { match F { F_32 | F_24 => false, F_16 => true, _ => c.f16 } }
 #[inline(always)]
-fn tpsm_of<const T: u8>(c: &Ctx) -> u32 { match T { T_32 => PSMCT32, T_8 => PSMT8, T_4 => PSMT4, _ => c.tpsm } }
+fn tpsm_of<const T: u8>(c: &Ctx) -> u32 { match T { T_32 => PSMCT32, T_8 => PSMT8, T_4 => PSMT4, T_16 => PSMCT16, _ => c.tpsm } }
 
 /// A texture coordinate (whole texels) after the wrap mode, as one formula:: `(p.max(lo).min(hi) as u32 & and) | or`
 #[derive(Clone, Copy, Debug)]
@@ -1005,6 +1142,13 @@ fn sprite_tex_rows(c: &Ctx, a: &Vertex, b: &Vertex, y0: i32, y1: i32) -> Option<
     let (e0, e1) = (rows(v_at(y0)), rows(v_at(y1)));
     let (lo, hi) = (e0.0.min(e1.0), e0.1.max(e1.1));
     c.wv.range(lo, hi, c.th).map(|(a, b)| (a as i32, b as i32))
+}
+
+/// `PS2_GS_Z_UNUSED=0`: a masked Z buffer with an ALWAYS test still counts as drawn to
+/// (before 0446)
+fn z_unused_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_GS_Z_UNUSED").map_or(true, |v| v.trim() != "0"))
 }
 
 fn alone_log() -> bool {
@@ -1089,6 +1233,8 @@ impl Raster<'_> {
             PSMCT32 => self.draw_k::<F, T_32>(c, cmd),
             PSMT8 => self.draw_k::<F, T_8>(c, cmd),
             PSMT4 => self.draw_k::<F, T_4>(c, cmd),
+            // (The Simpsons Hit & Run's loading screen copies a CT16 picture ~20 M pixels a frame)
+            PSMCT16 => self.draw_k::<F, T_16>(c, cmd),
             _ => self.draw_k::<F, T_ANY>(c, cmd),
         }
     }

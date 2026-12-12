@@ -438,6 +438,14 @@ fn gs_frame_replay() {
 fn gs_frame_vram_dump() {
     let file = std::fs::read(std::env::var("PS2_GS_FRAME").unwrap()).unwrap();
     let mut gs = super::replay(&file).unwrap();
+    // GS_VRAM_START=file[,offset]: these 4 MB as VRAM before GS_FEED_FILE
+    if let Ok(f) = std::env::var("GS_VRAM_START") {
+        let mut it = f.split(',');
+        let d = std::fs::read(it.next().unwrap()).unwrap();
+        let off = it.next().map_or(0, |o| o.parse::<usize>().unwrap());
+        gs.flush();
+        gs.vram.copy_from_slice(&d[off..off + super::mem::VRAM_SIZE]);
+    }
     // GS_FEED_FILE=f (with GS_NOFEED=1): feed these GIF quadwords instead (e.g. a VIF1
     // replay's VIF_OUT) on top of the recorded start state
     if let Ok(f) = std::env::var("GS_FEED_FILE") {
@@ -445,6 +453,13 @@ fn gs_frame_vram_dump() {
         for c in d.chunks_exact(16) { gs.feed(u128::from_le_bytes(c.try_into().unwrap())); }
     }
     gs.flush();
+    // GS_VRAM_RAW=file[,offset]: dump from these 4 MB instead (e.g. a PCSX2 GS dump's state)
+    if let Ok(f) = std::env::var("GS_VRAM_RAW") {
+        let mut it = f.split(',');
+        let d = std::fs::read(it.next().unwrap()).unwrap();
+        let off = it.next().map_or(0, |o| o.parse::<usize>().unwrap());
+        gs.vram.copy_from_slice(&d[off..off + super::mem::VRAM_SIZE]);
+    }
     let a: Vec<String> = std::env::var("GS_DUMP").unwrap().split(',').map(|s| s.to_string()).collect();
     let n = |s: &str| u32::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
     let (bp, bw, psm, w, h) = (n(&a[0]), n(&a[1]), n(&a[2]), n(&a[3]), n(&a[4]));
@@ -456,6 +471,10 @@ fn gs_frame_vram_dump() {
             if std::env::var_os("GS_DUMP_ALPHA").is_some() {
                 let a = (p >> 24) as u8;
                 ppm.extend_from_slice(&[a, a, a]);
+            } else if psm & 0xF == 2 || psm & 0xF == 0xA {
+                // CT16 / CT16S: 5-bit channels
+                let c = |s: u32| ((p >> s & 31) << 3) as u8;
+                ppm.extend_from_slice(&[c(0), c(5), c(10)]);
             } else {
                 ppm.extend_from_slice(&[p as u8, (p >> 8) as u8, (p >> 16) as u8]);
             }
@@ -485,6 +504,51 @@ fn a_sprite_ending_on_a_page_edge_shares_its_batch() {
     gs.flush();
     assert_eq!(gs.flushes - f0, 1, "the 8 columns share one batch");
     assert_eq!(mem::read(&gs.vram, PSMCT32, 5, 447, 0, 10) & 0xFF, 0x80, "row 447 drawn");
+}
+
+/// A SIGNAL while CSR.SIGNAL is still set waits, and the GIF stops behind it, until the EE
+/// clears CSR.SIGNAL: then it lands (a second interrupt) and the data after it goes in.
+/// Soul Calibur II sends SIGNAL 1 twice in a row and counts both
+#[test]
+fn a_second_signal_waits_for_the_first_to_be_cleared() {
+    let mut gs = Gs::new();
+    let ad = |gs: &mut Gs, r: u64, v: u64| {
+        gs.feed(1u128 << 60 | 1u128 << 15 | 1 | 0xEu128 << 64);    // A+D, 1 register, EOP
+        gs.feed(v as u128 | (r as u128) << 64);
+    };
+    ad(&mut gs, SIGNAL as u64, 1 << 32 | 1);
+    assert_eq!(gs.csr & 1, 1);
+    ad(&mut gs, SIGNAL as u64, 1 << 32 | 1);
+    ad(&mut gs, LABEL as u64, 0xFFFF_FFFF << 32 | 0x55);          // behind the waiting SIGNAL
+    assert!(gs.sig_held());
+    assert_eq!(gs.siglblid >> 32, 0, "the LABEL waits too");
+    gs.csr_write(1);                                                // the EE clears SIGNAL
+    assert_eq!(gs.csr & 1, 1, "the second SIGNAL landed: set again");
+    assert!(!gs.sig_held());
+    assert_eq!(gs.siglblid >> 32, 0x55, "the data after it went in");
+}
+
+/// A masked Z buffer tested ALWAYS isn't touched, even where it shares the frame's pages:
+/// The Simpsons Hit & Run's loading screen draws columns into a CT16 frame at 0 with
+/// ZBUF 0 (masked); each column was drawn alone, ~660 a frame
+#[test]
+fn an_untouched_z_buffer_on_the_frame_shares_the_batch() {
+    let mut gs = Gs::new();
+    gs.write_reg(FRAME_1, 10 << 16 | 2 << 24);                  // FBP 0, 640 wide, CT16
+    gs.write_reg(ZBUF_1, 1 << 32);                              // ZBP 0 (the frame), ZMSK
+    gs.write_reg(SCISSOR_1, 639 << 16 | 447 << 48);
+    gs.write_reg(TEST_1, 1 << 16 | 1 << 17);                    // ZTE, ALWAYS
+    gs.flush();
+    let f0 = gs.flushes;
+    for k in 0..20u64 {
+        gs.write_reg(PRIM, 6);
+        gs.write_reg(RGBAQ, 0xFF);
+        gs.write_reg(XYZ2, (k * 32 * 16) | 1 << 32);
+        gs.write_reg(XYZ2, ((k + 1) * 32 * 16) | (448 * 16) << 16 | 1 << 32);
+    }
+    gs.flush();
+    assert_eq!(gs.flushes - f0, 1, "the 20 columns share one batch");
+    assert_eq!(mem::read(&gs.vram, PSMCT16, 0, 447, 0, 10) & 0x1F, 0x1F, "drawn");
 }
 
 /// Persona 3 FES draws its text twice at Z FFFF with ZTST GEQUAL: a Z equal at all three
@@ -594,4 +658,230 @@ fn an_in_place_horizontal_blur_shares_a_batch() {
     gs.flush();
     let n = gs.flushes - before;
     assert!(n <= 3 && gs.pixels > 30_000, "{n} flushes, {} pixels", gs.pixels);
+}
+
+/// Jak and Daxter's title loads a CLUT every few primitives: the loads join the batch and
+/// each sprite reads the CLUT as it was when it was queued; a load from pages the batch
+/// drew to still ends the batch first
+#[test]
+fn clut_loads_between_sprites_share_the_batch() {
+    let mut gs = Gs::new();
+    // T4 texture at block 0x100 (all index 1), CT32 CLUTs at blocks 0x200 / 0x240
+    for y in 0..16 { for x in 0..16 { mem::write(&mut gs.vram, PSMT4, x, y, 0x100, 1, 1); } }
+    mem::write(&mut gs.vram, PSMCT32, 1, 0, 0x200, 1, 0x8011_2233);
+    mem::write(&mut gs.vram, PSMCT32, 1, 0, 0x240, 1, 0x8044_5566);
+    gs.write_reg(FRAME_1, 4 << 16);                             // FBP 0, 256 wide, CT32
+    gs.write_reg(SCISSOR_1, 255 << 16 | 255 << 48);
+    gs.write_reg(TEST_1, 0);
+    gs.flush();
+    let f0 = gs.flushes;
+    // TEX0: TBP 100h, TBW 1, PSMT4, 16x16, TCC, DECAL, CBP cbp, CLD 1
+    let tex0 = |cbp: u64| 0x100 | 1 << 14 | (PSMT4 as u64) << 20 | 4 << 26 | 4 << 30 | 1 << 34 | 1 << 35 | cbp << 37 | 1 << 61;
+    let sprite = |gs: &mut Gs, x: u64| {
+        gs.write_reg(PRIM, 6 | 1 << 4 | 1 << 8);                // sprite, TME, FST
+        gs.write_reg(UV, 0);
+        gs.write_reg(XYZ2, x * 16);
+        gs.write_reg(UV, 16 * 16 | (16 * 16) << 16);
+        gs.write_reg(XYZ2, (x + 16) * 16 | (16 * 16) << 16);
+    };
+    for (k, cbp) in [0x200u64, 0x240, 0x200].into_iter().enumerate() {
+        gs.write_reg(TEX0_1, tex0(cbp));
+        sprite(&mut gs, 32 * k as u64);
+    }
+    gs.flush();
+    let on = draw::clut_in_batch_on();
+    if on { assert_eq!(gs.flushes - f0, 1, "the three sprites and two in-between loads share one batch"); }
+    for (k, want) in [0x8011_2233u32, 0x8044_5566, 0x8011_2233].into_iter().enumerate() {
+        assert_eq!(mem::read(&gs.vram, PSMCT32, 32 * k as u32 + 3, 5, 0, 4), want, "sprite {k} reads its own CLUT");
+    }
+    // a sprite drawing the CLUT entry into block 0x240's page (as a 64-wide frame there),
+    // then a load from it: the load must see the new value, so the batch ends first
+    let f1 = gs.flushes;
+    gs.write_reg(TEX0_1, tex0(0x200));
+    sprite(&mut gs, 0);
+    gs.write_reg(FRAME_1, 0x240 / 32 | 1 << 16);                // the CLUT's page as a 64-wide frame
+    gs.write_reg(PRIM, 6);
+    gs.write_reg(RGBAQ, 0x8077_8899);
+    gs.write_reg(XYZ2, 0);
+    gs.write_reg(XYZ2, 8 * 16 | (2 * 16) << 16);
+    gs.write_reg(FRAME_1, 4 << 16);
+    gs.write_reg(TEX0_1, tex0(0x240));
+    sprite(&mut gs, 64);
+    gs.flush();
+    if on { assert!(gs.flushes - f1 >= 2, "the load from drawn pages ended the batch"); }
+    assert_eq!(mem::read(&gs.vram, PSMCT32, 64 + 3, 5, 0, 4), 0x8077_8899, "the load saw the drawn CLUT");
+}
+
+/// 0453: CLUT loads through address parts read what `mem::read` per entry does, for
+/// every format, CSA and a spread of CBPs
+#[test]
+fn fast_clut_loads_match_the_entry_by_entry_reads() {
+    let mut vram = vec![0u8; mem::VRAM_SIZE];
+    let mut x = 0x1234_5678u32;
+    for b in vram.iter_mut() { x ^= x << 13; x ^= x >> 17; x ^= x << 5; *b = x as u8; }
+    for cformat in [PSMCT32, PSMCT16, PSMCT16S] {
+        for eight in [false, true] {
+            for csa in 0..32 {
+                for cbp in [0u32, 1, 4, 31, 32, 0x2F0, 0x3FFF, 0x1234] {
+                    let l = draw::ClutLoad { cbp, cformat, csa, eight };
+                    let (mut a, mut b) = (vec![7u32; 512], vec![7u32; 512]);
+                    l.apply_fast(&vram, &mut a);
+                    l.apply_slow(&vram, &mut b);
+                    assert!(a == b, "format {cformat:X} eight {eight} csa {csa} cbp {cbp:X}");
+                }
+            }
+        }
+    }
+}
+
+/// 0453: a run of pages is the pages one by one, wrapping at 512
+#[test]
+fn a_page_run_sets_each_page_once() {
+    for (first, count) in [(0u32, 1u32), (5, 64), (63, 2), (60, 200), (500, 20), (511, 1), (100, 511), (3, 512), (0, 700)] {
+        let p = draw::Pages::run(first, count);
+        let mut q = draw::Pages::default();
+        for k in 0..count.min(512) { let n = ((first + k) & 511) as usize; q.0[n >> 6] |= 1 << (n & 63); }
+        assert_eq!(p.0, q.0, "first {first} count {count}");
+    }
+}
+
+/// 0455: with the drawing half on its own thread, a SIGNAL still waits for the EE, the
+/// data behind it waits too, and a local -> host readback sees what was drawn before it
+#[test]
+fn the_gs_thread_keeps_signals_and_readbacks_in_order() {
+    let mut gs = Gs::new();
+    gs.use_thread(true);
+    assert!(gs.threaded());
+    let adq = |gs: &mut Gs, r: usize, v: u64| {
+        gs.feed(1u128 << 60 | 1u128 << 15 | 1 | 0xEu128 << 64);
+        gs.feed(v as u128 | (r as u128) << 64);
+    };
+    adq(&mut gs, SIGNAL, 1 << 32 | 1);
+    assert_eq!(gs.csr & 1, 1);
+    adq(&mut gs, SIGNAL, 1 << 32 | 1);
+    adq(&mut gs, LABEL, 0xFFFF_FFFF << 32 | 0x55);
+    assert!(gs.sig_held());
+    assert_eq!(gs.siglblid >> 32, 0, "the LABEL waits too");
+    gs.csr_write(1);
+    assert!(!gs.sig_held());
+    assert_eq!(gs.siglblid >> 32, 0x55, "the data after it went in");
+    // draw a sprite, then read its pixels back (all through the GIF)
+    gs.feed(gif_tag(7, false, None, 0, &[0xE]));
+    gs.feed(ad(FRAME_1, 1 << 16));                              // FBP 0, 64 wide, CT32
+    gs.feed(ad(SCISSOR_1, 63 << 16 | 63 << 48));
+    gs.feed(ad(TEST_1, 0));
+    gs.feed(ad(PRIM, 6));
+    gs.feed(ad(RGBAQ, 0x8012_3456));
+    gs.feed(ad(XYZ2, 0));
+    gs.feed(ad(XYZ2, 8 * 16 | (8 * 16) << 16));
+    gs.feed(gif_tag(4, false, None, 0, &[0xE]));
+    gs.feed(ad(BITBLTBUF, 0 | 1 << 16 | 0 << 24));
+    gs.feed(ad(TRXPOS, 2 | 3 << 16));
+    gs.feed(ad(TRXREG, 4 | 1 << 32));
+    gs.feed(ad(TRXDIR, 1));
+    assert_eq!(gs.readback.len(), 1, "the readback is there at once");
+    assert_eq!(gs.readback[0], 0x8012_3456_8012_3456_8012_3456_8012_3456u128);
+}
+
+/// 0455: a GIF stream drawn with the drawing half on its own thread leaves the same VRAM
+/// and batch count as drawn here
+#[test]
+fn the_gs_thread_draws_what_the_emulation_thread_draws() {
+    let run = |threaded: bool| {
+        let mut gs = Gs::new();
+        gs.use_thread(threaded);
+        let mut x = 0x2468_ACE1u32;
+        let mut rnd = |n: u32| { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x % n };
+        gs.feed(gif_tag(3, false, None, 0, &[0xE]));
+        gs.feed(ad(FRAME_1, 10 << 16));
+        gs.feed(ad(SCISSOR_1, 639 << 16 | 447 << 48));
+        gs.feed(ad(TEST_1, 0));
+        for k in 0..3000u64 {
+            gs.set_path(if k % 7 == 0 { 3 } else { 2 });
+            gs.feed(gif_tag(4, true, None, 0, &[0xE]));
+            gs.feed(ad(PRIM, 6 | if k % 3 == 0 { 1 << 6 } else { 0 }));
+            gs.feed(ad(RGBAQ, (rnd(1 << 24) | 0x40 << 24) as u64));
+            let (x0, y0) = (rnd(600) as u64, rnd(420) as u64);
+            gs.feed(ad(XYZ2, x0 * 16 | (y0 * 16) << 16));
+            gs.feed(ad(XYZ2, (x0 + 1 + rnd(40) as u64) * 16 | ((y0 + 1 + rnd(28) as u64) * 16) << 16));
+        }
+        gs.flush();
+        (gs.vram.clone(), gs.flushes)
+    };
+    let (a, fa) = run(false);
+    let (b, fb) = run(true);
+    assert_eq!(fa, fb);
+    assert!(a == b, "same VRAM");
+}
+
+/// 0455: frame-end readouts with the GS thread show the last frame's picture, exactly
+/// (the first call: its own frame), every run alike
+#[test]
+fn the_gs_thread_shows_the_last_frame() {
+    let hash = |out: &[u8]| out.iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3));
+    let run = |threaded: bool| {
+        let mut gs = Gs::new();
+        gs.use_thread(threaded);
+        gs.pregs[0] = 1;                                         // PMODE: circuit 1
+        gs.pregs[7] = 1 << 9;                                    // DISPFB1: FBP 0, 64 wide, CT32
+        gs.pregs[8] = (4 * 64 - 1) << 32 | 31u64 << 44 | 3 << 23; // DISPLAY1: 64 x 32 (MAGH 4)
+        let mut seen = Vec::new();
+        let mut out = Vec::new();
+        for f in 0..6u64 {
+            gs.feed(gif_tag(7, true, None, 0, &[0xE]));
+            gs.feed(ad(FRAME_1, 1 << 16));
+            gs.feed(ad(SCISSOR_1, 63 << 16 | 63 << 48));
+            gs.feed(ad(TEST_1, 0));
+            gs.feed(ad(PRIM, 6));
+            gs.feed(ad(RGBAQ, 0x8000_0010 | f << 8));
+            gs.feed(ad(XYZ2, 0));
+            gs.feed(ad(XYZ2, 64 * 16 | (32 * 16) << 16));
+            if threaded { gs.display_queued(&mut out); } else { gs.display(&mut out); }
+            seen.push(hash(&out));
+        }
+        seen
+    };
+    let exact = run(false);
+    assert_ne!(exact[1], exact[4], "the frames differ");
+    for _ in 0..20 {
+        let t = run(true);
+        assert_eq!(t, vec![exact[0], exact[0], exact[1], exact[2], exact[3], exact[4]]);
+    }
+}
+
+/// 0456: a slice of GIF data stops right after a write the EE sees (the caller looks at
+/// CSR there), and behind a waiting SIGNAL the rest waits, with or without the GS thread
+#[test]
+fn a_gif_slice_stops_after_a_signal() {
+    for threaded in [false, true] {
+        let mut gs = Gs::new();
+        gs.use_thread(threaded);
+        let tag = 1u128 << 60 | 1u128 << 15 | 1 | 0xEu128 << 64;
+        let adq = |r: usize, v: u64| v as u128 | (r as u128) << 64;
+        let qs = [tag, adq(SIGNAL, 1 << 32 | 1), tag, adq(SIGNAL, 1 << 32 | 1), tag, adq(LABEL, 0xFFFF_FFFF << 32 | 0x55), tag, adq(FINISH, 0)];
+        assert_eq!(gs.feed_slice(&qs), 2, "up to the first SIGNAL");
+        assert_eq!(gs.csr & 1, 1);
+        assert_eq!(gs.feed_slice(&qs[2..]), 2, "up to the second, which waits");
+        assert!(gs.sig_held());
+        assert_eq!(gs.feed_slice(&qs[4..]), 4, "the rest waits behind it");
+        assert_eq!(gs.siglblid >> 32, 0);
+        assert_eq!(gs.events() & 2, 0, "the FINISH waits too");
+        gs.csr_write(1);
+        assert_eq!(gs.siglblid >> 32, 0x55, "the LABEL went in");
+        assert_eq!(gs.events() & 2, 2, "and the FINISH");
+    }
+}
+
+/// 0458: a GIF tag starts PACKED Q at 1.0, so an RGBAQ sent before the packet's first ST
+/// doesn't take the last packet's Q (Maximo's PRESS START: the P came out as garbage)
+#[test]
+fn a_gif_tag_resets_q() {
+    let mut gs = Gs::new();
+    // PACKED ST with Q = 0.25, then a new tag: RGBAQ (no ST before it)
+    gs.feed(1u128 << 60 | 1u128 << 15 | 1 | 0x2u128 << 64);
+    gs.feed(0x3E80_0000u128 << 64);
+    gs.feed(1u128 << 60 | 1u128 << 15 | 1 | 0x1u128 << 64);
+    gs.feed(0x80u128);
+    let q = f32::from_bits((gs.regs[RGBAQ] >> 32) as u32);
+    assert_eq!(q, if std::env::var("PS2_GS_TAG_Q").is_ok_and(|v| v == "0") { 0.25 } else { 1.0 });
 }

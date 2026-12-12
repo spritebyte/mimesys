@@ -45,12 +45,23 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0433";
+const PATCH: &str = "0458";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
 const VBLANK_LINE: u32 = 240;
 const EE_PER_LINE: u32 = 18_740;
+
+/// Scan lines in the next field: NTSC interlaced has 525 a frame, so one field of the two
+/// gets 263 (`PS2_NTSC_525=0`: always 262, as before 0444). Guitar Hero's movie player
+/// counts HBLANKs with Timer 0 wrapping at 525 (ZRET, COMP 20Dh) and demuxes until
+/// "now + 43 lines": with 524-line frames its call drifted a line a frame against the
+/// timer until the deadline fell past the wrap and the loop never ended
+fn field_lines(smode2: u64, field: bool) -> u32 {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let on = *ON.get_or_init(|| std::env::var("PS2_NTSC_525").map_or(true, |v| v.trim() != "0"));
+    if on && smode2 & 1 != 0 && field { LINES + 1 } else { LINES }
+}
 /// `PS2_EE_EXACT_EVENTS=0`: JIT slices that end at a scan line's end / INT0 may run past it
 /// by up to a block (before 0418)
 fn exact_events() -> bool {
@@ -104,6 +115,8 @@ pub struct Ps2System {
     tick_last: [u64; 6],
     gs_flushes_last: u64,
     gs_busy_last: u64,
+    /// GS thread waits at the last report (`Gs::thread_wait`)
+    gs_thr_last: (u64, u64),
     gs_syncs_last: u64,
     /// GS dispatcher counters at the last report (`gs::draw::DSTAT`)
     gs_disp_last: [u64; 12],
@@ -253,6 +266,7 @@ impl Ps2System {
             tick_ns: [0; 6], tick_last: [0; 6],
             gs_flushes_last: 0,
             gs_busy_last: 0,
+            gs_thr_last: (0, 0),
             gs_syncs_last: 0,
             gs_disp_last: [0; 12],
             ipu_ns_last: 0,
@@ -450,7 +464,12 @@ impl Ps2System {
         lap(0, 0);
         let room = if dmac::vif1_waits_for_vif() { h.vif1.fifo_room() } else { None };
         h.dmac.vif1_room = room.unwrap_or(u32::MAX);
-        h.dmac.vif1_blocked = room == Some(0);
+        if room.is_none() { h.dmac.vif1_hold = false; }
+        h.dmac.vif1_blocked = room == Some(0) || room.is_some() && h.dmac.vif1_hold;
+        let room0 = if dmac::vif0_waits_for_vif() { h.vif0.fifo_room() } else { None };
+        h.dmac.vif0_room = room0.unwrap_or(u32::MAX);
+        if room0.is_none() { h.dmac.vif0_hold = false; }
+        h.dmac.vif0_blocked = room0 == Some(0) || room0.is_some() && h.dmac.vif0_hold;
         h.dmac.end_tick(ee);
         // DMA can reach VU0's memory (and VU1's while it isn't on its own thread)
         {
@@ -486,6 +505,7 @@ impl Ps2System {
             }
             h.vif_feed(true, &words);
         }
+        h.vif1_later_tick(ee);
         let vu = if prof { h.vu1.host_ns + h.vu0.host_ns - vu0 } else { 0 };
         lap(1, vu);
         // GIF PATH3: what the GIF channel moved goes to the GS (busy for ~2 cycles a qword)
@@ -505,9 +525,11 @@ impl Ps2System {
             gs::set_feed_path(3);
             h.gs.set_path(3);
             let src = std::mem::take(&mut h.dmac.gif_src);
-            for (i, v) in q.into_iter().enumerate() {
-                if !src.is_empty() { gs::set_feed_src(src.get(i).copied().unwrap_or(u32::MAX)); }
-                h.gs.feed(v);
+            if src.is_empty() { h.gs.feed_all(&q); } else {
+                for (i, v) in q.into_iter().enumerate() {
+                    gs::set_feed_src(src.get(i).copied().unwrap_or(u32::MAX));
+                    h.gs.feed(v);
+                }
             }
             gs::set_feed_src(u32::MAX);
             h.update_gs_irq();
@@ -572,6 +594,12 @@ impl Ps2System {
                 (self.hw.gs.flushes - self.gs_flushes_last) as f64 / frames, (self.hw.gs.syncs - self.gs_syncs_last) as f64 / frames,
                 gs::draw::draw_threads(), self.hw.gs.snaps);
             self.gs_syncs_last = self.hw.gs.syncs;
+            if self.hw.gs.threaded() {
+                let (ns, k) = self.hw.gs.thread_wait.get();
+                crate::dlog!("PS2:   GS thread: emulation waited for it {:.1} ms a frame ({:.1} waits a frame; PS2_GS_THREAD=0 turns it off)",
+                    (ns - self.gs_thr_last.0) as f64 / frames / 1e6, (k - self.gs_thr_last.1) as f64 / frames);
+                self.gs_thr_last = (ns, k);
+            }
             {
                 use std::sync::atomic::Ordering::Relaxed;
                 let d = &gs::draw::DSTAT;
@@ -971,6 +999,11 @@ impl Ps2System {
 }
 
 /// PS2_REC_JUNK=1: record every frame; save the two frames where junk first reaches the GS
+fn gs_trace_env() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var_os("GS_TRACE").is_some())
+}
+
 fn rec_junk() -> bool {
     static R: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *R.get_or_init(|| std::env::var("PS2_REC_JUNK").is_ok_and(|v| v != "0"))
@@ -980,6 +1013,10 @@ impl System for Ps2System {
     fn run_frame(&mut self, input: u32) {
         let t_frame = std::time::Instant::now();
         self.set_input(input);
+        // the GS's drawing half on its own thread, unless debugging needs it here (in order
+        // with the emulation's own logging)
+        let gs_here = gs_trace_env() || crate::common::cpu::r5900::tl_on() || gs::xfer_logging() || rec_junk();
+        self.hw.gs.use_thread(gs::thread_on() && !gs_here);
         if std::mem::take(&mut self.gs_rec_due) {
             self.hw.vu1_sync_all(mtvu::W_OTHER);
             self.hw.gs.flush();
@@ -995,7 +1032,8 @@ impl System for Ps2System {
                 self.hw.vif_rec = Some((state, Vec::new()));
             }
         }
-        for line in 0..LINES { self.run_line(line); }
+        let lines = field_lines(self.hw.gs.pregs[gs::SMODE2], self.hw.gs.field);
+        for line in 0..lines { self.run_line(line); }
         // VU1 on its own thread: done with the work queued by the last frame's end (all of
         // it with PS2_MTVU_LAG=0, or when this frame ends a recording or reports)
         if self.hw.gs.rec.is_some() {

@@ -73,6 +73,31 @@ pub fn vif1_waits_for_vif() -> bool {
     *C.get_or_init(|| std::env::var("PS2_VIF1_WAIT").map_or(true, |v| v.trim() != "0"))
 }
 
+/// VIF0's DMA waits for the VIF the same way (`PS2_VIF0_WAIT=0`: it doesn't, before 0441)
+pub fn vif0_waits_for_vif() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_VIF0_WAIT").map_or(true, |v| v.trim() != "0"))
+}
+
+/// The MFIFO drain also waits for a tag's data SPR_FROM hasn't written yet
+/// (`PS2_MFIFO_DATA_WAIT=0`: only for tags, before 0442)
+fn mfifo_data_wait() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_MFIFO_DATA_WAIT").map_or(true, |v| v.trim() != "0"))
+}
+
+fn end_restart_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_DMA_END_RESTART").map_or(true, |v| v.trim() != "0"))
+}
+
+/// MFIFO drain: a CNT tag's TADR follows MADR through its data (`PS2_MFIFO_TADR_FOLLOW=0`:
+/// TADR jumps past the data at the tag, as before 0445)
+fn mfifo_tadr_follow() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_MFIFO_TADR_FOLLOW").map_or(true, |v| v.trim() != "0"))
+}
+
 /// EE cycles a VIF1 quadword takes to reach its device (`PS2_DMA_END`, 0 = the
 /// transfer ends at once as before)
 fn end_cost() -> u32 {
@@ -137,12 +162,28 @@ pub struct Dmac {
     /// free room); `u32::MAX`: no limit
     #[serde(skip, default = "no_limit")]
     pub vif1_room: u32,
+    /// VIF1 stopped at a tag whose VIF code has the I bit: while the VIF is blocked the
+    /// channel doesn't fill its FIFO either (as PCSX2: Driver 3's next REF is a buffer
+    /// slot the stall's handler is about to refill)
+    #[serde(skip)]
+    pub vif1_hold: bool,
+    /// The same three for VIF0 (8-qw FIFO). Hitman: Blood Money's loader sends a VIF0
+    /// chain of VU0 jobs with an I-bit FLUSHE after each; its one handler (DMAC channel 0
+    /// and INTC VIF0) restarts a stalled VIF, and only a call that finds the VIF not
+    /// stalled marks the chain done. Our chain ended as soon as it started, so the DMA
+    /// end's call came at the first stall and the game waited forever after the intro
+    #[serde(skip)]
+    pub vif0_blocked: bool,
+    #[serde(skip, default = "no_limit")]
+    pub vif0_room: u32,
+    #[serde(skip)]
+    pub vif0_hold: bool,
 }
 
 impl Default for Dmac {
     fn default() -> Self {
         Self { ch: Default::default(), ctrl: 0, stat: 0, pcr: 0, sqwc: 0, rbsr: 0, rbor: 0, stadr: 0,
-            enable: 0x1201, gif_out: Vec::new(), gif_src: Vec::new(), vif0_out: Vec::new(), vif1_out: Vec::new(), vif1_src: Vec::new(), done: [0; 10], mfifo_empty: false, gif_hold: false, gif_one_packet: false, gif_left: 0, gif_eop: false, gif_stop: false, vif1_blocked: false, vif1_room: u32::MAX }
+            enable: 0x1201, gif_out: Vec::new(), gif_src: Vec::new(), vif0_out: Vec::new(), vif1_out: Vec::new(), vif1_src: Vec::new(), done: [0; 10], mfifo_empty: false, gif_hold: false, gif_one_packet: false, gif_left: 0, gif_eop: false, gif_stop: false, vif1_blocked: false, vif1_room: u32::MAX, vif1_hold: false, vif0_blocked: false, vif0_room: u32::MAX, vif0_hold: false }
     }
 }
 
@@ -207,6 +248,12 @@ static WCH: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new
 /// The IOP address of the SIF0 quadword being written (for PS2_DMA_WATCH)
 static SIF0_SRC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
 fn wch(n: usize) { if !dma_watch().is_empty() { WCH.store(n, std::sync::atomic::Ordering::Relaxed); } }
+
+/// PS2_VIF_TAG_IBIT=0: a VIF channel runs on past a tag whose VIF code has the I bit
+fn tag_ibit_stop() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_VIF_TAG_IBIT").map_or(true, |v| v.trim() != "0"))
+}
 
 fn mem_write(ram: &mut [u8], spr: &mut [u8], a: u32, v: u128) {
     if let Some((p, o)) = vu_slot(a) {
@@ -300,6 +347,17 @@ impl Dmac {
                     crate::common::cpu::r5900::tl(&format!("EE writes {} {reg} = {:08X} (pc {pc:08X}; CHCR was {:08X})",
                         CH_NAMES[n], v & mask, self.ch[n].chcr));
                 }
+                // A transfer that has moved all its data and only waits to end (`finish_later`)
+                // ends now when the EE starts the channel again (`PS2_DMA_END_RESTART=0`: the
+                // start was ignored, as for a running channel). Soul Calibur II restarts VIF1
+                // past each END tag once both paths' SIGNALs came in, ~1500 cycles after the
+                // END tag's data: the start was dropped, the old transfer ended later, and
+                // the rest of the frame (the character select menu) was never sent
+                if off & 0xF0 == 0 && self.ch[n].chcr & STR != 0 && self.ch[n].end_wait
+                    && mask & STR != 0 && v & STR != 0 && end_restart_on() {
+                    self.ch[n].end_wait = false;
+                    self.finish(n);
+                }
                 let c = &mut self.ch[n];
                 let merge = |old: u32| (old & !mask) | (v & mask);
                 match off & 0xF0 {
@@ -357,6 +415,13 @@ impl Dmac {
     /// again (black screen).
     fn finish_later(&mut self, n: usize) {
         let k = end_cost();
+        // VIF0: ends once the VIF has taken its data (`end_tick`), no extra delay
+        if n == VIF0 && vif0_waits_for_vif() {
+            let c = &mut self.ch[n];
+            c.end_wait = true;
+            c.end_in = 0;
+            return;
+        }
         // (only VIF1: PATH3's end gates VIF1's FLUSHA / MSKPATH3 waits, left as they were)
         if k == 0 || n != VIF1 { self.finish(n); return; }
         let c = &mut self.ch[n];
@@ -366,6 +431,11 @@ impl Dmac {
 
     /// Time passing for transfers waiting to end (`finish_later`)
     pub fn end_tick(&mut self, ee: u32) {
+        let c = &mut self.ch[VIF0];
+        if c.end_wait && !self.vif0_blocked {
+            c.end_wait = false;
+            if c.chcr & STR != 0 { self.finish(VIF0); }
+        }
         let c = &mut self.ch[VIF1];
         if !c.end_wait { return; }
         c.end_in = c.end_in.saturating_sub(ee);
@@ -414,6 +484,7 @@ impl Dmac {
                 SPR_FROM => self.spr_from(ram, spr),
                 IPU_FROM | IPU_TO | SIF2 => {}
                 VIF1 if self.ch[n].chcr & 1 == 0 || self.vif1_blocked => {}
+                VIF0 if self.vif0_blocked => {}
                 GIF if self.gif_hold && !self.gif_one_packet => {}
                 VIF1 | GIF if self.mfifo_drain() == Some(n) && self.ch[n].chcr >> 2 & 1 == 1 => self.mfifo(n, ram, spr, sif),
                 _ => self.source(n, ram, spr, sif),
@@ -449,6 +520,10 @@ impl Dmac {
                 if n == VIF1 && self.vif1_room != u32::MAX {
                     if self.vif1_room == 0 { return; }
                     self.vif1_room -= 1;
+                }
+                if n == VIF0 && self.vif0_room != u32::MAX {
+                    if self.vif0_room == 0 { return; }
+                    self.vif0_room -= 1;
                 }
                 let a = self.ch[n].madr;
                 let q = mem_read(ram, spr, a);
@@ -542,6 +617,16 @@ impl Dmac {
                 } else {
                     let hi = (tag >> 64) as u64;
                     self.sink_tag(n, hi, sif);
+                    // a VIF code with the I bit in the tag: the VIF stalls on it, and the
+                    // channel only goes on as far as the VIF's FIFO. Stop here so the VIF
+                    // takes it (then `vif1_blocked` holds the channel). Driver 3's movie
+                    // chain has NOP+I every 8 macroblocks: the handler refills the 8-slot
+                    // buffer from the IPU before the next 8 REF uploads; running on read
+                    // every slot of the picture before the first refill
+                    if (n == VIF1 || n == VIF0) && (hi as u32 >> 31 != 0 || hi >> 63 != 0) && tag_ibit_stop() {
+                        if n == VIF1 { self.vif1_hold = true; } else { self.vif0_hold = true; }
+                        return;
+                    }
                 }
             }
             guard += 1;
@@ -781,18 +866,29 @@ impl Dmac {
     /// The MFIFO drain (VIF1 or GIF in source chain mode): tags come from the ring buffer
     /// at TADR (wrapping), up to where SPR_FROM has written (its MADR); CNT / NEXT / END
     /// data follows the tag in the ring, REF / REFS / REFE data is read where it lies.
-    /// Caught up: the channel waits (STR stays set), D_STAT MEIS once.
+    /// Caught up (at a tag, or inside a tag's data): the channel waits (STR stays set),
+    /// D_STAT MEIS once.
     fn mfifo(&mut self, n: usize, ram: &mut [u8], spr: &mut [u8], sif: &mut Sif) {
         let mut guard = 0;
         loop {
             while self.ch[n].qwc > 0 {
                 let (a, rd) = (self.ch[n].madr, self.ch[n].ring_data);
+                // a tag's data in the ring that SPR_FROM hasn't written yet: wait for it
+                // (Guitar Hero writes each tag and its data with separate 1-qw SPR_FROM
+                // transfers; reading on took stale data, ran TADR past MADR into an old
+                // END tag and stopped VIF1, then the game waited for ring room forever)
+                if rd && mfifo_data_wait() && self.ring(a) == self.ring(self.ch[SPR_FROM].madr) {
+                    if !self.mfifo_empty { self.mfifo_empty = true; self.stat |= 1 << 14; }
+                    return;
+                }
                 let q = mem_read(ram, spr, a);
                 self.sink(n, q, ram, spr, sif);
                 let next = a.wrapping_add(16);
                 let c_madr = if rd { self.ring(next) } else { next };
                 let c = &mut self.ch[n];
                 c.madr = c_madr;
+                // (a CNT's TADR is the read position in the ring: see the tag below)
+                if rd && c.chcr >> 28 & 7 == 1 && mfifo_tadr_follow() { c.tadr = c_madr; }
                 c.qwc -= 1;
                 guard += 1;
                 if guard > 0x10_0000 { return; }
@@ -818,7 +914,15 @@ impl Dmac {
             let mut end = false;
             match id {
                 0 => { c.madr = addr; c.ring_data = false; c.tadr = after; end = true; }   // refe
-                1 => { c.madr = after; c.ring_data = true; c.tadr = after_data; }          // cnt
+                // cnt: TADR moves with MADR through the data (ends at the next tag). Guitar
+                // Hero ("I Wanna Be Sedated") measures ring room as (TADR - SPR_FROM MADR):
+                // with TADR already past a CNT's unwritten data it saw too little room to
+                // write that data, and the drain waited for it forever
+                1 => {
+                    c.madr = after;
+                    c.ring_data = true;
+                    c.tadr = if mfifo_tadr_follow() { after } else { after_data };
+                }
                 2 => { c.madr = after; c.ring_data = true; c.tadr = addr; }                // next
                 3 | 4 => { c.madr = addr; c.ring_data = false; c.tadr = after; }           // ref / refs
                 7 => { c.madr = after; c.ring_data = true; c.tadr = after_data; end = true; } // end

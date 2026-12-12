@@ -43,6 +43,19 @@ pub struct ThreeDoBus {
     pub pbus_dma_count: u32,
     #[serde(skip)]
     pub cel_log: std::collections::BTreeSet<(u32, u32, u32, u32)>,
+    pub pbus_delay: u32,
+    pub pbus_pending_job: Option<(u32, u32)>,
+    #[serde(skip)]
+    pub pbus_reader_pc: u32,
+    #[serde(skip)]
+    pub pbus_reads_late: u32,
+    pub xbus_dma_delay: u32,
+    #[serde(skip)]
+    pub xbus_dma_count: u32,
+    #[serde(skip)]
+    pub b0_read_hit: bool,
+    #[serde(skip)]
+    pub b0_reader_pc: u32,
 }
 
 struct BitReader<'a> {
@@ -97,6 +110,14 @@ impl ThreeDoBus {
             sport_src: 0,
             pbus_dma_count: 0,
             cel_log: Default::default(),
+            pbus_delay: 0,
+            pbus_pending_job: Some((0, 0)),
+            pbus_reader_pc: 0,
+            pbus_reads_late: 0,
+            xbus_dma_delay: 0,
+            xbus_dma_count: 0,
+            b0_read_hit: false,
+            b0_reader_pc: 0,
         }
     }
 
@@ -105,10 +126,16 @@ impl ThreeDoBus {
         self.vram.fill(0);
         self.rom_overlay = true;
         self.madam.reset();
-        self.clio.reset();
+        self.clio.reset(); 
         self.xbus.reset();
         self.cycles = 0;
         self.last_tick = 0;
+        self.pbus_delay = 0;
+        self.pbus_pending_job = Some((0, 0));
+        self.pbus_reader_pc = 0;
+        self.pbus_reads_late = 0;
+        self.xbus_dma_delay = 0;
+        self.xbus_dma_count = 0;
     }
 
     /// Re-attach non-serialized assets after loading a save state.
@@ -124,6 +151,15 @@ impl ThreeDoBus {
         if delta > 0 {
             self.clio.step_timers(delta);
         }
+        if self.pbus_delay > 0 {
+            self.pbus_delay = self.pbus_delay.saturating_sub(delta);
+            if self.pbus_delay == 0 {
+                if let Some((in_addr, len)) = self.pbus_pending_job.take() {
+                    self.run_pbus_dma(in_addr, len);
+                }
+            }
+        }
+        self.step_xbus_dma(delta);
     }
 
     #[inline]
@@ -134,42 +170,68 @@ impl ThreeDoBus {
 
     fn read32_raw(&mut self, addr: u32) -> u32 {
         let a = addr & !3;
+        let mut val = 0;
+
+ if self.xbus_dma_count >= 1
+    && self.b0_reader_pc == 0
+    && (0x001F_90A0..0x001F_98A0).contains(&addr)
+{
+    self.b0_read_hit = true;
+}
+
         match a {
-            0x0000_0000..=0x000F_FFFF if self.rom_overlay => be32(&self.bios, a as usize),
-            0x0000_0000..=0x001F_FFFF => be32(&self.dram, (a as usize) & (DRAM_SIZE - 1)),
-            0x0020_0000..=0x002F_FFFF => be32(&self.vram, (a as usize - 0x0020_0000) & (VRAM_SIZE - 1)),
-            0x0030_0000..=0x00FF_FFFF => 0, // Unpopulated RAM/VRAM probe space
-            0x0300_0000..=0x030F_FFFF => be32(&self.bios, (a as usize - 0x0300_0000) & (BIOS_SIZE - 1)),
-            0x0310_0000..=0x0313_FFFF => be32(&self.slowbus, (a - 0x0310_0000) as usize),
+            0x0000_0000..=0x000F_FFFF if self.rom_overlay => { val = be32(&self.bios, a as usize); },
+            0x0000_0000..=0x001F_FFFF => {
+                val = be32(&self.dram, (a as usize) & (DRAM_SIZE - 1));
+            }
+            0x0020_0000..=0x002F_FFFF => { val = be32(&self.vram, (a as usize - 0x0020_0000) & (VRAM_SIZE - 1)) },
+            0x0030_0000..=0x00FF_FFFF => { val = 0 }, // Unpopulated RAM/VRAM probe space
+            0x0300_0000..=0x030F_FFFF => { val = be32(&self.bios, (a as usize - 0x0300_0000) & (BIOS_SIZE - 1)) },
+            0x0310_0000..=0x0313_FFFF => { val = be32(&self.slowbus, (a - 0x0310_0000) as usize); },
             0x0314_0000..=0x0317_FFFF => {
                 let idx = ((a - 0x0314_0000) >> 2) as usize;
-                self.nvram.get(idx).copied().unwrap_or(0) as u32
+                val = self.nvram.get(idx).copied().unwrap_or(0) as u32;
             }
-            0x0318_0000..=0x031B_FFFF => 0, // Slowbus 2 / Diag
+            0x0318_0000..=0x031B_FFFF => { val = 0; }, // Slowbus 2 / Diag
             0x0320_0000..=0x0320_FFFF => {
                 // Latch 2 KB VRAM page (512 pages * 2048 bytes = 1 MB VRAM)
                 self.sport_src = (a & 0x07FC) << 9;
-                0
+                val = 0;
             }
             0x0330_0000..=0x033F_FFFF => {
                 let (v, ok) = self.madam.read32(a);
                 if !ok && self.trace_mmio { self.unhandled_mmio.insert(('R', a)); }
-                v
+                val = v;
             }
             0x0340_0000..=0x034F_FFFF => {
                 let (v, ok) = self.clio.read32(a, &mut self.xbus);
                 if !ok && self.trace_mmio { self.unhandled_mmio.insert(('R', a)); }
-                v
+                val = v;
             }
             _ => {
                 if self.trace_mmio { self.unhandled_mmio.insert(('R', a)); }
-                0
+                val = 0;
             }
         }
+        if (self.xbus_dma_count == 1 || self.xbus_dma_count == 2) &&
+        ((0x0330_0540..=0x0330_054C).contains(&addr) || addr == 0x0340_0304) {
+            println!("  [dma={}] R {addr:08X} -> {val:08X}", self.xbus_dma_count);
+        }
+        val
     }
 
     fn write32_raw(&mut self, addr: u32, val: u32) {
         let a = addr & !3;
+
+if addr == 0x0340_0050 || addr == 0x0340_0300 {
+    println!("CLIO W {addr:08X} = {val:08X}");
+}
+
+if (self.xbus_dma_count == 1 || self.xbus_dma_count == 2) &&
+   ((0x0330_0540..=0x0330_054C).contains(&addr) || addr == 0x0340_0304 || addr == 0x0340_030) {
+    println!("  [dma={}] W {addr:08X} = {val:08X}", self.xbus_dma_count);
+}
+
         match a {
             0x0000_0000..=0x001F_FFFF => {
                 self.rom_overlay = false;
@@ -193,8 +255,9 @@ impl ThreeDoBus {
                 if !self.madam.write32(a, val) && self.trace_mmio {
                     self.unhandled_mmio.insert(('W', a));
                 }
-                if let Some((in_addr, len)) = self.madam.take_pbus_dma() {
-                    self.run_pbus_dma(in_addr, len);
+                if let Some(job) = self.madam.take_pbus_dma() {
+                    self.pbus_pending_job = Some(job);
+                    self.pbus_delay = 1000; // ~1 scanline at 12.5 MHz
                 }
                 if self.madam.take_cel_kick() {
                     self.run_cel_engine();
@@ -260,13 +323,18 @@ impl ThreeDoBus {
 
     fn run_pbus_dma(&mut self, in_addr: u32, len: u32) {
         self.pbus_dma_count += 1;
-        let base = (in_addr as usize) & (DRAM_SIZE - 1);
-        let count = ((len as usize)+4).min(DRAM_SIZE - base);
-        self.dram[base..base + count].fill(0);
-        let pads = self.madam.pbus_in[0].to_be_bytes();
-        let n = count.min(4);
-        self.dram[base..base + n].copy_from_slice(&pads[..n]);
-        self.clio.irq0_bits |= 1 << 29; // PBUS / Control Port DMA complete
+        let in_base = (in_addr as usize) & (DRAM_SIZE - 1);
+        let count = ((len as usize) + 4).min(DRAM_SIZE - in_base);
+
+        self.dram[in_base..in_base + count].fill(0);
+        if count > 4 {
+            let pads = self.madam.pbus_in[0].to_be_bytes();
+            let n = (count - 4).min(2); // Player 1 16-bit joypad packet at offset +4
+            self.dram[in_base + 4..in_base + 4 + n].copy_from_slice(&pads[..n]);
+        }
+
+        self.madam.pbus_in_addr = in_addr.wrapping_add(count as u32);
+        self.clio.irq0_bits |= 1 << 30;
     }
 
     fn cel_read8(&self, addr: u32) -> u8 {
@@ -588,11 +656,92 @@ impl ThreeDoBus {
             cur_ccb = next_ccb;
         }
     }
+
+    fn step_xbus_dma(&mut self, delta: u32) {
+        const DMA_EXP_EN: u32 = 1 << 20;
+        if (self.clio.dma_enable & DMA_EXP_EN) == 0 || self.xbus.data_fifo.is_empty() {
+            self.xbus_dma_delay = 0;
+            return;
+        }
+        if self.xbus_dma_delay == 0 {
+            self.xbus_dma_delay = 2000; // ~2 scanlines before completing
+            return;
+        }
+        self.xbus_dma_delay = self.xbus_dma_delay.saturating_sub(delta);
+        if self.xbus_dma_delay > 0 {
+            return;
+        }
+
+        let target_len = (self.madam.xbus_dma_len.wrapping_add(4)) as usize;
+        let to_copy = target_len.min(self.xbus.data_fifo.len());
+        let mut addr = self.madam.xbus_dma_addr;
+
+        if self.xbus_dma_count < 10 {
+            let head: Vec<u8> = self.xbus.data_fifo.iter().take(16).copied().collect();
+            println!(
+                "XBUS DMA #{}: addr={:08X} len={:X} (target={}) fifo={} head={:02X?}",
+                self.xbus_dma_count + 1,
+                self.madam.xbus_dma_addr,
+                self.madam.xbus_dma_len,
+                target_len,
+                self.xbus.data_fifo.len(),
+                head,
+            );
+        }
+
+        for _ in 0..to_copy {
+            let b = self.xbus.data_fifo.pop_front().unwrap();
+            if addr < DRAM_SIZE as u32 {
+                self.dram[addr as usize] = b;
+            } else if (0x0020_0000..0x0030_0000).contains(&addr) {
+                self.vram[(addr as usize - 0x0020_0000) & (VRAM_SIZE - 1)] = b;
+            }
+            addr = addr.wrapping_add(1);
+        }
+
+        self.madam.xbus_dma_addr = addr;
+        self.xbus_dma_count += 1;
+
+        if to_copy >= target_len {
+            if self.madam.xbus_dma_next_len != 0 {
+                self.madam.xbus_dma_addr = self.madam.xbus_dma_next_addr;
+                self.madam.xbus_dma_len = self.madam.xbus_dma_next_len;
+                self.madam.xbus_dma_next_len = 0;
+            } else {
+                self.madam.xbus_dma_len = 0xFFFF_FFFC;
+                self.clio.dma_enable &= !DMA_EXP_EN;
+                self.clio.irq0_bits |= crate::threedo::clio::IRQ0_EXPDMA;
+            }
+        } else {
+            self.madam.xbus_dma_len = self.madam.xbus_dma_len.wrapping_sub(to_copy as u32);
+        }
+        self.xbus.complete_read_status();
+        if self.xbus.take_irq() {
+            self.clio.irq0_bits |= crate::threedo::clio::IRQ0_EXP;
+        }
+
+        if self.xbus_dma_count == 2 {
+            println!(
+                "XBUS DMA #2 DONE: addr={:08X} len={:08X} next_len={:08X} dma_en={:08X} stat_fifo={:02X?}",
+                self.madam.xbus_dma_addr,
+                self.madam.xbus_dma_len,
+                self.madam.xbus_dma_next_len,
+                self.clio.dma_enable,
+                self.xbus.status_fifo,
+            );
+        }
+    }
 }
 
 impl ArmBus for ThreeDoBus {
     fn read8(&mut self, addr: u32, access: u8) -> u8 {
         self.charge(access);
+if self.xbus_dma_count >= 1
+    && self.b0_reader_pc == 0
+    && (0x001F_90A0..0x001F_98A0).contains(&addr)
+{
+    self.b0_read_hit = true;
+}
         match addr {
             0x0000_0000..=0x000F_FFFF if self.rom_overlay => self.bios[addr as usize],
             0x0000_0000..=0x001F_FFFF => self.dram[(addr as usize) & (DRAM_SIZE - 1)],
@@ -607,6 +756,12 @@ impl ArmBus for ThreeDoBus {
 
     fn read16(&mut self, addr: u32, access: u8) -> u16 {
         self.charge(access);
+if self.xbus_dma_count >= 1
+    && self.b0_reader_pc == 0
+    && (0x001F_90A0..0x001F_98A0).contains(&addr)
+{
+    self.b0_read_hit = true;
+}
         let shift = if addr & 2 == 0 { 16 } else { 0 };
         ((self.read32_raw(addr) >> shift) & 0xFFFF) as u16
     }

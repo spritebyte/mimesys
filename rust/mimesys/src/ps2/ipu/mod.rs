@@ -198,6 +198,30 @@ struct Mode {
     idp: u32,
 }
 
+/// Debugging: PS2_IPU_REC=file records register writes ('W' addr value), CPU FIFO writes
+/// ('F' qw) and IPU_TO quadwords as the IPU takes them ('Q' qw), up to 64 MB, for the
+/// ignored test `ipu_replay` (IPU_REC=file)
+fn rec_file() -> Option<&'static std::sync::Mutex<(std::io::BufWriter<std::fs::File>, usize)>> {
+    static F: std::sync::OnceLock<Option<std::sync::Mutex<(std::io::BufWriter<std::fs::File>, usize)>>> = std::sync::OnceLock::new();
+    F.get_or_init(|| std::env::var("PS2_IPU_REC").ok().and_then(|p| std::fs::File::create(p).ok())
+        .map(|f| std::sync::Mutex::new((std::io::BufWriter::new(f), 0)))).as_ref()
+}
+fn rec(tag: u8, words: &[u32]) {
+    let Some(m) = rec_file() else { return };
+    use std::io::Write;
+    let mut g = m.lock().unwrap();
+    if g.1 > 64 << 20 { return; }
+    let mut b = vec![tag];
+    for w in words { b.extend(w.to_le_bytes()); }
+    g.1 += b.len();
+    let _ = g.0.write_all(&b);
+    if tag == b'W' { let _ = g.0.flush(); }
+}
+fn rec_q(tag: u8, q: u128) {
+    if rec_file().is_none() { return; }
+    rec(tag, &[q as u32, (q >> 32) as u32, (q >> 64) as u32, (q >> 96) as u32]);
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Ipu {
     /// IPU_CTRL's writable bits (16-29) and ECD / SCD
@@ -237,6 +261,12 @@ pub struct Ipu {
     /// the input FIFO's size when the command starved (no retry until it changes)
     #[serde(skip)]
     starved_len: usize,
+    /// IDEC pacing: steps (ticks) saved up for the next macroblock (`idec_ticks`)
+    #[serde(skip)]
+    idec_credit: u32,
+    /// IDEC pacing off (the replay test)
+    #[serde(skip)]
+    pub no_pace: bool,
 }
 
 impl Default for Ipu {
@@ -245,6 +275,7 @@ impl Default for Ipu {
             ctrl: 0, busy: false, cmd: 0, data: 0, last: u32::MAX, cbp: 0, iq: vec![16; 64], niq: vec![16; 64],
             vq: vec![0; 16], th0: 0, th1: 0, dc: [128; 3], idec_mbs: 0, idec_qsc: 0, fifo_in: VecDeque::new(), bp: 0,
             fifo_out: VecDeque::new(), counts: [0; 10], errors: 0, starved: false, starved_len: 0,
+            idec_credit: 0, no_pace: false,
         }
     }
 }
@@ -297,6 +328,7 @@ impl Ipu {
 
     /// A register write; true when it finished a command at once (an IPU interrupt)
     pub fn write(&mut self, a: u32, v: u32) -> bool {
+        rec(b'W', &[a & 0xFF, v]);
         match a & 0xFF {
             0x00 => {
                 self.ctrl &= !(CTRL_ECD | CTRL_SCD);
@@ -322,6 +354,7 @@ impl Ipu {
                         self.starved = false;
                         self.idec_mbs = 0;
                         self.idec_qsc = v >> 16 & 0x1F;
+                        self.idec_credit = idec_ticks();
                         // FDEC / VDEC take a few cycles on the hardware: done at once when
                         // the input FIFO holds the bits (else on the next step, which can
                         // pull from IPU_TO). Gran Turismo 3's decoder issues ~100 K FDECs a
@@ -367,7 +400,7 @@ impl Ipu {
     }
 
     /// The CPU writing the input FIFO (1000_7010)
-    pub fn fifo_write(&mut self, q: u128) { self.fifo_in.push_back(q); }
+    pub fn fifo_write(&mut self, q: u128) { rec_q(b'F', q); self.fifo_in.push_back(q); }
 
     /// The CPU reading the output FIFO (1000_7000)
     pub fn fifo_read(&mut self) -> u128 { self.fifo_out.pop_front().unwrap_or(0) }
@@ -377,16 +410,18 @@ impl Ipu {
     pub fn step(&mut self, dmac: &mut Dmac, ram: &mut [u8], spr: &mut [u8]) -> bool {
         while self.fifo_in.len() < 8 {
             match dmac.ipu_to_pull(ram, spr) {
-                Some(q) => self.fifo_in.push_back(q),
+                Some(q) => { rec_q(b'Q', q); self.fifo_in.push_back(q) }
                 None => break,
             }
         }
         let mut done = false;
+        // (no decoding while a macroblock waits in the output FIFO)
+        if self.busy && self.cmd >> 28 == IDEC && self.fifo_out.len() < 64 { self.idec_credit = (self.idec_credit + 1).min(64); }
         // a starved command waits for new input (decoding it again every step cost
         // Gran Turismo 3 ~30 ms a frame while its decoder waited)
         let waiting = self.starved && self.fifo_in.len() == self.starved_len && self.fifo_in.len() < 8;
         if self.busy && !waiting {
-            let mut pull = || dmac.ipu_to_pull(ram, spr);
+            let mut pull = || { let q = dmac.ipu_to_pull(ram, spr); if let Some(q) = q { rec_q(b'Q', q); } q };
             done = self.run(&mut pull);
             if done { self.busy = false; }
         }
@@ -556,6 +591,16 @@ impl Ipu {
         let dte = v >> 26 & 1 != 0;
         let ofm = v >> 27 & 1 != 0;
         loop {
+            // the hardware decodes a macroblock in a while and holds 8 quadwords of output:
+            // one macroblock waits in the FIFO, and the next is decoded `idec_ticks` steps
+            // later. Driver 3 reuses an 8-macroblock buffer (IPU_FROM fills it, then a GIF
+            // chain uploads it): a whole picture decoded at once overwrote it 120 times
+            // before the first upload read it
+            let pace = idec_ticks();
+            if pace > 0 && !self.no_pace {
+                if self.fifo_out.len() >= 64 || self.idec_credit < pace { return false; }
+                self.idec_credit -= pace;
+            }
             let start = self.bp;
             let mut fifo = std::mem::take(&mut self.fifo_in);
             let mut qsc = self.idec_qsc;
@@ -649,6 +694,13 @@ impl Ipu {
 /// bytes); true when 00 00 01 is there
 /// FDEC / VDEC finish at once when their bits are in the FIFO (`PS2_IPU_NOW=0`: on the
 /// next step as before)
+/// IPU steps (EE slices) per IDEC macroblock; PS2_IPU_IDEC_TICKS=0: the whole slice at once
+/// (before 0436)
+fn idec_ticks() -> u32 {
+    static V: OnceLock<u32> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("PS2_IPU_IDEC_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(4))
+}
+
 fn immediate() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("PS2_IPU_NOW").map_or(true, |v| v != "0"))

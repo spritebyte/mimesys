@@ -122,6 +122,24 @@ impl System for ThreeDoSystem {
                 self.cpu.fiq_line = self.bus.clio.fiq_pending();
                 let before = self.bus.cycles;
                 self.cpu.step(&mut self.bus);
+if self.bus.b0_read_hit {
+    self.bus.b0_read_hit = false;
+    let pc = self.cpu.pc() & !3;
+    self.bus.b0_reader_pc = pc;
+    println!(
+        "B0 READ @ frame={} PC={pc:08X} R0={:08X} R1={:08X} R2={:08X} R3={:08X} LR={:08X}",
+        self.current_frame,
+        self.cpu.r[0],
+        self.cpu.r[1],
+        self.cpu.r[2],
+        self.cpu.r[3],
+        self.cpu.r[14],
+    );
+for a in (0x0002_A040u32..0x0002_A160).step_by(4) {
+        println!("  {a:08X}: {:08X}", self.bus.read32_peek(a));
+    }
+}
+                
                 if self.bus.cycles == before {
                     self.bus.cycles += 1;
                 }
@@ -237,7 +255,9 @@ mod tests {
         bios[0..4].copy_from_slice(&0xE3A0_0042u32.to_be_bytes());
         bios[4..8].copy_from_slice(&0xEAFF_FFFEu32.to_be_bytes());
 
-        let mut sys = ThreeDoSystem::from_rom(&[], "", &bios).unwrap();
+//        let mut sys = ThreeDoSystem::from_rom(&[], "", &bios).unwrap();
+        let mut sys = ThreeDoSystem::from_rom(&bios, &std::env::var("THREEDO_DISC").unwrap_or_default(), &bios).unwrap();
+
         sys.run_frame(0);
         assert_eq!(sys.cpu.r[0], 0x42);
         assert_eq!(sys.cpu.pc(), 4);
@@ -263,7 +283,39 @@ mod tests {
 
         let bios = std::fs::read(&bios_path).expect("failed to read THREEDO_BIOS");
         let mut sys = ThreeDoSystem::from_rom(&[], &disc_path, &bios).expect("init failed");
+        if !disc_path.is_empty() {
+            assert!(
+                sys.bus.xbus.disc.is_some(),
+                "THREEDO_DISC was set to '{disc_path}', but disc failed to open or path does not exist"
+            );
+            let d = sys.bus.xbus.disc.as_ref().unwrap();
+            println!("Loaded disc '{disc_path}': tracks={} leadout={}", d.tracks.len(), d.leadout);
+        }
         sys.bus.trace_mmio = true;
+
+if let Some(sec0) = sys.bus.xbus.disc.as_mut().and_then(|d| d.read_data(0)) {
+    println!("--- Disc LBA 0 (DiscLabel) ---");
+    for (i, chunk) in sec0[..128].chunks(16).enumerate() {
+        println!("  {:02X}: {:02X?}", i * 16, chunk);
+    }
+}
+
+if let Some(sec0) = sys.bus.xbus.disc.as_mut().and_then(|d| d.read_data(0)) {
+    println!("--- Disc LBA 0 (0x80..0x100 RomTags) ---");
+    for (i, chunk) in sec0[0x80..0x100].chunks(16).enumerate() {
+        println!("  {:02X}: {:02X?}", 0x80 + i * 16, chunk);
+    }
+}
+if let Some(root) = sys.bus.xbus.disc.as_mut().and_then(|d| d.read_data(0x0002_C192)) {
+    println!("--- Disc LBA 0x0002C192 (Root Dir) ---");
+    for (i, chunk) in root[..128].chunks(16).enumerate() {
+        let ascii: String = chunk
+            .iter()
+            .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
+            .collect();
+        println!("  {:02X}: {:02X?}  |{ascii}|", i * 16, chunk);
+    }
+}
 
         for f in 0..frames {
             sys.run_frame(0);
@@ -280,6 +332,19 @@ mod tests {
                 );
             }
         }
+
+println!("--- 0x001FCD10..0x001FCD30 ---");
+for a in (0x001F_CD10u32..0x001F_CD30).step_by(4) {
+    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+}
+println!("--- 0x001FCDE0..0x001FCE00 ---");
+for a in (0x001F_CDE0u32..0x001F_CE00).step_by(4) {
+    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+}
+println!("--- 0x001FCE00..0x001FCE20 ---");
+for a in (0x001F_CE00u32..0x001F_CE20).step_by(4) {
+    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+}
 
         println!("R0-R7 : {:08X?}", &sys.cpu.r[0..8]);
         println!("R8-R15: {:08X?}", &sys.cpu.r[8..16]);
@@ -306,8 +371,8 @@ for l in &sys.bus.madam.dma_log {
 }
 
 println!(
-    "pbus_dma_count={} irq1_clears={}",
-    sys.bus.pbus_dma_count, sys.bus.clio.irq1_clears
+    "pbus_dma_count={} irq1_clears={}. xbus_dma_count={}",
+    sys.bus.pbus_dma_count, sys.bus.clio.irq1_clears, sys.bus.xbus_dma_count
 );
 
 print!("IRQ0 clears by bit:");
@@ -365,8 +430,13 @@ for (label, off) in [("Folios", 0x7Cu32), ("Tasks", 0x88u32)] {
     println!("{label}: {}", items.join(", "));
 }
 
-println!("--- code @ 0x001FCE00..0x001FCD30 ---");
-for a in (0x001F_CE00u32..0x001F_CD30).step_by(4) {
+println!("--- code @ 0x001FCD30..0x001FCD45 ---");
+for a in (0x001F_CD30u32..0x001F_CD45).step_by(4) {
+    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+}
+
+println!("--- code @ 0x001FCE00..0x001FCE15 ---");
+for a in (0x001F_CE00u32..0x001F_CE15).step_by(4) {
     println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
 }
 
@@ -387,6 +457,39 @@ println!("VRAM non-zero words: {nonzero_vram} / {}", sys.bus.vram.len() / 4);
             println!("  {kind} 0x{addr:08X}");
         }
 
+        let rpc = sys.bus.pbus_reader_pc & !3;
+println!("pbus_reader_pc={rpc:08X} pbus_reads_late={}", sys.bus.pbus_reads_late);
+if rpc >= 0x20 {
+    for a in (rpc - 0x20..rpc + 0x40).step_by(4) {
+        println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+    }
+}
+
+println!("--- Control Port handler @ 0x00025CC0..0x00025DF0 ---");
+for a in (0x0002_5CC0u32..0x0002_5DF0).step_by(4) {
+    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+}
+println!("--- 0x0006DCF8..0x0006DD08 ---");
+for a in (0x0006_DCF8u32..0x0006_DD08).step_by(4) {
+    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+}
+
+let bpc = sys.bus.b0_reader_pc & !3;
+println!("b0_reader_pc={bpc:08X}");
+if bpc >= 0x20 {
+    for a in (bpc - 0x20..bpc + 0x40).step_by(4) {
+        println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+    }
+}
+println!("--- spin loop @ 0x0009B800..0x0009B840 ---");
+for a in (0x0009_B800u32..0x0009_B840).step_by(4) {
+    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+}
+
+println!("--- eventbroker parser @ 0x00069990..0x00069AE0 ---");
+for a in (0x0006_9990u32..0x0006_9AE0).step_by(4) {
+    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
+}
         if let Ok(out) = std::env::var("THREEDO_SHOT") {
             let mut ppm = format!("P6\n{FRAME_W} {FRAME_H}\n255\n").into_bytes();
             for px in sys.framebuffer().chunks_exact(4) {

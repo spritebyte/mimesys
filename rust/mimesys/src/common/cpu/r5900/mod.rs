@@ -65,7 +65,24 @@ pub fn vu1_src_cfg() -> Option<(u32, Option<u32>)> {
         let mut it = v.split(',');
         let q = it.next()?;
         let q = if q.trim() == "*" { u32::MAX } else { hex(q)? };
-        Some((q, it.next().and_then(hex)))
+        // (a second field starting with ~ is a prefix for word 3: `vu1_src_w3_ok`)
+        Some((q, it.next().filter(|x| !x.trim().starts_with('~')).and_then(hex)))
+    })
+}
+
+/// PS2_VU1_SRC=*,~prefix: keep rows whose word 3, in hex, starts with the prefix (e.g.
+/// ~4B0004 for float-magic ints 400h-4FFh); *,~>4B0000FF: word 3 above that value with
+/// the same top byte (float-magic colours past 255)
+pub fn vu1_src_w3_ok(w3: u32) -> bool {
+    static W: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let p = W.get_or_init(|| {
+        let v = std::env::var("PS2_VU1_SRC").ok()?;
+        v.split(',').nth(1).map(|s| s.trim()).filter(|s| s.starts_with('~')).map(|s| s[1..].to_uppercase())
+    });
+    p.as_ref().is_none_or(|p| match p.strip_prefix('>') {
+        // ~>hex: above that value, with the same top byte (float-magic ints past it)
+        Some(h) => u32::from_str_radix(h, 16).is_ok_and(|v| w3 > v && w3 >> 24 == v >> 24),
+        None => format!("{w3:08X}").starts_with(p.as_str()),
     })
 }
 

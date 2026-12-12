@@ -489,7 +489,18 @@ impl Hw {
             0x2000..=0x203F => self.ipu.read(off),
             0x3020 => { self.vu1_sync_for(super::mtvu::W_STAT); self.gif_stat() }
             0x3800 => self.vif0.stat(),
-            0x3C00 => { self.vu1_sync_for(super::mtvu::W_STAT); self.vif1.stat() }
+            0x3C00 => {
+                self.vu1_sync_for(super::mtvu::W_STAT);
+                // GS -> EE (BUSDIR): FDR, and FQC counts the GS's local -> host data waiting
+                // for the CPU at 1000_5000. Soul Calibur II reads a picture back that way
+                // (libgraph StoreImage: polls FQC, then LQ from the FIFO); FQC 0 timed out
+                // and the game froze before a fight on some stages
+                let mut st = self.vif1.stat();
+                if self.gs.busdir & 1 != 0 && readback_fqc_on() {
+                    st = (st & !(0x1F << 24)) | 1 << 23 | (self.gs.readback.len().min(16) as u32) << 24;
+                }
+                st
+            }
             0x3820 => self.vif0.err,
             0x3C20 => self.vif1.err,
             0x3830 => self.vif0.mark,
@@ -602,10 +613,20 @@ impl Hw {
                 }
                 *r = v;
             }
-            0x1000 => self.gs.csr_write(v),
+            0x1000 => {
+                if crate::common::cpu::r5900::tl_on() {
+                    crate::common::cpu::r5900::tl(&format!("EE writes GS CSR {v:X} (CSR was {:X}, SIGLBLID {:X})", self.gs.csr & 0x1F, self.gs.siglblid));
+                }
+                self.gs.csr_write(v)
+            }
             0x1010 => { self.gs.imr = v & 0x7F00; self.update_gs_irq(); }
             0x1040 => self.gs.busdir = v,
-            0x1080 => self.gs.siglblid = v,
+            0x1080 => {
+                if crate::common::cpu::r5900::tl_on() {
+                    crate::common::cpu::r5900::tl(&format!("EE writes GS SIGLBLID {v:X} (was {:X})", self.gs.siglblid));
+                }
+                self.gs.siglblid = v
+            }
             _ => {}
         }
     }
@@ -952,7 +973,7 @@ impl Hw {
     pub fn vif_feed(&mut self, vif1: bool, words: &[u32]) {
         if vif1 {
             if self.mt_use() { self.vif1_feed_mt(words); return; }
-            self.vu1_sync();
+            self.vu1_wait_mt(super::mtvu::W_OTHER);
             self.vu1_watch_check("between VIF1 feeds: EE / DMA");
         }
         let mut gs = Vec::new();
@@ -991,7 +1012,40 @@ impl Hw {
         self.to_gs(gs);
     }
 
+    /// VIF1's deferred program (`Vif::run_later`) runs now: queued for the VU1 thread, or
+    /// run here
+    pub fn vif1_run_later(&mut self) {
+        if self.vif1.run_later.is_none() { return; }
+        if self.mt_use() {
+            if let Some(mt) = self.mt.as_deref_mut() {
+                let Mtvu { batch, dummy_code, dummy_data, dummy_vu, .. } = mt;
+                let mut gs = Vec::new();
+                let mut cx = VifCtx { code: dummy_code, data: dummy_data, vu: dummy_vu, gs: &mut gs, gif_running: false, gif_held: false, q: Some(batch) };
+                self.vif1.run_later_now(&mut cx);
+            }
+            let p = self.mt_ptrs();
+            if let Some(mt) = self.mt.as_deref_mut() { mt.send(p); }
+            return;
+        }
+        let mut gs = Vec::new();
+        let gif_running = self.dmac.ch[super::dmac::GIF].chcr & 0x100 != 0;
+        let gif_held = self.gif_mode & 1 != 0 || self.gif_pause;
+        let mut cx = VifCtx { code: &mut self.vu1_code, data: &mut self.vu1_data, vu: &mut self.vu1, gs: &mut gs, gif_running, gif_held, q: None };
+        self.vif1.run_later_now(&mut cx);
+        self.to_gs(gs);
+    }
+
+    /// Each tick: a deferred VU1 program runs once no more VIF1 data is coming soon (DMA
+    /// stopped, VIF blocked) or after `ee` cycles add up to about a program's length
+    pub fn vif1_later_tick(&mut self, ee: u32) {
+        if self.vif1.run_later.is_none() { return; }
+        self.vif1.later_age = self.vif1.later_age.saturating_add(ee);
+        let dma = self.dmac.ch[super::dmac::VIF1].chcr & 0x100 != 0;
+        if !dma || self.vif1.blocked() || self.vif1.later_age > 4000 { self.vif1_run_later(); }
+    }
+
     pub fn run_vu1(&mut self, addr: u32) {
+        self.vif1_run_later();
         if self.mt_use() {
             let p = self.mt_ptrs();
             if let Some(mt) = self.mt.as_deref_mut() {
@@ -1098,23 +1152,25 @@ impl Hw {
         }
         let pre = gs.events() & EV;
         let mut any = false;
-        let t = std::time::Instant::now();
+        let t = (!mt.ready.is_empty()).then(std::time::Instant::now);
         'feed: while let Some((path, q)) = mt.ready.pop_front() {
             super::gs::set_feed_path(path);
             gs.set_path(path);
-            for (i, &v) in q.iter().enumerate() {
-                gs.feed(v);
+            // (`feed_slice` stops right after a write the EE sees: CSR may have changed)
+            let mut at = 0;
+            while at < q.len() {
+                at += gs.feed_slice(&q[at..]);
                 any = true;
                 let new = gs.events() & EV & !pre & !(gs.imr >> 8);
                 if new != 0 && !all {
-                    if i + 1 < q.len() { mt.ready.push_front((path, q[i + 1..].to_vec())); }
+                    if at < q.len() { mt.ready.push_front((path, q[at..].to_vec())); }
                     mt.barrier = new;
                     mt.barrier_ticks = 0;
                     break 'feed;
                 }
             }
         }
-        if any { mt.feed_ns += t.elapsed().as_nanos() as u64; }
+        if let (true, Some(t)) = (any, t) { mt.feed_ns += t.elapsed().as_nanos() as u64; }
         if fin && mt.ready.is_empty() {
             self.vif1.row = mt.vif.row;
             mt.idle = true;
@@ -1126,6 +1182,12 @@ impl Hw {
     pub fn vu1_sync(&mut self) { self.vu1_sync_for(super::mtvu::W_OTHER); }
 
     pub fn vu1_sync_for(&mut self, why: usize) {
+        self.vif1_run_later();
+        self.vu1_wait_mt(why);
+    }
+
+    /// The VU1 thread's queued work done (no deferred VIF1 program started)
+    fn vu1_wait_mt(&mut self, why: usize) {
         let Some(mt) = self.mt.as_deref_mut() else { return };
         if mt.idle { return; }
         mt.wait_for(why);
@@ -1135,6 +1197,7 @@ impl Hw {
     /// The same, and all its GS data in, past FINISH / SIGNAL stops (save states, GS
     /// readback, recordings)
     pub fn vu1_sync_all(&mut self, why: usize) {
+        self.vif1_run_later();
         let Some(mt) = self.mt.as_deref_mut() else { return };
         if mt.idle { return; }
         mt.wait_for(why);
@@ -1144,6 +1207,7 @@ impl Hw {
     /// A frame's end with VU1 running on: wait for what was queued by the last frame's end
     /// (at most a frame behind), take what's ready
     pub fn vu1_frame_end(&mut self) {
+        self.vif1_run_later();
         if let Some(mt) = self.mt.as_deref_mut() {
             if !mt.idle {
                 let n = mt.frame_mark.max(mt.flip_mark);
@@ -1164,7 +1228,7 @@ impl Hw {
         }
         super::gs::set_feed_path(path);
         self.gs.set_path(path);
-        for v in q { self.gs.feed(v); }
+        self.gs.feed_all(&q);
         self.update_gs_irq();
     }
 
@@ -1172,7 +1236,7 @@ impl Hw {
         if qs.is_empty() { return; }
         super::gs::set_feed_path(2);
         self.gs.set_path(2);
-        for q in qs { self.gs.feed(q); }
+        self.gs.feed_all(&qs);
         self.update_gs_irq();
     }
 }
@@ -1365,4 +1429,10 @@ pub(crate) fn vu1_watch() -> &'static [(usize, usize)] {
         }
         out
     })
+}
+
+/// `PS2_GS_READBACK_FQC=0`: VIF1_STAT doesn't show GS readback data (before 0450)
+fn readback_fqc_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_GS_READBACK_FQC").map_or(true, |v| v.trim() != "0"))
 }

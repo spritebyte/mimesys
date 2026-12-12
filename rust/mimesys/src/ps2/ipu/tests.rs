@@ -83,7 +83,7 @@ fn parse(d: &[u8]) -> Pic {
 }
 
 /// An IPU with RAM holding `bytes` from 0x10000 (the slice data), IPU_TO set to send them
-struct Rig { ipu: Ipu, dmac: Dmac, ram: Vec<u8>, spr: Vec<u8> }
+struct Rig { ipu: Ipu, dmac: Dmac, ram: Vec<u8>, spr: Vec<u8>, got: Vec<u128> }
 
 impl Rig {
     fn new(bytes: &[u8], p: &Pic) -> Self {
@@ -99,7 +99,7 @@ impl Rig {
         let ctrl = p.idp << 16 | (p.alt_scan as u32) << 20 | (p.intra_vlc as u32) << 21 | (p.q_nonlinear as u32) << 22
             | (p.mpeg1 as u32) << 23 | 1 << 24;
         ipu.write(0x10, ctrl);
-        let mut r = Self { ipu, dmac, ram, spr: vec![0u8; 0x4000] };
+        let mut r = Self { ipu, dmac, ram, spr: vec![0u8; 0x4000], got: Vec::new() };
         r.load_matrix(&p.iq, false);
         r.load_matrix(&p.niq, true);
         r
@@ -112,6 +112,8 @@ impl Rig {
         self.ipu.write(0x00, v);
         for _ in 0..1000 {
             self.step();
+            // (as IPU_FROM would: IDEC waits while a macroblock is in the output FIFO)
+            self.got.extend(self.ipu.fifo_out.drain(..));
             if !self.ipu.busy { return; }
         }
         panic!("command {v:08X} never finished");
@@ -132,7 +134,8 @@ impl Rig {
     }
 
     fn out(&mut self) -> Vec<u8> {
-        let q: Vec<u128> = self.ipu.fifo_out.drain(..).collect();
+        let mut q: Vec<u128> = std::mem::take(&mut self.got);
+        q.extend(self.ipu.fifo_out.drain(..));
         q.iter().flat_map(|x| x.to_le_bytes()).collect()
     }
 }
@@ -276,6 +279,30 @@ fn bdec_custom_matrix_fine_quantiser() { check_bdec("d.m2v", "d.yuv"); }
 
 #[test]
 fn idec_mpeg2() { check_idec("a.m2v", "a.yuv"); }
+
+/// IDEC hands out one macroblock at a time, a macroblock every few steps, and waits while
+/// one sits in the output FIFO (Driver 3 reuses an 8-macroblock buffer between IPU_FROM
+/// and its GIF uploads)
+#[test]
+fn idec_hands_out_one_macroblock_at_a_time() {
+    let d = yuv("a.m2v");
+    let p = parse(&d);
+    let (row, at) = p.slices[0];
+    let _ = row;
+    let (pos, qsc) = slice_header(&d, at);
+    let mut rig = Rig::new(&d[pos / 8..], &p);
+    rig.cmd((pos % 8) as u32);
+    rig.cmd(3 << 28);
+    rig.ipu.write(0x00, 1 << 28 | (!p.fpfd as u32) << 24 | qsc << 16);
+    for _ in 0..20 { rig.step(); }
+    assert!(rig.ipu.busy, "waits for the output FIFO");
+    assert_eq!(rig.ipu.fifo_out.len(), 64, "one macroblock");
+    rig.ipu.fifo_out.clear();
+    rig.step();
+    assert!(rig.ipu.fifo_out.is_empty(), "the next one takes a few steps");
+    for _ in 0..4 { rig.step(); }
+    assert_eq!(rig.ipu.fifo_out.len(), 64);
+}
 
 #[test]
 fn idec_table_one_alternate_scan() { check_idec("b.m2v", "b.yuv"); }
@@ -583,4 +610,86 @@ fn csc_and_rgb_packing_match_the_plain_ones() {
             assert_eq!(super::rgb_out(&a, ofm, dte), super::rgb_out_ref(&a, ofm, dte));
         }
     }
+}
+
+/// Replays a PS2_IPU_REC recording (IPU_REC=file) into a fresh IPU and writes each IDEC's
+/// RGB32 output as a picture (IPU_REC_W macroblocks a row, default 32) to
+/// IPU_REC_OUT (prefix, default /tmp/ipu_idec), first IPU_REC_N (default 8)
+#[test]
+#[ignore]
+fn ipu_replay() {
+    let Ok(path) = std::env::var("IPU_REC") else { return };
+    let d = std::fs::read(path).unwrap();
+    let mbw: usize = std::env::var("IPU_REC_W").ok().and_then(|v| v.parse().ok()).unwrap_or(32);
+    let maxn: usize = std::env::var("IPU_REC_N").ok().and_then(|v| v.parse().ok()).unwrap_or(8);
+    let prefix = std::env::var("IPU_REC_OUT").unwrap_or("/tmp/ipu_idec".into());
+    enum E { W(u32, u32), F(u128), Q(u128) }
+    let mut ev = Vec::new();
+    let mut i = 0;
+    let u = |d: &[u8], i: usize| u32::from_le_bytes(d[i..i + 4].try_into().unwrap());
+    while i < d.len() {
+        let t = d[i];
+        i += 1;
+        match t {
+            b'W' => { if i + 8 > d.len() { break; } ev.push(E::W(u(&d, i), u(&d, i + 4))); i += 8; }
+            b'F' | b'Q' => {
+                if i + 16 > d.len() { break; }
+                let q = u128::from_le_bytes(d[i..i + 16].try_into().unwrap());
+                ev.push(if t == b'F' { E::F(q) } else { E::Q(q) });
+                i += 16;
+            }
+            _ => panic!("bad tag {t} at {i}"),
+        }
+    }
+    let mut ipu = Ipu::default();
+    ipu.no_pace = true;
+    let mut k = 0;
+    let mut pics = 0;
+    let mut cmds = 0;
+    while k < ev.len() {
+        match ev[k] {
+            E::W(a, v) => {
+                k += 1;
+                let done = ipu.write(a, v);
+                if a == 0 { cmds += 1; if cmds <= 40 { println!("cmd {v:08X} ctrl {:08X}", ipu.ctrl); } }
+                if !done && ipu.busy {
+                    let chunk: usize = std::env::var("IPU_REC_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(usize::MAX);
+                    loop {
+                        let mut left = chunk;
+                        let mut pull = || if left == 0 { None } else if let Some(E::Q(q)) = ev.get(k) { k += 1; left -= 1; Some(*q) } else { None };
+                        if ipu.run(&mut pull) { ipu.busy = false; break; }
+                        // nothing more to pull: take the next recorded quadwords
+                        match ev.get(k) { Some(E::Q(q)) => { ipu.fifo_in.push_back(*q); k += 1; } Some(E::F(q)) => { ipu.fifo_in.push_back(*q); k += 1; } _ => break }
+                    }
+                }
+                if a == 0 && v >> 28 == IDEC {
+                    let out: Vec<u128> = ipu.fifo_out.drain(..).collect();
+                    let mbs = out.len() / 64;
+                    println!("IDEC {v:08X}: {} qw out ({mbs} macroblocks), ctrl {:08X}, errors {}", out.len(), ipu.ctrl, ipu.errors);
+                    if pics < maxn && mbs > 0 {
+                        let rows = mbs.div_ceil(mbw);
+                        let (w, h) = (mbw * 16, rows * 16);
+                        let mut img = vec![0u8; w * h * 3];
+                        for m in 0..mbs {
+                            for p in 0..256 {
+                                let q = out[m * 64 + p / 4];
+                                let px = (q >> (32 * (p % 4))) as u32;
+                                let (x, y) = ((m % mbw) * 16 + p % 16, (m / mbw) * 16 + p / 16);
+                                let o = (y * w + x) * 3;
+                                img[o] = px as u8; img[o + 1] = (px >> 8) as u8; img[o + 2] = (px >> 16) as u8;
+                            }
+                        }
+                        let mut f = format!("P6 {w} {h} 255\n").into_bytes();
+                        f.extend(img);
+                        std::fs::write(format!("{prefix}_{pics}.ppm"), f).unwrap();
+                        pics += 1;
+                    }
+                } else {
+                    ipu.fifo_out.clear();
+                }
+            }
+            E::F(q) | E::Q(q) => { ipu.fifo_in.push_back(q); k += 1; }
+        }
+    }
+    println!("{cmds} commands, counts {:?}", ipu.counts);
 }

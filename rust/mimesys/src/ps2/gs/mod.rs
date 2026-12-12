@@ -7,6 +7,8 @@
 //! FIFO at 1000_6000): GIFtags, then PACKED / REGLIST / IMAGE data.
 
 pub mod draw;
+mod front;
+pub use front::{thread_on as thread_on, Gs};
 pub mod mem;
 #[cfg(test)]
 mod tests;
@@ -122,19 +124,10 @@ struct GifTag {
     q: f32,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct Gs {
-    /// PMODE .. BGCOLOR
-    pub pregs: [u64; 15],
-    /// CSR flags: SIGNAL, FINISH, HSINT, VSINT, EDWINT
-    pub csr: u64,
-    pub imr: u64,
-    pub busdir: u64,
-    pub siglblid: u64,
-    /// the field being displayed (CSR.FIELD)
-    pub field: bool,
-    /// EE cycles until a FINISH written shows in CSR (`finish_tick`)
-    pub finish_wait: u32,
+/// The GS's drawing half: GIF packets → registers → primitives → batches. It runs on its
+/// own thread when `Gs::use_thread` says so (`Gs` derefs to it, waiting for that thread
+/// first); everything the EE can see stays in `Gs`
+pub struct GsDraw {
     pub regs: Vec<u64>,
     pub vram: Vec<u8>,
     /// the vertex queue and how many are in it
@@ -143,16 +136,12 @@ pub struct Gs {
     /// for fans: the first vertex stays
     fan_first: Option<Vertex>,
     xfer: Transfer,
-    /// local -> host transfer (TRXDIR 1): the rectangle packed into quadwords, read
-    /// through VIF1 (DMA to memory, or the CPU at 1000_5000)
-    #[serde(skip)]
-    pub readback: std::collections::VecDeque<u128>,
-    /// debugging: recording one frame (the GS at its start, then every quadword fed)
-    #[serde(skip)]
-    pub rec: Option<(Vec<u8>, Vec<u128>)>,
+    /// local -> host transfer (TRXDIR 1) data packed into quadwords, for `Gs::readback`
+    rb_out: std::collections::VecDeque<u128>,
     /// debugging: print register writes (vertices left out)
-    #[serde(skip)]
     pub trace: bool,
+    /// debugging (GS_TRACE): quadwords fed so far (printed with each register write)
+    pub trace_qw: u64,
     gif: GifTag,
     /// The VIF side's packet (PATH1 XGKICK / PATH2 DIRECT, in stream order), kept apart
     /// from PATH3's (`gif`): the GIF switches paths only between packets (and between
@@ -160,69 +149,53 @@ pub struct Gs {
     /// Baldur's Gate: Dark Alliance sends a DIRECT FINISH while a PATH3 IMT texture upload
     /// is half way: mixed into one tag state, the FINISH went in as image data and the
     /// rest of the image as register writes.
-    #[serde(skip)]
     gif_vif: GifTag,
     /// 1 while the VIF side's quadwords are being fed (`set_path`)
-    #[serde(skip)]
     side: u8,
-    /// debugging: while recording, (quadword index, side) where the side changed
-    #[serde(skip)]
-    pub rec_sides: Vec<(u64, u8)>,
     /// debugging (PS2_REC_JUNK): a FRAME register was given a pixel format that doesn't
     /// exist (GIF data taken for register writes)
-    #[serde(skip)]
     pub junk: bool,
     /// the CLUT buffer (raw entries, 16-bit formats in the low half), and the CBP0 / CBP1
     /// copies TEX0's CLD compares against
     pub clut: Vec<u32>,
     cbp: [u32; 2],
     /// debugging: primitives drawn, pixels written
-    #[serde(skip)]
     pub prims: u64,
-    #[serde(skip)]
     pub pixels: u64,
     /// primitives waiting to be drawn (drawn before anything reads local memory, and at
     /// the end of every frame)
-    #[serde(skip)]
     pub(crate) batch: draw::Batch,
     /// time spent drawing (speed report)
-    #[serde(skip)]
     pub draw_ns: u64,
     /// batches drawn
     pub flushes: u64,
     /// primitives drawn from a texture snapshot (`draw::SNAP_AREA`)
-    #[serde(skip)]
     pub snaps: u64,
     /// time the drawing threads spent (speed report)
-    #[serde(skip)]
     pub draw_busy_ns: u64,
     /// times the emulation waited for drawing
-    #[serde(skip)]
     pub syncs: u64,
     /// batches handed to the drawing threads
-    #[serde(skip)]
     pub(crate) pend: draw::Pending,
     /// host -> local bytes not yet queued, and the pixel they start at
-    #[serde(skip)]
     up: Vec<u8>,
-    #[serde(skip)]
     up_start: u64,
     /// the newest picture the drawing side has read out (RGBA8, width, height)
-    #[serde(skip)]
     shown: std::sync::Arc<std::sync::Mutex<(Vec<u8>, usize, usize)>>,
+    /// display readouts done (`display_enqueue`; `Gs::display_queued` waits on it)
+    pub(super) shown_n: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// the GS thread's readouts, by parity of their number (`Gs::display_queued`)
+    pub(super) shown_k: [std::sync::Arc<std::sync::Mutex<(Vec<u8>, usize, usize)>>; 2],
     /// the queue position of the last frame's readout
-    #[serde(skip)]
     frame_mark: Option<u64>,
     /// the drawing settings (`ctx()`) since the last register write that changes them,
     /// and whether its filtering depends on RGBAQ's Q (then worked out per primitive)
-    #[serde(skip)]
-    pub(super) ctx_cache: Option<(draw::Ctx, bool)>,
+    pub(super) ctx_cache: Option<(std::sync::Arc<draw::Ctx>, bool)>,
     /// bumped whenever the settings `ctx_now` hands out may differ from the last
-    #[serde(skip)]
     pub(super) ctx_gen: u64,
 }
 
-impl Drop for Gs {
+impl Drop for GsDraw {
     fn drop(&mut self) { self.sync(); }
 }
 
@@ -249,6 +222,18 @@ pub fn frame_file(state: &[u8], qs: &[u128], sides: &[(u64, u8)], pregs: &[u64; 
     out
 }
 
+/// `PS2_GS_SIGNAL_WAIT=0`: a SIGNAL lands at once even when CSR.SIGNAL is set (before 0447)
+/// A GIF tag resets the PACKED Q to 1.0 (`feed_tag`)
+fn tag_q_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_GS_TAG_Q").map_or(true, |v| v.trim() != "0"))
+}
+
+pub(super) fn sig_wait_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_GS_SIGNAL_WAIT").map_or(true, |v| v.trim() != "0"))
+}
+
 /// Play a recorded frame back: the GS after it
 pub fn replay(file: &[u8]) -> Option<Gs> { replay_with(file, |_| ()).map(|r| r.0) }
 
@@ -259,6 +244,9 @@ pub fn replay_with<T>(file: &[u8], before: impl FnOnce(&Gs) -> T) -> Option<(Gs,
     let cfg = bincode::config::standard().with_fixed_int_encoding();
     let (mut gs, _): (Gs, usize) = bincode::serde::decode_from_slice(file.get(12..12 + n)?, cfg).ok()?;
     gs.trace = std::env::var("GS_TRACE").is_ok();
+    gs.sig_free = true;
+    // GS_REPLAY_THREAD=1: the drawing half on its own thread, as in a game (`Gs::use_thread`)
+    if std::env::var_os("GS_REPLAY_THREAD").is_some() { gs.use_thread(true); }
     let mut at = 12 + n;
     let count = u64::from_le_bytes(file.get(at..at + 8)?.try_into().ok()?) as usize;
     at += 8;
@@ -283,24 +271,32 @@ pub fn replay_with<T>(file: &[u8], before: impl FnOnce(&Gs) -> T) -> Option<(Gs,
         }
     }
     let mut si = 0;
-    for k in 0..count {
+    // (runs between path changes go in whole, as the emulation feeds them: `feed_all`;
+    // GS_REPLAY_EACH=1: a quadword at a time)
+    let each = std::env::var_os("GS_REPLAY_EACH").is_some();
+    let mut run: Vec<u128> = Vec::new();
+    for k in 0..count.min(if feed { limit } else { 0 }) {
         let q = u128::from_le_bytes(file.get(qat + 16 * k..qat + 16 * k + 16)?.try_into().ok()?);
-        while si < sides.len() && sides[si].0 <= k as u64 { gs.set_path(if sides[si].1 == 1 { 2 } else { 3 }); si += 1; }
-        if feed && k < limit { gs.feed(q); }
+        if si < sides.len() && sides[si].0 <= k as u64 {
+            gs.feed_all(&run);
+            run.clear();
+            while si < sides.len() && sides[si].0 <= k as u64 { gs.set_path(if sides[si].1 == 1 { 2 } else { 3 }); si += 1; }
+        }
+        if each { gs.feed(q); } else { run.push(q); }
     }
+    gs.feed_all(&run);
     gs.set_path(3);
     for k in 0..15 { gs.pregs[k] = pregs[k]; }
     Some((gs, seen))
 }
 
-impl Gs {
+impl GsDraw {
     pub fn new() -> Self {
         Self {
-            pregs: [0; 15], csr: 0, imr: 0x7F00, busdir: 0, siglblid: 0, field: false, finish_wait: 0,
             regs: vec![0; 0x63], vram: vec![0; mem::VRAM_SIZE],
             queue: [Vertex::default(); 3], count: 0, fan_first: None,
-            xfer: Transfer::default(), readback: Default::default(), rec: None, trace: false, gif: GifTag::default(), gif_vif: GifTag::default(), side: 0, rec_sides: Vec::new(), junk: false,
-            clut: vec![0; 512], cbp: [0; 2], prims: 0, pixels: 0, batch: Default::default(), draw_ns: 0, flushes: 0, snaps: 0, draw_busy_ns: 0, syncs: 0, pend: Default::default(), up: Vec::new(), up_start: 0, shown: Default::default(), frame_mark: None, ctx_cache: None, ctx_gen: 0,
+            xfer: Transfer::default(), rb_out: Default::default(), trace: false, trace_qw: 0, gif: GifTag::default(), gif_vif: GifTag::default(), side: 0, junk: false,
+            clut: vec![0; 512], cbp: [0; 2], prims: 0, pixels: 0, batch: Default::default(), draw_ns: 0, flushes: 0, snaps: 0, draw_busy_ns: 0, syncs: 0, pend: Default::default(), up: Vec::new(), up_start: 0, shown: Default::default(), shown_n: Default::default(), shown_k: Default::default(), frame_mark: None, ctx_cache: None, ctx_gen: 0,
         }.with_reset_regs()
     }
 
@@ -310,49 +306,21 @@ impl Gs {
         self
     }
 
-    // ------------------------------------------------------------------ CSR
-
-    /// CSR as read: the flags, FIFO empty, FIELD, revision 1B, ID 55
-    pub fn csr_read(&self) -> u64 {
-        (self.csr & 0x1F) | 0x4000 | (self.field as u64) << 13 | 0x1B << 16 | 0x55 << 24
+    /// CSR RESET: the GIF's packet state and any transfer start over
+    pub(super) fn reset_gif(&mut self) {
+        self.gif = GifTag::default(); self.gif_vif = GifTag::default(); self.xfer = Transfer::default();
     }
 
-    pub fn csr_write(&mut self, v: u64) {
-        self.csr &= !(v & 0x1F);
-        if v & 0x200 != 0 { self.csr = 0; self.gif = GifTag::default(); self.gif_vif = GifTag::default(); self.xfer = Transfer::default(); }
+    /// The side the next quadwords come from (0 PATH3, 1 the VIF side)
+    pub(super) fn set_side(&mut self, side: u8) { self.side = side; }
+
+    /// One quadword of GIF data (`Gs::feed` saw to SIGNAL / FINISH / LABEL / readbacks)
+    pub(super) fn feed_draw(&mut self, q: u128) {
+        if self.trace { self.trace_qw += 1; }
+        self.feed_now(q);
     }
 
-    /// An unmasked flag (the GS interrupt line to INTC)
-    /// EE cycles passed: true when a FINISH showed in CSR now
-    pub fn finish_tick(&mut self, ee: u32) -> bool {
-        if self.finish_wait == 0 { return false; }
-        self.finish_wait = self.finish_wait.saturating_sub(ee);
-        if self.finish_wait > 0 { return false; }
-        self.csr |= 2;
-        true
-    }
-
-    /// CSR's SIGNAL / FINISH, with a FINISH on its way counted as there
-    pub fn events(&self) -> u64 { self.csr & 3 | if self.finish_wait > 0 { 2 } else { 0 } }
-
-    pub fn irq(&self) -> bool { self.csr & 0x1F & !(self.imr >> 8) != 0 }
-
-    // ------------------------------------------------------------------ the GIF
-
-    /// Which path the next quadwords come from: 1 / 2 the VIF side, 3 / 4 PATH3 (the GIF
-    /// channel / FIFO)
-    pub fn set_path(&mut self, path: u8) {
-        let side = (path == 1 || path == 2) as u8;
-        if side == self.side { return; }
-        self.side = side;
-        if let Some((_, qs)) = &self.rec { self.rec_sides.push((qs.len() as u64, side)); }
-    }
-
-    pub fn side_now(&self) -> u8 { self.side }
-
-    /// One quadword from the current path (`set_path`)
-    pub fn feed(&mut self, q: u128) {
-        if let Some((_, qs)) = &mut self.rec { qs.push(q); }
+    fn feed_now(&mut self, q: u128) {
         if self.side == 0 { return self.feed_tag(q); }
         // (PACKED's Q from ST is shared)
         let qv = self.gif.q;
@@ -374,6 +342,10 @@ impl Gs {
             g.regs = (q >> 64) as u64;
             g.reg = 0;
             g.active = g.nloop > 0;
+            // a tag that sends anything starts Q (PACKED RGBAQ's Q) at 1.0 (as PCSX2's GIF
+            // transfer; Maximo's PRESS START sends RGBAQ before its first ST: the P read the
+            // logo's Q and came out as garbage). PS2_GS_TAG_Q=0: Q carries over
+            if g.active && tag_q_on() { g.q = 1.0; }
             // PRE: PRIM comes with the tag (PACKED only)
             if lo >> 46 & 1 != 0 && g.flg == 0 { self.write_reg(PRIM, bits(lo, 47, 11) as u64); }
             return;
@@ -453,12 +425,16 @@ impl Gs {
 
     pub fn write_reg(&mut self, r: usize, v: u64) {
         if self.trace {
-            println!("GS {:02X} = {v:016X}", r);
+            println!("GS {:02X} = {v:016X} @{}", r, self.trace_qw);
         }
         if r >= self.regs.len() { return; }
         // (vertex data and transfers leave the drawing settings as they are)
+        // (a register rewritten with its own value changes no setting: Jak and Daxter's
+        // title writes the same TEX0 + CLUT load before nearly every primitive; the CLUT
+        // version is tracked apart, `Ctx::cv`. PS2_GS_CTX_SAME=0: any write clears)
         if !matches!(r, RGBAQ | ST | UV | XYZF2 | XYZ2 | XYZF3 | XYZ3 | FOG | HWREG | SIGNAL | FINISH | LABEL
-            | TEXFLUSH_REG | BITBLTBUF | TRXPOS | TRXREG | TRXDIR) {
+            | TEXFLUSH_REG | BITBLTBUF | TRXPOS | TRXREG | TRXDIR)
+            && !(r < self.regs.len() && self.regs[r] == v && ctx_same_on() && !matches!(r, TEX2_1 | TEX2_2)) {
             self.ctx_cache = None;
         }
         match r {
@@ -499,21 +475,8 @@ impl Gs {
                 self.regs[r] = v;
             }
             HWREG => self.hwreg(v),
-            SIGNAL => {
-                let (id, mask) = (v as u32, (v >> 32) as u32);
-                let old = self.siglblid as u32;
-                self.siglblid = (self.siglblid & !0xFFFF_FFFF) | ((old & !mask) | (id & mask)) as u64;
-                self.csr |= 1;
-            }
-            // FINISH shows once the GS is done drawing what came before: later than the
-            // DMA end interrupt for the data that carried it. Games count on that order
-            // (Baldur's Gate: Dark Alliance counts a FINISH only after the list's DMA end)
-            FINISH => if self.finish_wait == 0 { self.finish_wait = FINISH_DELAY; },
-            LABEL => {
-                let (id, mask) = (v as u32, (v >> 32) as u32);
-                let old = (self.siglblid >> 32) as u32;
-                self.siglblid = (self.siglblid & 0xFFFF_FFFF) | (((old & !mask) | (id & mask)) as u64) << 32;
-            }
+            // (their effects the EE sees: `Gs::ee_reg`)
+            SIGNAL | FINISH | LABEL => self.regs[r] = v,
             TEXFLUSH_REG => {}
             FRAME_1 | 0x4D => {
                 if !matches!(v >> 24 & 0x3F, 0x00 | 0x01 | 0x02 | 0x0A | 0x30 | 0x31 | 0x32 | 0x3A) { self.junk = true; }
@@ -690,8 +653,8 @@ impl Gs {
         }
         if let Some(lo) = nibble { bytes.push(lo); }
         while bytes.len() % 16 != 0 { bytes.push(0); }
-        self.readback.clear();
-        for q in bytes.chunks(16) { self.readback.push_back(u128::from_le_bytes(q.try_into().unwrap())); }
+        self.rb_out.clear();
+        for q in bytes.chunks(16) { self.rb_out.push_back(u128::from_le_bytes(q.try_into().unwrap())); }
     }
 
     // ------------------------------------------------------------------ the CLUT
@@ -713,56 +676,49 @@ impl Gs {
         let cpsm = bits(tex0, 51, 4);
         let csa = bits(tex0, 56, 5);
         let eight = psm == mem::PSMT8 || psm == mem::PSMT8H;
-        let entries = if eight { 256 } else { 16 };
         let cformat = if cpsm <= 1 { mem::PSMCT32 } else if cpsm == 0xA { mem::PSMCT16S } else { mem::PSMCT16 };
+        let l = draw::ClutLoad { cbp, cformat, csa, eight };
+        // inside the batch: the primitives after it read the new CLUT (no upload data
+        // waiting here, and the batch hasn't drawn to the pages the load reads)
+        if draw::clut_in_batch_on() && self.up.is_empty() && self.batch.has_cmds() && !self.batch.wrote(&l.pages()) {
+            self.batch.cl.push(l);
+            self.ctx_cache = None;
+            return;
+        }
         // queued: what's queued before draws with the old CLUT, what comes after with this
         self.flush_with(0);
-        self.queue_task(draw::TASK_CLUT, move |vram, clut| {
-            for i in 0..entries {
-                // CSM1: 8-bit indices swap bits 3 and 4 and fill 16 x 16; 4-bit fill 8 x 2
-                let (x, y) = if eight {
-                    let j = (i & 0xE7) | (i & 8) << 1 | (i & 0x10) >> 1;
-                    (j & 15, j >> 4)
-                } else {
-                    (i & 7, i >> 3)
-                };
-                let v = mem::read(vram, cformat, x, y, cbp, 1);
-                // CSA offsets in 16-entry units (32-bit CLUTs use the first 256 slots)
-                let slot = (if cformat == mem::PSMCT32 { (csa & 15) * 16 } else { csa * 16 } + i) as usize % 512;
-                clut[slot] = v;
-            }
-        });
+        self.queue_task(draw::TASK_CLUT, move |vram, clut| l.apply(vram, clut));
     }
 
     // ------------------------------------------------------------------ the display
 
     /// The picture both read circuits show, as RGBA8, and its size
-    pub fn display(&mut self, out: &mut Vec<u8>) -> (usize, usize) {
+    pub fn display_with(&mut self, out: &mut Vec<u8>, pregs: &[u64; 15]) -> (usize, usize) {
         self.flush();
-        display_from(&self.vram, &self.pregs, out)
+        display_from(&self.vram, pregs, out)
     }
 
-    /// The display readout joins the queue; returns the newest finished picture (a frame
-    /// behind). The queue holds at most about one frame: this waits for the last one's
-    pub fn display_queued(&mut self, out: &mut Vec<u8>) -> (usize, usize) {
-        let pregs = self.pregs;
-        self.display_queued_with(out, pregs)
-    }
-
-    /// The same with these display registers (PS2 VU1 thread: the last frame's, whose
-    /// drawing is done)
-    pub fn display_queued_with(&mut self, out: &mut Vec<u8>, pregs: [u64; 15]) -> (usize, usize) {
+    /// The display readout joins the drawing queue (the readout itself: `display_queued_with`)
+    pub(super) fn display_enqueue(&mut self, pregs: [u64; 15], k: Option<u64>) {
         self.flush_with(0);
-        let shown = self.shown.clone();
+        let shown = match k { Some(k) => self.shown_k[(k & 1) as usize].clone(), None => self.shown.clone() };
+        let n = self.shown_n.clone();
         self.queue_task(draw::TASK_DISPLAY, move |vram, _| {
             let mut g = shown.lock().unwrap();
             let (w, h) = display_from(vram, &pregs, &mut g.0);
             g.1 = w;
             g.2 = h;
+            n.fetch_add(1, std::sync::atomic::Ordering::Release);
         });
         let mark = self.pend_submitted();
         if let Some(m) = self.frame_mark.replace(mark) { self.wait_until(m); }
-        if self.shown.lock().unwrap().1 == 0 { self.wait_until(mark); }
+    }
+
+    /// The same with these display registers (PS2 VU1 thread: the last frame's, whose
+    /// drawing is done)
+    pub fn display_queued_with(&mut self, out: &mut Vec<u8>, pregs: [u64; 15]) -> (usize, usize) {
+        self.display_enqueue(pregs, None);
+        if self.shown.lock().unwrap().1 == 0 { let m = self.pend_submitted(); self.wait_until(m); }
         let g = self.shown.lock().unwrap();
         out.clear();
         out.extend_from_slice(&g.0);
@@ -1061,6 +1017,8 @@ fn src_text() -> String {
 struct XferLog { on: bool, data: Vec<u64>, printed: bool, got: u64, want: u64, paths: u8 }
 /// Some transfer is being logged (`XferLog::on` of any)
 static XFER_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Transfer logging is on (PS2_GS_XFER: it reads the emulation thread's feed state)
+pub fn xfer_logging() -> bool { XFER_ON.load(std::sync::atomic::Ordering::Relaxed) }
 static XFER: std::sync::Mutex<XferLog> =
     std::sync::Mutex::new(XferLog { on: false, data: Vec::new(), printed: false, got: 0, want: 0, paths: 0 });
 
@@ -1134,4 +1092,10 @@ fn xfer_log(dir: u32, bb: u64, pos: u64, reg: u64) {
         let bytes = bits(reg, 0, 12) as u64 * bits(reg, 32, 12) as u64 * mem::xfer_bpp(bits(bb, 56, 6)) as u64 / 8;
         *x = XferLog { on: true, want: bytes, ..Default::default() };
     }
+}
+
+/// Keep the drawing-settings cache when a register is rewritten with its own value
+fn ctx_same_on() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_GS_CTX_SAME").map_or(true, |v| v.trim() != "0"))
 }

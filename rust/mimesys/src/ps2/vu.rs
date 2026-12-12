@@ -34,7 +34,8 @@ pub const ST_D: u32 = 32;
 #[derive(Clone, Copy, Serialize, Deserialize)]
 struct Kick { addr: u32, left: Option<u32>, eop: bool, at: u64, tags: u32 }
 
-/// A result's flags on their way: MAC + status, or (`is_clip`) a CLIP judgement
+/// A result's flags on their way: MAC + status, or (`is_clip`) a CLIP judgement (shifted
+/// in) or an FCSET (`clip` with `CLIP_SET`: replaces the clip flag)
 #[repr(C)]
 #[derive(Clone, Copy, Serialize, Deserialize, Default)]
 pub(crate) struct Flags { pub at: u64, pub mac: u32, pub stat: u32, pub clip: u32, pub is_clip: u32 }
@@ -54,13 +55,29 @@ impl FlagQ {
         self.q[(self.head + self.len) as usize & 15] = f;
         self.len += 1;
     }
-    /// Drop the CLIP entries (FCSET)
+    /// Drop the CLIP entries (FCSET before 0443, `PS2_VU_FCSET_LATE=0`)
     pub fn drop_clips(&mut self) {
         let keep: Vec<Flags> = (0..self.len).map(|k| self.q[(self.head + k) as usize & 15]).filter(|f| f.is_clip == 0).collect();
         self.head = 0;
         self.len = 0;
         for f in keep { self.push_back(f); }
     }
+}
+
+/// A clip-flag entry that sets the flag (FCSET) instead of shifting a judgement in
+pub(crate) const CLIP_SET: u32 = 0x8000_0000;
+
+/// The clip flag after a clip entry lands
+#[inline]
+pub(crate) fn clip_land(old: u32, c: u32) -> u32 {
+    if c & CLIP_SET != 0 { c & 0xFF_FFFF } else { (old << 6 | c) & 0xFF_FFFF }
+}
+
+/// FCSET goes through the clip pipeline like CLIP (4 cycles, in order; `PS2_VU_FCSET_LATE=0`:
+/// at once, dropping CLIP judgements still on their way, as before 0443)
+pub(crate) fn fcset_late() -> bool {
+    static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *C.get_or_init(|| std::env::var("PS2_VU_FCSET_LATE").map_or(true, |v| v.trim() != "0"))
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -350,7 +367,7 @@ impl Vu {
             if f.at > self.cycle { break; }
             self.flags.pop_front();
             if f.is_clip != 0 {
-                self.clip = (self.clip << 6 | f.clip) & 0xFF_FFFF;
+                self.clip = clip_land(self.clip, f.clip);
             } else {
                 self.mac = f.mac;
                 self.status = (self.status & !0xF) | f.stat | (f.stat << 6);
@@ -678,7 +695,7 @@ impl Vu {
             if let Some(&fl) = self.flags.back() {
                 self.flags.len = 0;
                 if fl.is_clip != 0 {
-                    self.clip = (self.clip << 6 | fl.clip) & 0xFF_FFFF;
+                    self.clip = clip_land(self.clip, fl.clip);
                 } else {
                     self.mac = fl.mac;
                     self.status = (self.status & !0xF) | fl.stat | (fl.stat << 6);
@@ -771,7 +788,16 @@ impl Vu {
             0x08 => { let v = vi(self, is).wrapping_add(imm15(op)); self.set_vi(it, v); }   // IADDIU
             0x09 => { let v = vi(self, is).wrapping_sub(imm15(op)); self.set_vi(it, v); }   // ISUBIU
             0x10 => { let c = self.clip_now(); self.vi[1] = (c == op & 0xFF_FFFF) as u16; }  // FCEQ
-            0x11 => { self.land_all_clip(); self.clip = op & 0xFF_FFFF; }                 // FCSET
+            // FCSET: a clip-flag write with CLIP's latency (Guitar Hero's clipper: CLIP, CLIP,
+            // 2 pairs, FCSET 0, FCGET: the second CLIP lands after FCSET's 0 and FCGET reads
+            // the vertex's planes twice (bits 0-11; PCSX2 mVU: cFLAG.doFlag). Setting it at once
+            // and dropping both CLIPs gave 0: nothing clipped, vertices behind the camera drawn
+            0x11 => if fcset_late() {
+                self.flags.push_back(Flags { at: self.cycle + MAC_LATENCY, mac: 0, stat: 0, clip: CLIP_SET | (op & 0xFF_FFFF), is_clip: 1 });
+            } else {
+                self.land_all_clip();
+                self.clip = op & 0xFF_FFFF;
+            },
             0x12 => { let c = self.clip_now(); self.vi[1] = (c & op & 0xFF_FFFF != 0) as u16; } // FCAND
             0x13 => { let c = self.clip_now(); self.vi[1] = ((c | op) & 0xFF_FFFF == 0xFF_FFFF) as u16; } // FCOR
             0x14 => { let s = self.status & 0xFFF; self.set_vi(it, (s == imm12(op)) as u32); } // FSEQ
