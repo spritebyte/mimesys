@@ -247,6 +247,13 @@ func _rebuild() -> void:
 
 	# PlayStation 2: the debug log (debug_ps2.log)
 	if sys == "ps2":
+		var dei := OptionButton.new()
+		for item in ["Off (each field line-doubled)", "Weave (sharpest; moving things can comb)", "Blend (no combing, a little softer)"]:
+			dei.add_item(item)
+		dei.select(int(_opt("ps2_deinterlace")))
+		dei.item_selected.connect(func(i): _put("ps2_deinterlace", i))
+		dei.tooltip_text = "For games that draw 224 lines per field (Maximo and others); other games are not changed"
+		_row("Deinterlace", dei)
 		var p2dbg := CheckBox.new()
 		p2dbg.text = "Debug log: chip state every 5 s, first use of unemulated registers, the instructions before a crash (debug_ps2.log; next load). The consoles' own messages are always logged."
 		p2dbg.button_pressed = _opt("ps2_debug")

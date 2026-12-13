@@ -480,6 +480,12 @@ func _apply_display_options() -> void:
 		if fresh.buffer_width != _display_info.buffer_width or fresh.buffer_height != _display_info.buffer_height:
 			setup_screen(fresh)   # comes back here with the new size
 			return
+	# PS2: how games that draw each field on its own are shown (the picture's height
+	# follows on the next frame, like any PS2 mode change)
+	if sys == "ps2" and emu_system:
+		emu_mutex.lock()
+		emu_system.set_option("deinterlace", int(AppSettings.get_option(sys, "ps2_deinterlace")))
+		emu_mutex.unlock()
 	var info := _display_info
 	var top: int = AppSettings.get_option(sys, "crop_top")
 	var bottom: int = AppSettings.get_option(sys, "crop_bottom")

@@ -14,6 +14,7 @@ const HELP := {
 	"snes": "Game Genie (XXXX-XXXX) or Pro Action Replay (7E0DBE09), raw AAAAAA:VV",
 	"md": "Game Genie (XXXX-XXXX) or Action Replay / raw AAAAAA:VVVV (FF0A12:0009)",
 	"ps1": "GameShark / Action Replay (8009C6E4 03E7); paste a multi-line code into one box",
+	"ps2": "CodeBreaker / AR MAX raw codes (2034A8B0 0000000F) or .pnach lines (patch=1,EE,...); decrypted codes only",
 }
 
 var _emu: Variant = null           # the EmuSystem

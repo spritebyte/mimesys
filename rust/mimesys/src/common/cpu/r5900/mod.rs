@@ -97,9 +97,50 @@ pub fn vu1_src_w0_ok(w0: u32) -> bool {
     p.as_ref().is_none_or(|p| format!("{w0:08X}").starts_with(p.as_str()))
 }
 
-/// A fixed (PS2_WATCH), source (PS2_VU1_SRC) or pc (PS2_PC_LOG) watch is on: the JIT
-/// stays off
-pub fn watching() -> bool { watch().is_some() || src_track() || pc_log().is_some() }
+/// A fixed (PS2_WATCH), source (PS2_VU1_SRC), pc (PS2_PC_LOG) or value (PS2_VALUE_TRACE)
+/// watch is on: the JIT stays off
+pub fn watching() -> bool { watch().is_some() || src_track() || pc_log().is_some() || value_trace().is_some() }
+
+/// Debugging: PS2_VALUE_TRACE=v[,v...] (hex): EE stores whose low 32 bits are one of these,
+/// and VIF1 / GIF DMA reads of quadwords whose low 32 bits are, anywhere in RAM, with the
+/// frame, scan line, pc / channel addresses; the last `VT_MAX` go to
+/// GD_EMU/PS2/value_trace.txt at each report (`value_trace_dump`). JIT off.
+pub fn value_trace() -> Option<&'static [u32]> {
+    static W: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let v = W.get_or_init(|| {
+        let Ok(v) = std::env::var("PS2_VALUE_TRACE") else { return Vec::new() };
+        v.split(',').filter_map(|x| u32::from_str_radix(x.trim().trim_start_matches("0x"), 16).ok()).collect()
+    });
+    if v.is_empty() { None } else { Some(v.as_slice()) }
+}
+
+const VT_MAX: usize = 40_000;
+static VT_LOG: std::sync::Mutex<std::collections::VecDeque<String>> = std::sync::Mutex::new(std::collections::VecDeque::new());
+/// The frame and scan line now (set by the PS2 system each line)
+pub static VT_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static VT_LINE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// `v` is a traced value: keep `line()` with the frame and scan line
+pub fn value_trace_note(v: u32, line: impl FnOnce() -> String) {
+    let Some(vals) = value_trace() else { return };
+    if !vals.contains(&v) { return; }
+    use std::sync::atomic::Ordering::Relaxed;
+    let s = format!("f{} l{:3} {}", VT_FRAME.load(Relaxed), VT_LINE.load(Relaxed), line());
+    if let Ok(mut l) = VT_LOG.lock() {
+        if l.len() >= VT_MAX { l.pop_front(); }
+        l.push_back(s);
+    }
+}
+
+/// Write the kept value-trace lines to `path`
+pub fn value_trace_dump(path: &std::path::Path) {
+    if value_trace().is_none() { return; }
+    if let Ok(l) = VT_LOG.lock() {
+        let mut out = String::new();
+        for x in l.iter() { out += x; out.push('\n'); }
+        let _ = std::fs::write(path, out);
+    }
+}
 
 /// Debugging: PS2_PC_LOG=pc[,pc...] (hex, virtual) counts every time the EE runs each of
 /// these addresses and keeps the first 4 and the last 4 hits: COP0 Status / Cause, the
@@ -804,6 +845,10 @@ impl R5900 {
                 if pa < 0x0200_0000 {
                     jit::note_write(pa);
                     wr_note(pa, self.cur_pc, self.gpr[31] as u32, WR_EE);
+                }
+                if n >= 4 && value_trace().is_some() {
+                    let (pc, ra) = (self.cur_pc, self.gpr[31] as u32);
+                    value_trace_note(v as u32, || format!("EE store{} [{pa:08X}] = {:X} pc {pc:08X} ra {ra:08X}", n * 8, v & (u128::MAX >> (128 - 8 * n))));
                 }
                 match n {
                     _ if watch_hit(pa, n) && watch_value(v) && watch_note() => {

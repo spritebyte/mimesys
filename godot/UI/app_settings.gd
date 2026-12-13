@@ -116,6 +116,7 @@ const OPTION_DEFAULTS := {
 	"ps1_rumble": true,      # PlayStation: DualShock rumble on the controller
 	"ps1_debug": false,      # PlayStation: debug log (CD commands, chip state every 5 s, trace before a crash)
 	"saturn_debug": false,   # Saturn: debug log (SMPC / CD commands, the CPUs every 5 s)
+	"ps2_deinterlace": 1,    # PlayStation 2: field-drawn games (Maximo...): 0 off (line-doubled), 1 weave, 2 blend
 	"ps2_debug": false,      # PlayStation 2: debug log (chip state every 5 s, unmodelled registers, trace before a crash)
 	"ps1_card": "Card 1",    # PlayStation: the memory card in slot 1 (user://GD_EMU/PS1/MemoryCards/<name>.mcd)
 	"ps2_card": "Card 1",    # PlayStation 2: the memory card in slot 1 (user://GD_EMU/PS2/MemoryCards/<name>.ps2)
@@ -133,7 +134,6 @@ const BIOS_DEFAULTS := {
 	"lynx": "user://BIOS/lynxboot.img",
 	"saturn": "user://BIOS/saturn_bios.bin",   # else the first sega_1*, mpr-17933* or *saturn* 512 KB file
 	"ps2": "user://BIOS/ps2_bios.bin",         # else the first scph* or *ps2* 4 MB file (OpenPS2BIOS too)
-	"3do": "user://BIOS/panafz10.bin",
 }
 const BIOS_OPTIONAL := ["gb", "gba"]    # these can boot without it
 var _options := {}               # system id -> {option: value} (only changed ones)
@@ -162,7 +162,7 @@ func _init() -> void:
 		"sms": {"name": "Master System", "actions": dpad + [
 			["c1_b", "Button 1 [B]"], ["c1_a", "Button 2 [A]"], ["c1_start", "Pause [Start]"]] + dpad2 + [
 			["c2_b", "P2 Button 1 [B]"], ["c2_a", "P2 Button 2 [A]"]]},
-		"md": {"name": "Genesis / Mega Drive / Sega CD / 32X", "actions": dpad + [
+		"md": {"name": "Genesis / Mega Drive", "actions": dpad + [
 			["c1_x", "A [X]"], ["c1_b", "B [B]"], ["c1_a", "C [A]"], ["c1_start", "Start"],
 			["c1_y", "X [Y]"], ["c1_l1", "Y [L]"], ["c1_r1", "Z [R]"], ["c1_select", "Mode [Select]"]] + dpad2 + [
 			["c2_select", "P2 A [P2 Select]"], ["c2_b", "P2 B [B]"], ["c2_a", "P2 C [A]"], ["c2_start", "P2 Start"],
@@ -220,11 +220,6 @@ func _init() -> void:
 			["c1_a", "Button 1 [A]"], ["c1_b", "Button 2 [B]"], ["c1_start", "Pause [Start]"],
 			["c1_select", "Select"], ["c2_start", "Reset [P2 Start]"]] + dpad2 + [
 			["c2_a", "P2 Button 1 [A]"], ["c2_b", "P2 Button 2 [B]"]]},
-		"3do": {"name": "3DO", "actions": dpad + [
-			["c1_a", "A"], ["c1_b", "B"], ["c1_x", "X"], ["c1_y", "Y"], ["c1_l1", "L"], ["c1_r1", "R"],
-			["c1_select", "Select"], ["c1_start", "Start"]] + dpad2 + [
-			["c2_a", "P2 A"], ["c2_b", "P2 B"], ["c2_x", "P2 X"], ["c2_y", "P2 Y"], ["c2_l1", "P2 L"], ["c2_r1", "P2 R"],
-			["c2_select", "P2 Select"], ["c2_start", "P2 Start"]]},
 		"arcade": {"name": "Arcade", "actions": dpad + [
 			["c1_a", "Button 1 [A]"], ["c1_b", "Button 2 [B]"], ["c1_x", "Button 3 [X]"],
 			["c1_y", "Button 4 [Y]"], ["c1_z", "Button 5 [Z]"],

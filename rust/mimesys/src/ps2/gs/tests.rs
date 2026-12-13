@@ -424,7 +424,7 @@ fn gs_frame_replay() {
         let ws = super::display_from_slow(&gs.vram, &gs.pregs, &mut slow);
         println!("display check: {} ({:?} vs slow {:?})", if (w, h) == ws && out == slow { "same" } else { "DIFFERENT" }, dt, ts.elapsed());
     }
-    println!("display {w}x{h} PMODE {:X} SMODE2 {:X} DISPFB1 {:X} DISPLAY1 {:X} DISPFB2 {:X} DISPLAY2 {:X}", gs.pregs[0], gs.pregs[2], gs.pregs[7], gs.pregs[8], gs.pregs[9], gs.pregs[10]);
+    println!("display {w}x{h} PMODE {:X} SMODE2 {:X} DISPFB1 {:X} DISPLAY1 {:X} DISPFB2 {:X} DISPLAY2 {:X} FIELD {}", gs.pregs[0], gs.pregs[2], gs.pregs[7], gs.pregs[8], gs.pregs[9], gs.pregs[10], gs.field as u8);
     if let Ok(p) = std::env::var("PS2_PPM") {
         let mut ppm = format!("P6 {w} {h} 255\n").into_bytes();
         for px in out.chunks(4) { ppm.extend_from_slice(&px[..3]); }

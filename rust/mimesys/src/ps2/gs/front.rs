@@ -46,7 +46,7 @@ pub struct Gs {
     d: std::ptr::NonNull<GsDraw>,
     th: Option<GsThread>,
     /// the GS thread's readouts by parity (`GsDraw::shown_k`)
-    shown: [Arc<Mutex<(Vec<u8>, usize, usize)>>; 2],
+    shown: [Arc<Mutex<super::Shown>>; 2],
     /// display readouts sent to the GS thread, and those done (`GsDraw::shown_n`)
     disp_sent: u64,
     shown_n: Arc<std::sync::atomic::AtomicU64>,
@@ -64,7 +64,7 @@ unsafe impl Send for Gs {}
 /// come before (`at`)
 #[derive(Default)]
 struct Chunk { qs: Vec<u128>, ctrl: Vec<(usize, Ctrl)> }
-enum Ctrl { Side(u8), Reset, Display(Box<([u64; 15], u64)>) }
+enum Ctrl { Side(u8), Reset, Display(Box<([u64; 15], u64, bool)>) }
 
 impl Chunk {
     fn new() -> Self { Chunk { qs: Vec::with_capacity(CHUNK + 1024), ctrl: Vec::new() } }
@@ -407,21 +407,21 @@ impl Gs {
     /// The display readout joins the queue; returns the newest finished picture (a frame
     /// behind). With the GS thread, the readout goes in the stream and this waits only
     /// until the GS thread has reached the last frame's
-    pub fn display_queued(&mut self, out: &mut Vec<u8>) -> (usize, usize) {
-        let pregs = self.pregs;
-        if self.th.is_none() { return unsafe { self.d.as_mut() }.display_queued_with(out, pregs); }
+    pub fn display_queued(&mut self, out: &mut Vec<u8>) -> (usize, usize, bool) {
+        let (pregs, field) = (self.pregs, self.field);
+        if self.th.is_none() { return unsafe { self.d.as_mut() }.display_queued_with(out, pregs, field); }
         // the last frame's readout (the first: this one's), from the buffer of its parity:
         // the next readout into that one is only sent next frame
         let seq = self.disp_sent;
         self.disp_sent += 1;
-        self.put_ctrl(Ctrl::Display(Box::new((pregs, seq))));
+        self.put_ctrl(Ctrl::Display(Box::new((pregs, seq, field))));
         self.send();
         let show = seq.saturating_sub(1);
         self.wait_shown(show + 1);
         let g = self.shown[(show & 1) as usize].lock().unwrap();
         out.clear();
         out.extend_from_slice(&g.0);
-        (g.1, g.2)
+        (g.1, g.2, g.3)
     }
 
     /// Wait until `n` readouts sent from here are done (they count from 0 at `use_thread`)
@@ -438,8 +438,9 @@ impl Gs {
     }
 
     /// The same with these display registers (PS2 VU1 thread: the last frame's)
-    pub fn display_queued_with(&mut self, out: &mut Vec<u8>, pregs: [u64; 15]) -> (usize, usize) {
-        self.draw_mut().display_queued_with(out, pregs)
+    pub fn display_queued_with(&mut self, out: &mut Vec<u8>, pregs: [u64; 15]) -> (usize, usize, bool) {
+        let field = self.field;
+        self.draw_mut().display_queued_with(out, pregs, field)
     }
 }
 
@@ -447,7 +448,7 @@ fn run_ctrl(g: &mut GsDraw, k: Ctrl) {
     match k {
         Ctrl::Side(s) => g.set_side(s),
         Ctrl::Reset => g.reset_gif(),
-        Ctrl::Display(p) => g.display_enqueue(p.0, Some(p.1)),
+        Ctrl::Display(p) => g.display_enqueue(p.0, Some(p.1), p.2),
     }
 }
 

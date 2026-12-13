@@ -25,6 +25,8 @@ pub mod timers;
 pub mod vif;
 pub mod mtvu;
 pub mod vu;
+pub mod deint;
+pub mod cheats;
 mod vu_simd;
 mod vu_jit;
 #[cfg(test)]
@@ -45,7 +47,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0458";
+const PATCH: &str = "0464";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -155,6 +157,12 @@ pub struct Ps2System {
     /// quadwords, side changes; VIF1 state, events), kept until junk shows in the GS
     rec_prev: Option<((Vec<u8>, Vec<u128>, Vec<(u64, u8)>), Option<(Vec<u8>, Vec<hw::VifEvent>)>)>,
     rec_junk_done: bool,
+    /// field-rendered games: weave / blend the two fields (`deint`; the frontend's
+    /// "deinterlace" option, PS2_DEINTERLACE)
+    deint: deint::Deint,
+    deint_mode: u8,
+    /// CodeBreaker / AR MAX raw codes and .pnach patches, once a frame (`cheats`)
+    cheats: cheats::Cheats,
     /// the EE's JIT (off: PS2_NOJIT=1)
     jit: crate::common::cpu::r5900::jit::Jit,
     jit_on: bool,
@@ -289,6 +297,9 @@ impl Ps2System {
             gs_rec_left: 0,
             rec_prev: None,
             rec_junk_done: false,
+            deint: Default::default(),
+            deint_mode: deint::OFF,
+            cheats: Default::default(),
             last_report: None,
             jit: Default::default(),
             jit_on: std::env::var_os("PS2_NOJIT").is_none() && !crate::common::cpu::r5900::watching(),
@@ -346,6 +357,8 @@ impl Ps2System {
 
     fn run_line(&mut self, line: u32) {
         self.hw.line = line;
+        crate::common::cpu::r5900::VT_LINE.store(line as u32, std::sync::atomic::Ordering::Relaxed);
+        crate::common::cpu::r5900::VT_FRAME.store(self.current_frame, std::sync::atomic::Ordering::Relaxed);
         // code can change: the idle checks are redone each line
         self.ee_idle = None;
         self.iop_idle = None;
@@ -476,6 +489,7 @@ impl Ps2System {
             let vu1 = if h.mt.is_none() { Some((&mut h.vu1_code[..], &mut h.vu1_data[..])) } else { None };
             dmac::set_vu_mem(&mut h.vu0_code, &mut h.vu0_data, vu1);
         }
+        h.dmac.vif1_credit_tick(ee);
         h.dmac.step(&mut h.ram, &mut self.ee.scratch, &mut h.sif);
         dmac::clear_vu_mem();
         let w = dmac::take_vu_code_written();
@@ -506,6 +520,7 @@ impl Ps2System {
             h.vif_feed(true, &words);
         }
         h.vif1_later_tick(ee);
+        h.vif1_busy_tick(ee);
         let vu = if prof { h.vu1.host_ns + h.vu0.host_ns - vu0 } else { 0 };
         lap(1, vu);
         // GIF PATH3: what the GIF channel moved goes to the GS (busy for ~2 cycles a qword)
@@ -1071,10 +1086,22 @@ impl System for Ps2System {
                 }
             }
         }
-        self.size = self.hw.gs.display_queued(&mut self.frame);
+        // cheats, once a frame (writes tell the JIT, in case one patches code)
+        if !self.cheats.is_empty() {
+            self.cheats.apply(&mut self.hw.ram, &mut |pa| crate::common::cpu::r5900::jit::note_write(pa));
+        }
+        let (w, h, field) = self.hw.gs.display_queued(&mut self.frame);
+        let mode = deint::env_mode().unwrap_or(self.deint_mode);
+        let fields = deint::field_mode(self.hw.gs.pregs[2], h);
+        self.size = self.deint.apply(&mut self.frame, w, h, field, fields, mode);
         self.host_ns[3] += t_frame.elapsed().as_nanos() as u64;
         self.hw.sio2.card_out = self.hw.sio2.card_out.saturating_sub(1);
         if debug() && self.current_frame % 300 == 299 { self.report(); }
+        if self.current_frame % 300 == 299 {
+            if let Some(d) = crate::common::debug_log::data_dir() {
+                crate::common::cpu::r5900::value_trace_dump(&d.join("GD_EMU").join("PS2").join("value_trace.txt"));
+            }
+        }
         // PS2_REC_EVERY=n: record gs_frame.bin / vif1_frame.bin every n frames too (the last
         // one before quitting is kept), to catch a short-lived glitch
         if rec_junk() && !self.rec_junk_done && self.hw.gs.rec.is_none() { self.gs_rec_due = true; }
@@ -1218,7 +1245,12 @@ impl System for Ps2System {
 
     fn has_battery(&self) -> bool { false }
 
+    fn set_cheat_codes(&mut self, codes: &[String]) -> Option<Vec<String>> { Some(self.cheats.set(codes)) }
+
+    fn supports_cheats(&mut self) -> bool { true }
+
     fn set_option(&mut self, key: &str, value: i64) {
+        if key == "deinterlace" { self.deint_mode = (value.clamp(0, 2)) as u8; }
         if key == "ee_jit" { self.jit_on = value != 0 && !crate::common::cpu::r5900::watching(); }
         if key == "debug_report" {
             if value != 0 { crate::dlog!("PS2 core: patch {PATCH} (INT0 {:?}, VU stalls {})", int0_mode(), if vu::pcsx2_stalls() { "pcsx2" } else { "old" }); }

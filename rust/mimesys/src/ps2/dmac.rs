@@ -162,6 +162,10 @@ pub struct Dmac {
     /// free room); `u32::MAX`: no limit
     #[serde(skip, default = "no_limit")]
     pub vif1_room: u32,
+    /// VIF1 quadwords (tags included) the bus lets through before the next tick
+    /// (`vif1_rate`); u32::MAX: no limit
+    #[serde(skip, default = "no_limit")]
+    pub vif1_credit: u32,
     /// VIF1 stopped at a tag whose VIF code has the I bit: while the VIF is blocked the
     /// channel doesn't fill its FIFO either (as PCSX2: Driver 3's next REF is a buffer
     /// slot the stall's handler is about to refill)
@@ -183,7 +187,7 @@ pub struct Dmac {
 impl Default for Dmac {
     fn default() -> Self {
         Self { ch: Default::default(), ctrl: 0, stat: 0, pcr: 0, sqwc: 0, rbsr: 0, rbor: 0, stadr: 0,
-            enable: 0x1201, gif_out: Vec::new(), gif_src: Vec::new(), vif0_out: Vec::new(), vif1_out: Vec::new(), vif1_src: Vec::new(), done: [0; 10], mfifo_empty: false, gif_hold: false, gif_one_packet: false, gif_left: 0, gif_eop: false, gif_stop: false, vif1_blocked: false, vif1_room: u32::MAX, vif1_hold: false, vif0_blocked: false, vif0_room: u32::MAX, vif0_hold: false }
+            enable: 0x1201, gif_out: Vec::new(), gif_src: Vec::new(), vif0_out: Vec::new(), vif1_out: Vec::new(), vif1_src: Vec::new(), done: [0; 10], mfifo_empty: false, gif_hold: false, gif_one_packet: false, gif_left: 0, gif_eop: false, gif_stop: false, vif1_blocked: false, vif1_room: u32::MAX, vif1_credit: u32::MAX, vif1_hold: false, vif0_blocked: false, vif0_room: u32::MAX, vif0_hold: false }
     }
 }
 
@@ -413,6 +417,15 @@ impl Dmac {
     /// thread starts VIF1, then marks the buffer as shown, and the VIF1 end handler frees
     /// the shown buffer: ending at once came before the mark, so no buffer was ever freed
     /// again (black screen).
+    /// Each tick: VIF1's bus credit grows by `ee` cycles' worth (none kept while it's idle)
+    pub fn vif1_credit_tick(&mut self, ee: u32) {
+        let r = vif1_rate();
+        if r == 0 { self.vif1_credit = u32::MAX; return; }
+        if self.ch[VIF1].chcr & STR == 0 { self.vif1_credit = 0; return; }
+        let c = if self.vif1_credit == u32::MAX { 0 } else { self.vif1_credit };
+        self.vif1_credit = (c + ee / r).min(1024);
+    }
+
     fn finish_later(&mut self, n: usize) {
         let k = end_cost();
         // VIF0: ends once the VIF has taken its data (`end_tick`), no extra delay
@@ -426,7 +439,8 @@ impl Dmac {
         if k == 0 || n != VIF1 { self.finish(n); return; }
         let c = &mut self.ch[n];
         c.end_wait = true;
-        c.end_in = 64u32.saturating_add(c.moved.saturating_mul(k));
+        // (with the bus rate the moving took its time already)
+        c.end_in = if vif1_rate() > 0 { 64 } else { 64u32.saturating_add(c.moved.saturating_mul(k)) };
     }
 
     /// Time passing for transfers waiting to end (`finish_later`)
@@ -525,11 +539,20 @@ impl Dmac {
                     if self.vif0_room == 0 { return; }
                     self.vif0_room -= 1;
                 }
+                // VIF1 at the bus's pace
+                if n == VIF1 && self.vif1_credit != u32::MAX {
+                    if self.vif1_credit == 0 { return; }
+                    self.vif1_credit -= 1;
+                }
                 let a = self.ch[n].madr;
                 let q = mem_read(ram, spr, a);
                 if (n == VIF1 || n == GIF) && crate::common::cpu::r5900::tl_on()
                     && crate::common::cpu::r5900::watch_hit(a & 0x1FFF_FFFF, 16) {
                     crate::common::cpu::r5900::tl(&format!("{} DMA reads [{a:08X}] = {q:032X}", if n == VIF1 { "VIF1" } else { "GIF" }));
+                }
+                if (n == VIF1 || n == GIF) && crate::common::cpu::r5900::value_trace().is_some() {
+                    let t = self.ch[n].tadr;
+                    crate::common::cpu::r5900::value_trace_note(q as u32, || format!("{} DMA reads [{a:08X}] = {q:032X} (TADR {t:08X})", if n == VIF1 { "VIF1" } else { "GIF" }));
                 }
                 self.sink(n, q, ram, spr, sif);
                 let c = &mut self.ch[n];
@@ -550,7 +573,11 @@ impl Dmac {
             }
             self.gif_stop = false;
             if !chain || self.ch[n].tag_end { self.finish_later(n); return; }
-            // the next tag
+            // the next tag (a bus quadword too)
+            if n == VIF1 && self.vif1_credit != u32::MAX {
+                if self.vif1_credit == 0 { return; }
+                self.vif1_credit -= 1;
+            }
             let c = &mut self.ch[n];
             let tag = mem_read(ram, spr, c.tadr);
             let lo = tag as u64;
@@ -623,7 +650,12 @@ impl Dmac {
                     // chain has NOP+I every 8 macroblocks: the handler refills the 8-slot
                     // buffer from the IPU before the next 8 REF uploads; running on read
                     // every slot of the picture before the first refill
-                    if (n == VIF1 || n == VIF0) && (hi as u32 >> 31 != 0 || hi >> 63 != 0) && tag_ibit_stop() {
+                    // (a tag that ends the chain with no data is the transfer's end: it ends
+                    // while the VIF stalls. Spy Hunter's chains end with END + I:FLUSHA and
+                    // its VIF1 handler waits for the end before it clears the stall; held,
+                    // every frame waited out libdma's 16 M-round timeout. `PS2_VIF_TAG_IBIT_END=0` old)
+                    let ends_here = self.ch[n].tag_end && self.ch[n].qwc == 0 && ibit_end_on();
+                    if (n == VIF1 || n == VIF0) && (hi as u32 >> 31 != 0 || hi >> 63 != 0) && tag_ibit_stop() && !ends_here {
                         if n == VIF1 { self.vif1_hold = true; } else { self.vif0_hold = true; }
                         return;
                     }
@@ -941,3 +973,20 @@ impl Dmac {
 }
 
 fn no_limit() -> u32 { u32::MAX }
+
+/// PS2_VIF1_RATE=n: EE cycles a VIF1 DMA quadword takes on the bus (default 2: 128 bits a
+/// bus cycle at half the EE's clock); 0: a chain moves at once (before 0462). Predator:
+/// Concrete Jungle's vblank kick starts the frame's VIF1 chain while the game still
+/// writes the frame buffer into the last ~24 material headers; read in one go, those
+/// headers kept the other buffer and the HUD / Predator drew over the tutorial window
+pub fn vif1_rate() -> u32 {
+    static R: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *R.get_or_init(|| std::env::var("PS2_VIF1_RATE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2))
+}
+
+/// PS2_VIF_TAG_IBIT_END=0: an I-bit tag that ends the chain with no data holds the channel
+/// like any other (0437-0463)
+fn ibit_end_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_VIF_TAG_IBIT_END").map_or(true, |v| v != "0"))
+}

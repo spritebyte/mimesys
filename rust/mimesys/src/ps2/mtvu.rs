@@ -257,9 +257,14 @@ fn worker(rx: mpsc::Receiver<Batch>, out: mpsc::Sender<(u64, u8, Vec<u128>)>, do
                 Cmd::Call { pc, top, itop } => {
                     if let Some(t) = top { vu.top = t; }
                     if let Some(t) = itop { vu.itop = t; }
+                    let mscnt = pc.is_none();
                     let pc = pc.unwrap_or(vu.tpc);
+                    let c0 = vu.total_cycles;
                     vu.start(pc);
                     vu.run(code, data, &mut path1);
+                    // (how long it took: VIF1 waits about as long next time, `vif::vu_busy_on`)
+                    let c = vu.total_cycles.wrapping_sub(c0);
+                    super::vif::note_prog_cycles(if mscnt { None } else { Some(pc as u32) }, c);
                     if !path1.is_empty() { let _ = out.send((b, 2, std::mem::take(&mut path1))); }
                 }
                 Cmd::Gs(path, q) => { let _ = out.send((b, path, q)); }

@@ -181,11 +181,11 @@ pub struct GsDraw {
     up: Vec<u8>,
     up_start: u64,
     /// the newest picture the drawing side has read out (RGBA8, width, height)
-    shown: std::sync::Arc<std::sync::Mutex<(Vec<u8>, usize, usize)>>,
+    shown: std::sync::Arc<std::sync::Mutex<Shown>>,
     /// display readouts done (`display_enqueue`; `Gs::display_queued` waits on it)
     pub(super) shown_n: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// the GS thread's readouts, by parity of their number (`Gs::display_queued`)
-    pub(super) shown_k: [std::sync::Arc<std::sync::Mutex<(Vec<u8>, usize, usize)>>; 2],
+    pub(super) shown_k: [std::sync::Arc<std::sync::Mutex<Shown>>; 2],
     /// the queue position of the last frame's readout
     frame_mark: Option<u64>,
     /// the drawing settings (`ctx()`) since the last register write that changes them,
@@ -699,7 +699,7 @@ impl GsDraw {
     }
 
     /// The display readout joins the drawing queue (the readout itself: `display_queued_with`)
-    pub(super) fn display_enqueue(&mut self, pregs: [u64; 15], k: Option<u64>) {
+    pub(super) fn display_enqueue(&mut self, pregs: [u64; 15], k: Option<u64>, field: bool) {
         self.flush_with(0);
         let shown = match k { Some(k) => self.shown_k[(k & 1) as usize].clone(), None => self.shown.clone() };
         let n = self.shown_n.clone();
@@ -708,6 +708,7 @@ impl GsDraw {
             let (w, h) = display_from(vram, &pregs, &mut g.0);
             g.1 = w;
             g.2 = h;
+            g.3 = field;
             n.fetch_add(1, std::sync::atomic::Ordering::Release);
         });
         let mark = self.pend_submitted();
@@ -716,15 +717,18 @@ impl GsDraw {
 
     /// The same with these display registers (PS2 VU1 thread: the last frame's, whose
     /// drawing is done)
-    pub fn display_queued_with(&mut self, out: &mut Vec<u8>, pregs: [u64; 15]) -> (usize, usize) {
-        self.display_enqueue(pregs, None);
+    pub fn display_queued_with(&mut self, out: &mut Vec<u8>, pregs: [u64; 15], field: bool) -> (usize, usize, bool) {
+        self.display_enqueue(pregs, None, field);
         if self.shown.lock().unwrap().1 == 0 { let m = self.pend_submitted(); self.wait_until(m); }
         let g = self.shown.lock().unwrap();
         out.clear();
         out.extend_from_slice(&g.0);
-        (g.1, g.2)
+        (g.1, g.2, g.3)
     }
 }
+
+/// A display readout: RGBA8 pixels, width, height and the field (CSR.FIELD) it was read in
+pub(crate) type Shown = (Vec<u8>, usize, usize, bool);
 
 /// One host -> local upload chunk: pixels `start..start + n` of a `w`-wide rectangle at
 /// (dx, dy), packed in `data`

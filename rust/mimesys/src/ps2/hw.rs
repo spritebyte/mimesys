@@ -1044,6 +1044,17 @@ impl Hw {
         if !dma || self.vif1.blocked() || self.vif1.later_age > 4000 { self.vif1_run_later(); }
     }
 
+    /// Each tick: VU1's program runs on for `ee` cycles less; a VIF1 command waiting for
+    /// it goes on once it has ended
+    pub fn vif1_busy_tick(&mut self, ee: u32) {
+        self.vif1.vu_timed = super::vif::vu_busy_on();
+        self.vif1.vu_busy = self.vif1.vu_busy.saturating_sub(ee as u64);
+        if self.vif1.vu_wait && self.vif1.vu_busy == 0 {
+            self.vif1.vu_wait = false;
+            self.vif_feed(true, &[]);
+        }
+    }
+
     pub fn run_vu1(&mut self, addr: u32) {
         self.vif1_run_later();
         if self.mt_use() {

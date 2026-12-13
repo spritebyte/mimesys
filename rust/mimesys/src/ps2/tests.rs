@@ -622,6 +622,38 @@ fn vif1_unpack_after_mscal_lands_before_the_program() {
     }
 }
 
+/// VIF1 waits at the next MSCAL while VU1's program runs, and goes on once its cycles
+/// have passed (0460; Predator: Concrete Jungle patches material headers behind the DMA)
+#[test]
+fn vif1_mscal_waits_while_vu1_runs() {
+    let mut vu = super::vu::Vu::new(true);
+    let (mut code, mut data, mut gs) = (vec![0u8; 0x4000], vec![0u8; 0x4000], Vec::new());
+    let mut prog = vec![(UNOP, LNOP); 40];
+    prog.push((UNOP | EBIT, LNOP));
+    prog.push((UNOP, LNOP));
+    load_prog(&mut code, &prog);
+    let mut vif = super::vif::Vif::new(true);
+    vif.vu_timed = true;
+    let mut cx = super::vif::VifCtx { code: &mut code, data: &mut data, vu: &mut vu, gs: &mut gs, gif_running: false, gif_held: false, q: None };
+    // MSCAL 0, then MSCAL 0 again: the first program runs, the second call waits
+    vif.feed(&[0x1400_0000, 0x1400_0000, 0x0000_0000], &mut cx);
+    assert_eq!(cx.vu.programs, 1);
+    assert!(vif.vu_wait && vif.blocked(), "the second MSCAL waits for VU1 (busy {}, cycle {})", vif.vu_busy, cx.vu.cycle);
+    assert!(vif.vu_busy >= 40, "busy for the program's cycles: {}", vif.vu_busy);
+    assert_eq!(vif.stat() & 4, 4, "STAT.VEW");
+    // (Hw's tick: the time passes, the waiting words go on)
+    vif.vu_busy = 0;
+    vif.vu_wait = false;
+    vif.feed(&[], &mut cx);
+    vif.run_later_now(&mut cx);
+    assert_eq!(cx.vu.programs, 2);
+    assert!(!vif.blocked());
+    // unpacks don't wait (the VU1 double buffer)
+    vif.vu_busy = 100;
+    vif.feed(&[0x6C01_0000, 1, 2, 3, 4], &mut cx);
+    assert!(!vif.vu_wait);
+}
+
 /// The idle loops from the Sony BIOS logs are recognised; a polling loop isn't
 #[test]
 fn idle_loops_are_recognised() {
@@ -1461,6 +1493,35 @@ fn vif1_ends_after_its_data() {
     assert_ne!(h.dmac.stat & 2, 0);
 }
 
+/// VIF1 DMA moves at the bus's pace (2 EE cycles a quadword, tags too): data the EE
+/// writes after the start but before the channel gets there is what it reads (0462;
+/// Predator: Concrete Jungle patches its last material headers right after the kick)
+#[test]
+fn vif1_dma_moves_at_the_bus_rate() {
+    if super::dmac::vif1_rate() != 2 { return; }
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let mut spr = vec![0u8; 0x4000];
+    let tag = 100u128 | 7 << 28;                // END, 100 qw of VIF NOPs
+    h.ram[0x2000..0x2010].copy_from_slice(&tag.to_le_bytes());
+    h.ee_io_write(0x1000_E000, 1, !0);
+    h.ee_io_write(0x1000_9030, 0x2000, !0);
+    h.ee_io_write(0x1000_9020, 0, !0);
+    h.ee_io_write(0x1000_9000, 0x105, !0);
+    h.dmac.vif1_credit_tick(20);
+    h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    assert_eq!(h.dmac.ch[super::dmac::VIF1].qwc, 91, "the tag and 9 quadwords in 20 cycles");
+    // the EE writes the last quadword now: the DMA hasn't read it yet
+    let last = 0x2010 + 99 * 16;
+    h.ram[last..last + 16].copy_from_slice(&0x0000_0000_0000_0000_0000_0000_0700_ABCDu128.to_le_bytes());
+    for _ in 0..20 {
+        h.dmac.vif1_credit_tick(256);
+        h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    }
+    assert_eq!(h.dmac.ch[super::dmac::VIF1].qwc, 0);
+    let out = &h.dmac.vif1_out;
+    assert_eq!(out[out.len() - 4], 0x0700_ABCD, "the late write was read");
+}
+
 /// A VIF1 transfer waiting to end (data moved) that the EE starts again ends at once and
 /// runs the new chain (Soul Calibur II restarts VIF1 past each END tag from its GS
 /// interrupt handler; the start was dropped and the menu never drawn)
@@ -1606,6 +1667,35 @@ fn vif1_dma_stops_at_a_tag_with_the_i_bit() {
     d.vif1_out.clear();
     d.step(&mut ram, &mut spr, &mut sif);
     assert_eq!(d.vif1_out.len(), 2 + 4 + 2, "then the REF and the END");
+}
+
+/// A chain ending in END (no data) whose VIF code has the I bit ends while the VIF stalls
+/// on it (0464; Spy Hunter's VIF1 handler waits for the end before clearing the stall)
+#[test]
+fn an_end_tag_with_the_i_bit_ends_the_transfer() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let mut spr = vec![0u8; 0x4000];
+    // CNT 1 qw of NOPs, then END 0 qw with I:FLUSHA as its VIF code
+    let t0 = 1u128 | 1 << 28;
+    let t1 = 7u128 << 28 | (0x9300_0000u128 << 64);
+    h.ram[0x2000..0x2010].copy_from_slice(&t0.to_le_bytes());
+    h.ram[0x2020..0x2030].copy_from_slice(&t1.to_le_bytes());
+    h.ee_io_write(0x1000_E000, 1, !0);
+    h.ee_io_write(0x1000_9030, 0x2000, !0);
+    h.ee_io_write(0x1000_9020, 0, !0);
+    h.ee_io_write(0x1000_9000, 0x145, !0);           // chain, TTE, STR
+    h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    let words = std::mem::take(&mut h.dmac.vif1_out);
+    h.vif_feed(true, &words);
+    assert!(h.vif1.blocked(), "the VIF stalls on I:FLUSHA");
+    for _ in 0..4 {
+        let room = h.vif1.fifo_room();
+        h.dmac.vif1_room = room.unwrap_or(u32::MAX);
+        h.dmac.vif1_blocked = room == Some(0) || room.is_some() && h.dmac.vif1_hold;
+        h.dmac.end_tick(100);
+        h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+    }
+    assert_eq!(h.dmac.ch[super::dmac::VIF1].chcr & 0x100, 0, "ended while the VIF waits");
 }
 
 /// Persona 3 FES's title: MSKPATH3 0 then FLUSHA, then the draws that use the textures

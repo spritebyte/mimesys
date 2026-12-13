@@ -58,6 +58,33 @@ impl VifCtx<'_> {
     }
 }
 
+/// PS2_VU1_BUSY=1: VIF1 waits for VU1 (0460; off by default from 0461: it didn't fix
+/// Predator and made its HUD flicker). Off: VU1 programs take no time. On the
+/// console the VIF waits at MSCAL / MSCNT / MPG / FLUSHE / FLUSH / FLUSHA until VU1's
+/// program has ended, and its DMA waits with it. Predator: Concrete Jungle starts a
+/// frame's VIF1 chain, then goes on writing the frame buffer into the material headers
+/// of the objects at its end (HUD, the Predator): our DMA, never waiting, read them first
+/// and drew them into the other (shown) buffer, over the tutorial window
+pub fn vu_busy_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_VU1_BUSY").is_ok_and(|v| v != "0"))
+}
+
+/// The longest a program counts as running (a runaway one mustn't hold the VIF for long)
+const BUSY_MAX: u64 = 1_000_000;
+
+/// VU1 cycles each program (by start pair; MSCNT in the last slot) took last time: the
+/// VU1 thread writes them, VIF1 reads them when it starts a program there
+static PROG_CYC: [std::sync::atomic::AtomicU32; 2049] = [const { std::sync::atomic::AtomicU32::new(0) }; 2049];
+
+fn prog_slot(addr: Option<u32>) -> usize { addr.map_or(2048, |a| (a as usize / 8) & 2047) }
+
+pub fn note_prog_cycles(addr: Option<u32>, c: u64) {
+    PROG_CYC[prog_slot(addr)].store(c.min(BUSY_MAX) as u32, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn prog_cycles(addr: Option<u32>) -> u64 { PROG_CYC[prog_slot(addr)].load(std::sync::atomic::Ordering::Relaxed) as u64 }
+
 /// PS2_VU1_DEFER=0: VIF1's MSCAL runs the program at once (before 0434)
 pub fn defer_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -132,6 +159,16 @@ pub struct Vif {
     /// EE cycles `run_later` has waited (Hw runs it after a while)
     #[serde(skip)]
     pub later_age: u32,
+    /// VIF1: EE cycles the last VU1 program started still runs (`vu_busy_on`), and a
+    /// command that needs VU1 idle (MSCAL / MSCNT / MPG / FLUSHE / FLUSH / FLUSHA) waiting
+    /// for that, with the words after it in `pending`; `vu_timed`: Hw counts the time down
+    /// (replays without ticks leave it off)
+    #[serde(skip)]
+    pub vu_busy: u64,
+    #[serde(skip)]
+    pub vu_wait: bool,
+    #[serde(skip)]
+    pub vu_timed: bool,
     #[serde(skip)]
     pub unpacks: u64,
     #[serde(skip)]
@@ -164,7 +201,7 @@ impl Vif {
     /// The VIF can't take more data now (an interrupt stall, a FLUSHA / MSKPATH3 wait for
     /// PATH3, or words already waiting): its DMA channel waits too
     pub fn blocked(&self) -> bool {
-        self.stalled || self.flusha_wait || self.p3_packet_wait || !self.pending.is_empty()
+        self.stalled || self.flusha_wait || self.p3_packet_wait || self.vu_wait || !self.pending.is_empty()
     }
 
     /// VIF FIFO room (quadwords) while blocked: the DMA can still fill the 16-qw FIFO
@@ -185,6 +222,7 @@ impl Vif {
         let mut s = if self.left > 0 { 1 } else { 0 };   // VPS: waiting for data
         if self.stalled { s |= 1 << 10 | 1 << 11; }     // VIS, INT
         if self.mrk { s |= 1 << 6; }                     // MRK
+        if self.vu_wait { s |= 1 << 2; }                 // VEW: waiting for VU1's program
         s | (self.pending.len().div_ceil(4).min(16) as u32) << 24
     }
 
@@ -195,6 +233,7 @@ impl Vif {
             self.stalled = false;
             self.flusha_wait = false;
             self.p3_packet_wait = false;
+            self.vu_wait = false;
             self.mrk = false;
             self.left = 0;
             self.buf.clear();
@@ -204,12 +243,12 @@ impl Vif {
 
     /// Feed words; returns true if the VIF raised its interrupt (and stalled)
     pub fn feed(&mut self, words: &[u32], cx: &mut VifCtx) -> bool {
-        if self.stalled || self.flusha_wait || self.p3_packet_wait || !self.pending.is_empty() {
+        if self.stalled || self.flusha_wait || self.p3_packet_wait || self.vu_wait || !self.pending.is_empty() {
             self.pending.extend(words);
-            if self.stalled || self.flusha_wait || self.p3_packet_wait { return false; }
+            if self.stalled || self.flusha_wait || self.p3_packet_wait || self.vu_wait { return false; }
             while let Some(w) = self.pending.pop_front() {
                 if self.word(w, cx) { return true; }
-                if self.flusha_wait || self.p3_packet_wait { return false; }
+                if self.flusha_wait || self.p3_packet_wait || self.vu_wait { return false; }
             }
             return false;
         }
@@ -224,7 +263,7 @@ impl Vif {
                 k += 1;
                 self.word(words[k - 1], cx)
             };
-            if irq || self.flusha_wait || self.p3_packet_wait {
+            if irq || self.flusha_wait || self.p3_packet_wait || self.vu_wait {
                 self.pending.extend(&words[k..]);
                 return irq;
             }
@@ -320,6 +359,12 @@ impl Vif {
                 _ => false,
             };
             if !keep { self.run_later_now(cx); }
+        }
+        // a command that needs VU1 idle waits while its program runs (the DMA waits too)
+        if self.vif1 && self.vu_busy > 0 && self.vu_timed && matches!(cmd, 0x10 | 0x11 | 0x13 | 0x14 | 0x15 | 0x17 | 0x4A) {
+            self.vu_wait = true;
+            self.pending.push_front(w);
+            return false;
         }
         if self.vif1 && vif_log() {
             println!("VIF1 {w:08X} cl {} wl {} mode {} tops {:X} top {:X} itop {:X} mask {:08X} vu programs {}",
@@ -421,17 +466,27 @@ impl Vif {
     }
 
     fn run_program(&mut self, addr: Option<u32>, top: u16, itop: u16, cx: &mut VifCtx) {
+        // (deferred: it started `later_age` cycles ago)
+        let age = std::mem::take(&mut self.later_age) as u64;
         if let Some(q) = cx.q.as_deref_mut() {
             q.push(Cmd::Call { pc: addr, top: self.vif1.then_some(top), itop: Some(itop) });
+            // VU1 on its own thread: as long as this program took last time
+            if self.vif1 { self.vu_busy = prog_cycles(addr).saturating_sub(age); }
             return;
         }
         if self.vif1 { cx.vu.top = top; }
         cx.vu.itop = itop;
         let pc = addr.unwrap_or(cx.vu.tpc);
+        let c0 = cx.vu.total_cycles;
         let vfw = if self.vif1 { super::hw::vu1_watch_vf() } else { None };
         let vf_before = vfw.map(|r| cx.vu.vf[r]);
         cx.vu.start(pc);
         cx.vu.run(cx.code, cx.data, cx.gs);
+        if self.vif1 {
+            let c = cx.vu.total_cycles.wrapping_sub(c0).min(BUSY_MAX);
+            note_prog_cycles(addr, c);
+            self.vu_busy = c.saturating_sub(age);
+        }
         if let (Some(r), Some(b)) = (vfw, vf_before) {
             if cx.vu.vf[r] != b {
                 let hist = self.dbg_hist.iter().cloned().collect::<Vec<_>>().join(", ");
