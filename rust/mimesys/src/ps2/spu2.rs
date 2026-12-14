@@ -458,7 +458,8 @@ impl Spu2 {
         let pmon = n > 0 && self.bits24(0x180 + 0x400 * c as u32) & (1 << n) != 0;
         let noise = self.bits24(0x184 + 0x400 * c as u32) & (1 << n) != 0;
         let v = &self.cores[c].voices[n];
-        let src = if noise { self.cores[c].noise_out as i16 as i32 } else { v.interpolate() };
+        // (a silent voice: no need to interpolate, the output is 0 either way)
+        let src = if noise { self.cores[c].noise_out as i16 as i32 } else if v.level == 0 { 0 } else { v.interpolate() };
         let out = (src * v.level) >> 15;
         let mut step = v.pitch as u32;
         if pmon {

@@ -45,17 +45,13 @@ pub struct ThreeDoBus {
     pub cel_log: std::collections::BTreeSet<(u32, u32, u32, u32)>,
     pub pbus_delay: u32,
     pub pbus_pending_job: Option<(u32, u32)>,
-    #[serde(skip)]
-    pub pbus_reader_pc: u32,
-    #[serde(skip)]
-    pub pbus_reads_late: u32,
     pub xbus_dma_delay: u32,
     #[serde(skip)]
     pub xbus_dma_count: u32,
     #[serde(skip)]
-    pub b0_read_hit: bool,
+    pub trace_dipir: bool,
     #[serde(skip)]
-    pub b0_reader_pc: u32,
+    pub mmio_event: Option<(char, u32, u32)>,
 }
 
 struct BitReader<'a> {
@@ -111,13 +107,11 @@ impl ThreeDoBus {
             pbus_dma_count: 0,
             cel_log: Default::default(),
             pbus_delay: 0,
-            pbus_pending_job: Some((0, 0)),
-            pbus_reader_pc: 0,
-            pbus_reads_late: 0,
+            pbus_pending_job: None,
             xbus_dma_delay: 0,
             xbus_dma_count: 0,
-            b0_read_hit: false,
-            b0_reader_pc: 0,
+            trace_dipir: false,
+            mmio_event: None,
         }
     }
 
@@ -131,9 +125,7 @@ impl ThreeDoBus {
         self.cycles = 0;
         self.last_tick = 0;
         self.pbus_delay = 0;
-        self.pbus_pending_job = Some((0, 0));
-        self.pbus_reader_pc = 0;
-        self.pbus_reads_late = 0;
+        self.pbus_pending_job = None;
         self.xbus_dma_delay = 0;
         self.xbus_dma_count = 0;
     }
@@ -172,13 +164,6 @@ impl ThreeDoBus {
         let a = addr & !3;
         let mut val = 0;
 
- if self.xbus_dma_count >= 1
-    && self.b0_reader_pc == 0
-    && (0x001F_90A0..0x001F_98A0).contains(&addr)
-{
-    self.b0_read_hit = true;
-}
-
         match a {
             0x0000_0000..=0x000F_FFFF if self.rom_overlay => { val = be32(&self.bios, a as usize); },
             0x0000_0000..=0x001F_FFFF => {
@@ -213,25 +198,27 @@ impl ThreeDoBus {
                 val = 0;
             }
         }
-        if (self.xbus_dma_count == 1 || self.xbus_dma_count == 2) &&
-        ((0x0330_0540..=0x0330_054C).contains(&addr) || addr == 0x0340_0304) {
-            println!("  [dma={}] R {addr:08X} -> {val:08X}", self.xbus_dma_count);
-        }
+if self.trace_dipir
+    && (0x0330_0000..=0x034F_FFFF).contains(&a)
+    && a != 0x0340_0034
+    && !(0x0340_0100..=0x0340_017F).contains(&a)
+    && !(0x0340_C000..=0x0340_C0FF).contains(&a)
+{
+    self.mmio_event = Some(('R', a, val)); // or 'W'
+}
         val
     }
 
     fn write32_raw(&mut self, addr: u32, val: u32) {
         let a = addr & !3;
-
-if addr == 0x0340_0050 || addr == 0x0340_0300 {
-    println!("CLIO W {addr:08X} = {val:08X}");
-}
-
-if (self.xbus_dma_count == 1 || self.xbus_dma_count == 2) &&
-   ((0x0330_0540..=0x0330_054C).contains(&addr) || addr == 0x0340_0304 || addr == 0x0340_030) {
-    println!("  [dma={}] W {addr:08X} = {val:08X}", self.xbus_dma_count);
-}
-
+if self.trace_dipir
+    && (0x0330_0000..=0x034F_FFFF).contains(&a)
+    && a != 0x0340_0034
+    && !(0x0340_0100..=0x0340_017F).contains(&a)
+    && !(0x0340_C000..=0x0340_C0FF).contains(&a)
+{
+            self.mmio_event = Some(('W', a, val));
+        }
         match a {
             0x0000_0000..=0x001F_FFFF => {
                 self.rom_overlay = false;
@@ -676,21 +663,9 @@ if (self.xbus_dma_count == 1 || self.xbus_dma_count == 2) &&
         let to_copy = target_len.min(self.xbus.data_fifo.len());
         let mut addr = self.madam.xbus_dma_addr;
 
-        if self.xbus_dma_count < 10 {
-            let head: Vec<u8> = self.xbus.data_fifo.iter().take(16).copied().collect();
-            println!(
-                "XBUS DMA #{}: addr={:08X} len={:X} (target={}) fifo={} head={:02X?}",
-                self.xbus_dma_count + 1,
-                self.madam.xbus_dma_addr,
-                self.madam.xbus_dma_len,
-                target_len,
-                self.xbus.data_fifo.len(),
-                head,
-            );
-        }
-
         for _ in 0..to_copy {
             let b = self.xbus.data_fifo.pop_front().unwrap();
+
             if addr < DRAM_SIZE as u32 {
                 self.dram[addr as usize] = b;
             } else if (0x0020_0000..0x0030_0000).contains(&addr) {
@@ -703,10 +678,11 @@ if (self.xbus_dma_count == 1 || self.xbus_dma_count == 2) &&
         self.xbus_dma_count += 1;
 
         if to_copy >= target_len {
-            if self.madam.xbus_dma_next_len != 0 {
+            if self.madam.xbus_dma_next_addr != 0 && (self.madam.xbus_dma_next_len as i32) >= 0 {
                 self.madam.xbus_dma_addr = self.madam.xbus_dma_next_addr;
                 self.madam.xbus_dma_len = self.madam.xbus_dma_next_len;
-                self.madam.xbus_dma_next_len = 0;
+                self.madam.xbus_dma_next_addr = 0;
+                self.madam.xbus_dma_next_len = 0xFFFF_FFFC;
             } else {
                 self.madam.xbus_dma_len = 0xFFFF_FFFC;
                 self.clio.dma_enable &= !DMA_EXP_EN;
@@ -719,29 +695,16 @@ if (self.xbus_dma_count == 1 || self.xbus_dma_count == 2) &&
         if self.xbus.take_irq() {
             self.clio.irq0_bits |= crate::threedo::clio::IRQ0_EXP;
         }
+    }
 
-        if self.xbus_dma_count == 2 {
-            println!(
-                "XBUS DMA #2 DONE: addr={:08X} len={:08X} next_len={:08X} dma_en={:08X} stat_fifo={:02X?}",
-                self.madam.xbus_dma_addr,
-                self.madam.xbus_dma_len,
-                self.madam.xbus_dma_next_len,
-                self.clio.dma_enable,
-                self.xbus.status_fifo,
-            );
-        }
+    pub fn read8_peek(&self, addr: u32) -> u8 {
+        ((self.read32_peek(addr & !3) >> (24 - (addr & 3) * 8)) & 0xFF) as u8
     }
 }
 
 impl ArmBus for ThreeDoBus {
     fn read8(&mut self, addr: u32, access: u8) -> u8 {
         self.charge(access);
-if self.xbus_dma_count >= 1
-    && self.b0_reader_pc == 0
-    && (0x001F_90A0..0x001F_98A0).contains(&addr)
-{
-    self.b0_read_hit = true;
-}
         match addr {
             0x0000_0000..=0x000F_FFFF if self.rom_overlay => self.bios[addr as usize],
             0x0000_0000..=0x001F_FFFF => self.dram[(addr as usize) & (DRAM_SIZE - 1)],
@@ -756,12 +719,6 @@ if self.xbus_dma_count >= 1
 
     fn read16(&mut self, addr: u32, access: u8) -> u16 {
         self.charge(access);
-if self.xbus_dma_count >= 1
-    && self.b0_reader_pc == 0
-    && (0x001F_90A0..0x001F_98A0).contains(&addr)
-{
-    self.b0_read_hit = true;
-}
         let shift = if addr & 2 == 0 { 16 } else { 0 };
         ((self.read32_raw(addr) >> shift) & 0xFFFF) as u16
     }

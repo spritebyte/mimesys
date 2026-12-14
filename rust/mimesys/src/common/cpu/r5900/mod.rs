@@ -34,7 +34,7 @@ pub mod jit;
 /// off while watching
 pub fn watch() -> Option<(u32, u32)> { watch_cfg().map(|(a, l, _)| (a, l)) }
 
-fn watch_cfg() -> Option<(u32, u32, Option<u32>)> {
+pub(crate) fn watch_cfg() -> Option<(u32, u32, Option<u32>)> {
     static W: std::sync::OnceLock<Option<(u32, u32, Option<u32>)>> = std::sync::OnceLock::new();
     *W.get_or_init(|| {
         let v = std::env::var("PS2_WATCH").ok()?;
@@ -392,6 +392,14 @@ pub trait EeBus {
     fn cop2_cond(&mut self) -> bool { false }
     fn cop2_vf_read(&mut self, reg: u32) -> u128 { let _ = reg; 0 }
     fn cop2_vf_write(&mut self, reg: u32, v: u128) { let _ = (reg, v); }
+    /// VU0 FMAC macro ops inline in the EE JIT: where the registers are in the struct
+    /// `vu0_ready` points at (None: not inline)
+    fn vu0_layout() -> Option<jit::Vu0Layout> where Self: Sized { None }
+    /// An FMAC macro op's (kind 0-4 ADD SUB MUL MADD MSUB, source 0-3 bc Q I vector, to
+    /// ACC), or None
+    fn vu0_fmac_class(op: u32) -> Option<(u8, u8, bool)> where Self: Sized { let _ = op; None }
+    /// VU0 settled (an FMAC macro op may go straight in): its address; else null
+    fn vu0_ready(&mut self) -> *mut u8 { std::ptr::null_mut() }
 }
 
 // COP0 registers

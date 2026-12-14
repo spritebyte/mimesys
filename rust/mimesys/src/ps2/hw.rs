@@ -920,13 +920,25 @@ impl EeBus for EeView<'_> {
             0x10..=0x1F => match op & 0x3F {
                 0x38 => h.run_vu0((op >> 6 & 0x7FFF) * 8),   // VCALLMS
                 0x39 => { let a = h.cmsar0 * 8; h.run_vu0(a); } // VCALLMSR
-                _ => h.vu0_macro(op),
+                _ => if !h.vu0.macro_fmac(op) { h.vu0_macro(op) },
             },
             _ => {}
         }
         0
     }
     fn cop2_vf_read(&mut self, reg: u32) -> u128 { self.0.vu0.get_vf(reg as usize) }
+    fn vu0_layout() -> Option<crate::common::cpu::r5900::jit::Vu0Layout> {
+        use super::vu::Vu;
+        super::vu::macro_inline_ok().then(|| crate::common::cpu::r5900::jit::Vu0Layout {
+            vf: std::mem::offset_of!(Vu, vf), acc: std::mem::offset_of!(Vu, acc), q: std::mem::offset_of!(Vu, q),
+            i: std::mem::offset_of!(Vu, i), mac: std::mem::offset_of!(Vu, mac), status: std::mem::offset_of!(Vu, status),
+        })
+    }
+    fn vu0_fmac_class(op: u32) -> Option<(u8, u8, bool)> { super::vu::fmac_class(op) }
+    fn vu0_ready(&mut self) -> *mut u8 {
+        let v = &mut self.0.vu0;
+        if v.settled() { v as *mut super::vu::Vu as *mut u8 } else { std::ptr::null_mut() }
+    }
     fn cop2_vf_write(&mut self, reg: u32, v: u128) { self.0.vu0.set_vf(reg as usize, v); }
 }
 
@@ -1177,9 +1189,11 @@ impl Hw {
                     if at < q.len() { mt.ready.push_front((path, q[at..].to_vec())); }
                     mt.barrier = new;
                     mt.barrier_ticks = 0;
+                    super::pool::give_qs(q);
                     break 'feed;
                 }
             }
+            super::pool::give_qs(q);
         }
         if let (true, Some(t)) = (any, t) { mt.feed_ns += t.elapsed().as_nanos() as u64; }
         if fin && mt.ready.is_empty() {
@@ -1399,7 +1413,7 @@ mod ohci_tests {
 fn mt_debug() -> bool {
     static D: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *D.get_or_init(|| crate::common::cpu::r5900::src_track() || crate::common::cpu::r5900::vu1_src_cfg().is_some()
-        || std::env::var_os("VIF_LOG").is_some() || std::env::var("PS2_TICK_PROFILE").is_ok_and(|v| v != "0")
+        || std::env::var_os("VIF_LOG").is_some() || std::env::var("PS2_TICK_PROFILE").is_ok_and(|v| v == "sync")
         || !vu1_watch().is_empty() || vu1_watch_vf().is_some())
 }
 

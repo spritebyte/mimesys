@@ -70,6 +70,8 @@ pub struct Clio {
     pub irq0_counts: [u32; 32],
     #[serde(skip)]
     pub irq1_clears: u32,
+    #[serde(skip)]
+    pub dipir_reset: bool,
 }
 
 impl Clio {
@@ -100,7 +102,8 @@ impl Clio {
             framebuffer: blank_fb(),
             audio_out: Vec::with_capacity(2048),
             irq_clears: 0, irq1_clears: 0,
-            irq0_counts: [0; 32]
+            irq0_counts: [0; 32],
+            dipir_reset: false,
         };
         c.reset_clut();
         c
@@ -121,6 +124,7 @@ impl Clio {
         self.reset_clut();
         self.framebuffer.fill(0);
         self.audio_out.clear();
+        self.dipir_reset = false;
     }
 
     fn reset_clut(&mut self) {
@@ -241,7 +245,13 @@ impl Clio {
             0x0208 | 0x020C => self.pack_timer_flags(8),
             0x0220 => self.timer_prescale,
             0x0304 | 0x0308 => self.dma_enable,
-            0x0400..=0x05FF => xbus.read32(addr),
+            0x0400..=0x05FF => {
+                let v = xbus.read32(addr);
+                if xbus.take_irq() {
+                    self.irq0_bits |= IRQ0_EXP;
+                }
+                v
+            }
             0x1700..=0x3FFF => 0, // DSPP registers & RAM
             0xC000..=0xC0FF => 0,   // Uncle / FMV probe (not installed)
             _ => return (0, false),
@@ -256,7 +266,14 @@ impl Clio {
             0x0008 => self.vint0 = (val & 0x3FF) as u16,
             0x000C => self.vint1 = (val & 0x3FF) as u16,
             0x0024 => {} // AUDOUT
-            0x0028 => self.cstatbits &= !val,
+            0x0028 => {
+                if (val & 0x30) != 0 {
+                    self.cstatbits = 0x40; // DIPIR reset flag for ROM @ 0x03000098
+                    self.dipir_reset = true;
+                } else {
+                    self.cstatbits = val;
+                }
+            }
             0x002C => {} // WATCHDOG reset
             0x0038 => self.rng = val,
             0x0040 => self.irq0_bits |= val,
@@ -435,5 +452,9 @@ impl Clio {
 
     pub fn drain_audio(&mut self) -> Vec<f32> {
         std::mem::take(&mut self.audio_out)
+    }
+
+    pub fn take_dipir_reset(&mut self) -> bool {
+        std::mem::take(&mut self.dipir_reset)
     }
 }

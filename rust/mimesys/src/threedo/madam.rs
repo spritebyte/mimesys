@@ -39,8 +39,6 @@ pub struct Madam {
     pub xbus_dma_len: u32,
     pub xbus_dma_next_addr: u32,
     pub xbus_dma_next_len: u32,
-    #[serde(skip)]
-    pub dma_log: Vec<String>,
 }
 
 impl Madam {
@@ -54,7 +52,6 @@ impl Madam {
             cel_status: 0,
             vdl_cur: 0,
             vdl_next: 0,
-            dma_log: Vec::new(),
             pbus_out_addr: 0,
             pbus_in_addr: 0,
             pbus_len: 0,
@@ -150,9 +147,7 @@ impl Madam {
     /// Returns `true` if the register was handled.
     pub fn write32(&mut self, addr: u32, val: u32) -> bool {
        let off = addr & 0xFFFF;
-if (0x0570..=0x057C).contains(&off) && self.dma_log.len() < 12 {
-    self.dma_log.push(format!("W 0x0330{off:04X} = {val:08X}"));
-}
+
         match addr & 0xFFFF {
             0x0000 => {} // Revision ID is read-only
             0x0004 => self.msysbits = (val & !0x7F) | (self.msysbits & 0x7F),

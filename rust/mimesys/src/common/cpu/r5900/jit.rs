@@ -104,6 +104,12 @@ fn cop1_off() -> bool {
 }
 
 /// PS2_EE_MMI=0: MMI instructions through the interpreter (debugging)
+/// PS2_EE_UNAL_W=0: LWL / LWR / SWL / SWR through the interpreter (before 0465)
+pub fn unal_w_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_UNAL_W").map_or(true, |v| v != "0"))
+}
+
 /// PMADDH / PMSUBH / PMULTH and PMFHL (not SLW) translated (PS2_EE_MMI_MUL=0: interpreted)
 fn mmi_mul_off() -> bool {
     static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -235,11 +241,72 @@ struct Block {
     pure: bool,
     /// where it starts
     va: u32,
+    /// which translation this is (a background compile's result lands only on its own)
+    ver: u32,
+}
+
+/// What a block's code calls (the bus's helpers) and how VU0 FMACs go: all a translation
+/// needs of the bus type, so it can run on another thread
+#[derive(Clone, Copy)]
+struct Helpers {
+    exec: usize, vfw: usize, vfr: usize, c2: usize, v0r: usize,
+    v0l: Option<Vu0Layout>, v0c: fn(u32) -> Option<(u8, u8, bool)>,
+}
+
+impl Helpers {
+    fn of<B: EeBus>() -> Self {
+        Helpers {
+            exec: h_exec::<B> as *const () as usize, vfw: h_vf_write::<B> as *const () as usize, vfr: h_vf_read::<B> as *const () as usize,
+            c2: h_cop2::<B> as *const () as usize, v0r: h_vu0_ready::<B> as *const () as usize,
+            v0l: if vu0_inline_on() { B::vu0_layout() } else { None }, v0c: B::vu0_fmac_class,
+        }
+    }
+}
+
+/// Cranelift's state for translating blocks (one per thread that translates)
+struct Compiler { module: Option<JITModule>, fctx: FunctionBuilderContext, names: u64 }
+
+/// A block for the background compiler, and its answer
+struct Job { va: u32, idx: u32, ver: u32, epoch: u32, ins: Vec<u32>, links: usize, poll: bool, pure: bool, h: Helpers }
+struct Done { idx: u32, ver: u32, epoch: u32, f: usize, targets: Vec<u32>, dynx: bool }
+enum Msg { Job(Job), Free }
+
+/// The background compiler: blocks are translated on thread `ee-jit` while the
+/// interpreter runs them (`PS2_EE_JIT_BG=0`: on the emulation thread, as before 0471)
+struct Bg {
+    tx: Option<std::sync::mpsc::Sender<Msg>>,
+    rx: std::sync::mpsc::Receiver<Done>,
+    join: Option<std::thread::JoinHandle<()>>,
+    /// blocks sent and not back yet
+    pending: usize,
+}
+
+impl Drop for Bg {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(j) = self.join.take() { let _ = j.join(); }
+    }
+}
+
+/// VCALLMS / VCALLMSR go straight to `EeBus::cop2_op` (as the interpreter calls it) rather
+/// than through the interpreter's decode (Jak starts ~20 K VU0 programs a frame);
+/// `PS2_EE_VCALLMS=0`: through the interpreter as before 0475
+pub fn vcallms_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PS2_EE_VCALLMS").map_or(true, |v| v != "0"))
+}
+
+pub fn bg_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_JIT_BG").map_or(true, |v| v != "0"))
 }
 
 pub struct Jit {
-    module: Option<JITModule>,
-    fctx: FunctionBuilderContext,
+    comp: Compiler,
+    bg: Option<Bg>,
+    /// translations so far (`Block::ver`), and the generation `flush` bumps
+    vers: u32,
+    epoch: u32,
     /// a direct-mapped cache in front of `index`: (start, block)
     slots: Vec<(u32, u32)>,
     index: HashMap<u32, u32>,
@@ -257,7 +324,6 @@ pub struct Jit {
     pages_for: Option<(JitMem, u32, usize)>,
     filled: Vec<(u32, u32)>,
     compiled: usize,
-    names: u64,
     /// stats: blocks run, translated, thrown away for changed code
     pub runs: u64,
     /// of those, entered through a link
@@ -381,6 +447,42 @@ unsafe extern "C" fn h_cop2<B: EeBus>(c: *mut Ctx, op: u32) -> u32 {
     }
 }
 
+/// VU0 settled (`EeBus::vu0_ready`): its address, or 0
+unsafe extern "C" fn h_vu0_ready<B: EeBus>(c: *mut Ctx) -> usize {
+    unsafe { (*((*c).bus as *mut B)).vu0_ready() as usize }
+}
+
+/// Byte offsets of VU0's registers (`EeBus::vu0_layout`)
+#[derive(Clone, Copy, Debug)]
+pub struct Vu0Layout { pub vf: usize, pub acc: usize, pub q: usize, pub i: usize, pub mac: usize, pub status: usize }
+
+/// Cranelift settings for EE blocks: PS2_EE_JIT_OPT (none / speed), PS2_EE_JIT_RA
+/// (backtracking / single_pass). Default none + backtracking (0469): real Jak blocks
+/// compile in 0.63 ms instead of 0.93 (speed) for ~5% more JIT code instructions; in-game
+/// code streaming made compiling ~24% of Jak's emulation thread. (single_pass compiles
+/// faster still but its code is ~50% longer.)
+fn jit_flags() -> (&'static str, &'static str) {
+    static F: std::sync::OnceLock<(&'static str, &'static str)> = std::sync::OnceLock::new();
+    *F.get_or_init(|| {
+        let opt = match std::env::var("PS2_EE_JIT_OPT").as_deref() { Ok("speed") => "speed", _ => "none" };
+        let ra = match std::env::var("PS2_EE_JIT_RA").as_deref() { Ok("single_pass") => "single_pass", _ => "backtracking" };
+        (opt, ra)
+    })
+}
+
+/// PS2_EE_VU0_EXACT=1: inline FMAC macro ops always take the f64-widening path (no fast
+/// path with host f64 maths)
+fn vu0_exact() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_VU0_EXACT").is_ok_and(|v| v == "1"))
+}
+
+/// PS2_EE_VU0_INLINE=0: FMAC macro ops through `h_cop2` (before 0468)
+fn vu0_inline_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_VU0_INLINE").map_or(true, |v| v != "0"))
+}
+
 /// LQC2: VU0 register `reg` = (lo, hi)
 unsafe extern "C" fn h_vf_write<B: EeBus>(c: *mut Ctx, reg: u32, lo: u64, hi: u64) {
     unsafe { (*((*c).bus as *mut B)).cop2_vf_write(reg, (hi as u128) << 64 | lo as u128); }
@@ -432,6 +534,9 @@ fn kind(i: u32) -> K {
         // LDL / LDR (not into $0), SDL / SDR
         0x1A | 0x1B if i >> 16 & 31 != 0 => K::Mem,
         0x2C | 0x2D => K::Mem,
+        // LWL / LWR (not into $0), SWL / SWR (`unal_w_on`)
+        0x22 | 0x26 if i >> 16 & 31 != 0 && unal_w_on() => K::Mem,
+        0x2A | 0x2E if unal_w_on() => K::Mem,
         0x1E | 0x1F | 0x20 | 0x21 | 0x23..=0x25 | 0x27 | 0x28 | 0x29 | 0x2B | 0x37 | 0x3F => {
             // a load into $0 still reads (FIFOs pop): the interpreter does those
             let load = !matches!(op, 0x1F | 0x28 | 0x29 | 0x2B | 0x3F);
@@ -458,6 +563,8 @@ fn regs_of(i: u32) -> (u64, u64) {
         0x04 | 0x05 | 0x14 | 0x15 => (rs | rt, 0),
         0x06 | 0x07 | 0x16 | 0x17 => (rs, 0),
         0x2F | 0x33 => (rs, 0),
+        // LDL / LDR / LWL / LWR merge into rt: it's read too
+        0x1A | 0x1B | 0x22 | 0x26 => (rs | rt, rt),
         // immediates and loads: rs in, rt out
         _ => (rs, rt),
     };
@@ -531,9 +638,9 @@ fn off_status() -> i32 { (std::mem::offset_of!(R5900, cop0) + 4 * STATUS) as i32
 impl Jit {
     pub fn new() -> Self {
         Self {
-            module: None, fctx: FunctionBuilderContext::new(),
+            comp: Compiler { module: None, fctx: FunctionBuilderContext::new(), names: 0 }, bg: None, vers: 0, epoch: 0,
             slots: vec![(NONE, NONE); SLOTS], index: HashMap::new(), blocks: Vec::new(),
-            cold: HashMap::new(), hot: 16, tlb: 0, mem: None, compiled: 0, names: 0,
+            cold: HashMap::new(), hot: 16, tlb: 0, mem: None, compiled: 0,
             rd: Vec::new(), wr: Vec::new(), pages_for: None, filled: Vec::new(),
             runs: 0, linked: 0, translated: 0, stale: 0, idle: 0, yield_skip: 0, exact: false, exits: [0; 6], poll: None,
         }
@@ -545,11 +652,74 @@ impl Jit {
         self.index.clear();
         self.blocks.clear();
         self.cold.clear();
+        self.epoch = self.epoch.wrapping_add(1);
         if self.compiled > MAX_COMPILED {
-            if let Some(m) = self.module.take() { unsafe { m.free_memory(); } }
+            if let Some(m) = self.comp.module.take() { unsafe { m.free_memory(); } }
+            if let Some(tx) = self.bg.as_ref().and_then(|b| b.tx.as_ref()) { let _ = tx.send(Msg::Free); }
             self.compiled = 0;
         }
     }
+
+    /// Translate on a background thread from now on (blocks run in the interpreter until
+    /// theirs is ready)
+    pub fn use_background(&mut self) {
+        if self.bg.is_some() || !bg_on() { return; }
+        let (tx, rx) = std::sync::mpsc::channel::<Msg>();
+        let (dtx, drx) = std::sync::mpsc::channel::<Done>();
+        let join = std::thread::Builder::new().name("ee-jit".into()).spawn(move || {
+            let mut comp = Compiler { module: None, fctx: FunctionBuilderContext::new(), names: 0 };
+            while let Ok(m) = rx.recv() {
+                match m {
+                    Msg::Job(j) => {
+                        let (f, targets, dynx) = comp.emit(j.va, &j.ins, j.links, j.idx, j.poll, j.pure, j.h);
+                        if dtx.send(Done { idx: j.idx, ver: j.ver, epoch: j.epoch, f: f as usize, targets, dynx }).is_err() { break; }
+                    }
+                    // (the dispatcher threw away every block: their code can go)
+                    Msg::Free => if let Some(m) = comp.module.take() { unsafe { m.free_memory(); } },
+                }
+            }
+        });
+        match join {
+            Ok(j) => {
+                self.bg = Some(Bg { tx: Some(tx), rx: drx, join: Some(j), pending: 0 });
+                crate::dlog!("PS2: EE blocks are translated on their own thread (PS2_EE_JIT_BG=0 turns it off)");
+            }
+            Err(_) => crate::dlog!("PS2: the EE translation thread didn't start; translating here"),
+        }
+    }
+
+    /// Translations the background compiler finished: onto their blocks (unless the block
+    /// was translated again or everything was thrown away since)
+    fn take_done(&mut self) {
+        let Some(bg) = self.bg.as_mut() else { return };
+        if bg.pending == 0 { return; }
+        while let Ok(d) = bg.rx.try_recv() {
+            bg.pending -= 1;
+            if d.epoch != self.epoch { continue; }
+            let Some(b) = self.blocks.get_mut(d.idx as usize) else { continue };
+            if b.ver != d.ver { continue; }
+            // SAFETY: a block function from the compiler thread's module, which is kept
+            // until a `flush` that has thrown this block away
+            b.f = Some(unsafe { std::mem::transmute::<usize, BlockFn>(d.f) });
+            for (k, t) in d.targets.into_iter().enumerate() { b.links[k].pc = t; }
+            b.dynx = d.dynx;
+        }
+    }
+
+    /// Until the background compiler has answered every block sent
+    #[cfg(test)]
+    fn wait_bg(&mut self) {
+        while self.pending() > 0 {
+            std::thread::sleep(std::time::Duration::from_micros(20));
+            self.take_done();
+        }
+    }
+
+    /// Whether blocks are translated on the background thread
+    pub fn background(&self) -> bool { self.bg.is_some() }
+
+    /// Blocks waiting for the background compiler
+    pub fn pending(&self) -> usize { self.bg.as_ref().map_or(0, |b| b.pending) }
 
     pub fn len(&self) -> usize { self.index.len() }
 
@@ -587,14 +757,6 @@ impl Jit {
                 self.filled.push((a, b));
             }
         }
-    }
-
-    fn module(&mut self) -> &mut JITModule {
-        if self.module.is_none() {
-            let b = JITBuilder::with_flags(&[("opt_level", "speed"), ("enable_verifier", "false"), ("preserve_frame_pointers", "true")], cranelift_module::default_libcall_names()).expect("host ISA");
-            self.module = Some(JITModule::new(b));
-        }
-        self.module.as_mut().unwrap()
     }
 
     /// The block for `va`, if it's translated and its code is unchanged
@@ -687,7 +849,9 @@ impl Jit {
 
     /// Translate the code at `va` as block number `idx`
     fn translate<B: EeBus>(&mut self, cpu: &R5900, va: u32, idx: u32) -> Block {
-        let none = Block { f: None, page: 0, pgen: 0, src: std::ptr::null(), words: Box::new([]), check: false, pure: false, links: no_links(), dynx: false, va };
+        self.vers = self.vers.wrapping_add(1);
+        let ver = self.vers;
+        let none = Block { f: None, page: 0, pgen: 0, src: std::ptr::null(), words: Box::new([]), check: false, pure: false, links: no_links(), dynx: false, va, ver };
         let Some((src, avail)) = self.code(cpu, va) else { return none };
         let check = self.mem.is_some_and(|m| (src as usize).wrapping_sub(m.ram as usize) < m.ram_len);
         // watch the page for writes from now on, before reading the code
@@ -714,7 +878,7 @@ impl Jit {
             }
         }
         let words: Box<[u32]> = ins.clone().into_boxed_slice();
-        if ins.is_empty() { return Block { f: None, page, pgen, src, words, check, pure: false, links: no_links(), dynx: false, va }; }
+        if ins.is_empty() { return Block { f: None, page, pgen, src, words, check, pure: false, links: no_links(), dynx: false, va, ver }; }
         let pure = ins.iter().all(|&w| match kind(w) {
             // (not BC1x: it reads FCR31)
             K::Branch => w >> 26 != 0x11,
@@ -727,14 +891,34 @@ impl Jit {
         self.translated += 1;
         self.compiled += 1;
         let mut links = no_links();
-        let (f, targets, dynx) = self.emit::<B>(va, &ins, &links, idx, poll, pure);
+        if let Some(bg) = self.bg.as_mut() {
+            // (its code comes later: `take_done`; the interpreter runs it meanwhile)
+            let job = Job { va, idx, ver, epoch: self.epoch, ins, links: links.as_ptr() as usize, poll, pure, h: Helpers::of::<B>() };
+            if bg.tx.as_ref().is_some_and(|tx| tx.send(Msg::Job(job)).is_ok()) {
+                bg.pending += 1;
+                return Block { f: None, page, pgen, src, words, check, pure, links, dynx: false, va, ver };
+            }
+            return Block { f: None, page, pgen, src, words, check, pure: false, links, dynx: false, va, ver };
+        }
+        let (f, targets, dynx) = self.comp.emit(va, &ins, links.as_ptr() as usize, idx, poll, pure, Helpers::of::<B>());
         for (k, t) in targets.into_iter().enumerate() { links[k].pc = t; }
-        Block { f: Some(f), page, pgen, src, words, check, pure, links, dynx, va }
+        Block { f: Some(f), page, pgen, src, words, check, pure, links, dynx, va, ver }
+    }
+}
+
+impl Compiler {
+    fn module(&mut self) -> &mut JITModule {
+        if self.module.is_none() {
+            let (opt, ra) = jit_flags();
+            let b = JITBuilder::with_flags(&[("opt_level", opt), ("regalloc_algorithm", ra), ("enable_verifier", "false"), ("preserve_frame_pointers", "true")], cranelift_module::default_libcall_names()).expect("host ISA");
+            self.module = Some(JITModule::new(b));
+        }
+        self.module.as_mut().unwrap()
     }
 
     /// The host code for `ins` at `va` (block `idx`, link cells `links`), and the fixed
     /// exits in link cell order
-    fn emit<B: EeBus>(&mut self, va: u32, ins: &[u32], links: &[Link; CELLS], idx: u32, poll: bool, pure: bool) -> (BlockFn, Vec<u32>, bool) {
+    fn emit(&mut self, va: u32, ins: &[u32], links: usize, idx: u32, poll: bool, pure: bool, h: Helpers) -> (BlockFn, Vec<u32>, bool) {
         self.names += 1;
         let name = format!("ee{}", self.names);
         let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
@@ -777,10 +961,11 @@ impl Jit {
             let head = b.create_block();
             b.ins().jump(head, &[]);
             b.switch_to_block(head);
-            let mut e = Em { b: &mut b, ptr, fl, ctx: c, cpu, cyc, n: 0, exec: h_exec::<B> as *const () as usize, cc, sig: None, start: va, head,
-                links: links.as_ptr() as usize, targets: Vec::new(), idx, poll, dynx: false,
-                vfw: h_vf_write::<B> as *const () as usize, vfr: h_vf_read::<B> as *const () as usize, cu1: false, rv,
-                c2: h_cop2::<B> as *const () as usize, cu2: false,
+            let mut e = Em { b: &mut b, ptr, fl, ctx: c, cpu, cyc, n: 0, exec: h.exec, cc, sig: None, start: va, head,
+                links, targets: Vec::new(), idx, poll, dynx: false,
+                vfw: h.vfw, vfr: h.vfr, cu1: false, rv,
+                c2: h.c2, cu2: false,
+                v0r: h.v0r, v0l: h.v0l, v0c: h.v0c,
                 // a block that goes round inside starts a round with any of them changed
                 dirty: if loops_to(va, ins) && !poll { written & used } else { 0 } };
             e.block(va, ins);
@@ -838,6 +1023,11 @@ struct Em<'a, 'b> {
     /// `h_cop2`, and COP2 usable checked earlier in this block
     c2: usize,
     cu2: bool,
+    /// VU0 FMAC macro ops inline: `h_vu0_ready`, the register layout (None: not inline),
+    /// the op classifier
+    v0r: usize,
+    v0l: Option<Vu0Layout>,
+    v0c: fn(u32) -> Option<(u8, u8, bool)>,
     /// GPRs held in variables (see `block_regs`), and those that may differ from memory
     /// on the paths emitted so far (code is emitted in program order)
     rv: [Option<Variable>; 32],
@@ -1597,10 +1787,10 @@ impl Em<'_, '_> {
 
     /// A COP1 instruction (not BC1x): the common ones translated, the rest through the
     /// interpreter; COP1 usable checked first (once a block)
-    /// COP2 moves and VU0 macro ops (not VCALLMS / VCALLMSR) through `h_cop2`
+    /// COP2 moves, VU0 macro ops and VCALLMS / VCALLMSR (`vcallms_on`) through `h_cop2`
     fn cop2(&mut self, pc: u32, i: u32, expect: Value, slot: bool) {
         let rs = i >> 21 & 31;
-        let handled = matches!(rs, 1 | 2 | 5 | 6) || (rs >= 0x10 && !matches!(i & 0x3F, 0x38 | 0x39));
+        let handled = matches!(rs, 1 | 2 | 5 | 6) || (rs >= 0x10 && (vcallms_on() || !matches!(i & 0x3F, 0x38 | 0x39)));
         if !handled { self.exec(pc, i, expect, slot); return; }
         if !self.cu2 {
             let st = self.b.ins().load(types::I32, self.fl, self.cpu, off_status());
@@ -1614,6 +1804,33 @@ impl Em<'_, '_> {
             self.b.switch_to_block(go);
             self.cu2 = true;
         }
+        // an FMAC macro op: straight in when VU0 is settled (`vu0_fmac`)
+        if rs >= 0x10 && i >> 21 & 15 != 0 {
+            if let (Some(lay), Some((k, src, acc))) = (self.v0l, (self.v0c)(i)) {
+                let mut sg = ir::Signature::new(self.cc);
+                sg.params.push(AbiParam::new(self.ptr));
+                sg.returns.push(AbiParam::new(self.ptr));
+                let sr = self.b.import_signature(sg);
+                let fv = self.b.ins().iconst(self.ptr, self.v0r as i64);
+                let call = self.b.ins().call_indirect(sr, fv, &[self.ctx]);
+                let p = self.b.inst_results(call)[0];
+                let (fast, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                self.b.ins().brif(p, fast, &[], slow, &[]);
+                self.b.switch_to_block(slow);
+                self.cop2_call(i);
+                self.b.ins().jump(join, &[]);
+                self.b.switch_to_block(fast);
+                self.vu0_fmac(p, i, k, src, acc, lay);
+                self.b.ins().jump(join, &[]);
+                self.b.switch_to_block(join);
+                return;
+            }
+        }
+        self.cop2_call(i);
+    }
+
+    /// A COP2 instruction through `h_cop2`
+    fn cop2_call(&mut self, i: u32) {
         let mut s = ir::Signature::new(self.cc);
         s.params.push(AbiParam::new(self.ptr));
         s.params.push(AbiParam::new(types::I32));
@@ -1630,6 +1847,275 @@ impl Em<'_, '_> {
         let old = self.b.use_var(self.cyc);
         let sum = self.b.ins().iadd(old, n);
         self.b.def_var(self.cyc, sum);
+    }
+
+    // ---- VU0 FMAC macro ops (the same steps as `vu_simd::fmac4`'s f64 path and the VU
+    // JIT's `fmac_exact`: widen to f64, operate, chop back; then MAC / status)
+
+    fn vcast(&mut self, ty: ir::Type, v: Value) -> Value {
+        self.b.ins().bitcast(ty, MemFlagsData::new().with_endianness(ir::Endianness::Little), v)
+    }
+    fn sp32v(&mut self, k: u32) -> Value { let c = self.c32(k); self.b.ins().splat(types::I32X4, c) }
+    fn sp64v(&mut self, k: u64) -> Value { let c = self.c64(k); self.b.ins().splat(types::I64X2, c) }
+    fn vshuf(&mut self, a: Value, b: Value, m: [u8; 16]) -> Value {
+        let a = self.vcast(types::I8X16, a);
+        let b = self.vcast(types::I8X16, b);
+        let imm = self.b.func.dfg.immediates.push(ir::ConstantData::from(m.to_vec()));
+        let r = self.b.ins().shuffle(a, b, imm);
+        self.vcast(types::I32X4, r)
+    }
+    fn vwiden(&mut self, x: Value) -> (Value, Value) {
+        let em = self.sp32v(0x7F80_0000);
+        let e = self.b.ins().band(x, em);
+        let zero = self.sp32v(0);
+        let ez = self.b.ins().icmp(IntCC::Equal, e, zero);
+        let mm = self.sp32v(0x7FFF_FFFF);
+        let mag = self.b.ins().band(x, mm);
+        let mag = self.b.ins().band_not(mag, ez);
+        let sm = self.sp32v(0x8000_0000);
+        let sign = self.b.ins().band(x, sm);
+        let nz = self.b.ins().bnot(ez);
+        let bias = self.sp64v(896 << 52);
+        let mut half = |e: &mut Self, hi: bool| {
+            let (m, s, n) = if hi {
+                (e.b.ins().uwiden_high(mag), e.b.ins().uwiden_high(sign), e.b.ins().swiden_high(nz))
+            } else {
+                (e.b.ins().uwiden_low(mag), e.b.ins().uwiden_low(sign), e.b.ins().swiden_low(nz))
+            };
+            let m = e.b.ins().ishl_imm_u(m, 29);
+            let bb = e.b.ins().band(n, bias);
+            let s = e.b.ins().ishl_imm_u(s, 32);
+            let r = e.b.ins().iadd(m, bb);
+            let r = e.b.ins().bor(r, s);
+            e.vcast(types::F64X2, r)
+        };
+        let lo = half(self, false);
+        let hi = half(self, true);
+        (lo, hi)
+    }
+    fn vnarrow(&mut self, lo: Value, hi: Value) -> (Value, Value) {
+        let l = self.vcast(types::I64X2, lo);
+        let h = self.vcast(types::I64X2, hi);
+        let hw = self.vshuf(l, h, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]);
+        let ml = self.b.ins().ushr_imm_u(l, 29);
+        let mh = self.b.ins().ushr_imm_u(h, 29);
+        let mw = self.vshuf(ml, mh, [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27]);
+        let c = self.sp32v(0x7F_FFFF);
+        let mant = self.b.ins().band(mw, c);
+        let c = self.sp32v(0x8000_0000);
+        let sign = self.b.ins().band(hw, c);
+        let ex = self.b.ins().ushr_imm_u(hw, 20);
+        let c = self.sp32v(0x7FF);
+        let ex = self.b.ins().band(ex, c);
+        let c = self.sp32v(896);
+        let e = self.b.ins().isub(ex, c);
+        let z = self.sp32v(0);
+        let zero = self.b.ins().icmp(IntCC::Equal, ex, z);
+        let one = self.sp32v(1);
+        let lt = self.b.ins().icmp(IntCC::SignedLessThan, e, one);
+        let under = self.b.ins().band_not(lt, zero);
+        let c = self.sp32v(255);
+        let over = self.b.ins().icmp(IntCC::SignedGreaterThan, e, c);
+        let es = self.b.ins().ishl_imm_u(e, 23);
+        let normal = self.b.ins().bor(es, mant);
+        let small = self.b.ins().bor(zero, under);
+        let v = self.b.ins().band_not(normal, small);
+        let v = self.b.ins().band_not(v, over);
+        let c = self.sp32v(0x7FFF_FFFF);
+        let ov = self.b.ins().band(over, c);
+        let v = self.b.ins().bor(v, ov);
+        let v = self.b.ins().bor(v, sign);
+        let u = self.b.ins().band(under, one);
+        let two = self.sp32v(2);
+        let o = self.b.ins().band(over, two);
+        let fl = self.b.ins().bor(u, o);
+        (v, fl)
+    }
+    fn vop2(&mut self, k: u8, a: (Value, Value), b: (Value, Value)) -> (Value, Value) {
+        match k {
+            0 => (self.b.ins().fadd(a.0, b.0), self.b.ins().fadd(a.1, b.1)),
+            1 => (self.b.ins().fsub(a.0, b.0), self.b.ins().fsub(a.1, b.1)),
+            _ => (self.b.ins().fmul(a.0, b.0), self.b.ins().fmul(a.1, b.1)),
+        }
+    }
+
+    /// The FMAC as `vu_simd::fmac4` (any inputs): result, U / O per field
+    fn vfmac_exact(&mut self, k: u8, s: Value, bv: Value, av: Option<Value>) -> (Value, Value) {
+        let wa = self.vwiden(s);
+        let wb = self.vwiden(bv);
+        match k {
+            0..=2 => { let r = self.vop2(k, wa, wb); self.vnarrow(r.0, r.1) }
+            _ => {
+                let m = self.vop2(2, wa, wb);
+                let (mv, f1) = self.vnarrow(m.0, m.1);
+                let wc = self.vwiden(av.unwrap());
+                let wm = self.vwiden(mv);
+                let r = self.vop2(if k == 3 { 0 } else { 1 }, wc, wm);
+                let (v, f2) = self.vnarrow(r.0, r.1);
+                (v, self.b.ins().bor(f1, f2))
+            }
+        }
+    }
+    /// exponent 0 -> ±0; whether any field's exponent is 255 (past f32)
+    fn vsane(&mut self, x: Value) -> (Value, Value) {
+        let em = self.sp32v(0x7F80_0000);
+        let e = self.b.ins().band(x, em);
+        let zero = self.sp32v(0);
+        let ez = self.b.ins().icmp(IntCC::Equal, e, zero);
+        let big = self.b.ins().icmp(IntCC::Equal, e, em);
+        let mm = self.sp32v(0x7FFF_FFFF);
+        let clr = self.b.ins().band(ez, mm);
+        (self.b.ins().band_not(x, clr), big)
+    }
+    /// host f32 lanes -> two f64 pairs (exact)
+    fn vpromote(&mut self, x: Value) -> (Value, Value) {
+        let f = self.vcast(types::F32X4, x);
+        let l = self.b.ins().fvpromote_low(f);
+        let h = self.vshuf(x, x, [8, 9, 10, 11, 12, 13, 14, 15, 8, 9, 10, 11, 12, 13, 14, 15]);
+        let h = self.vcast(types::F32X4, h);
+        let h = self.b.ins().fvpromote_low(h);
+        (l, h)
+    }
+    /// Round toward zero to 24 bits; whether every field is 0 or in f32's normal range
+    fn vtrunc(&mut self, r: (Value, Value)) -> ((Value, Value), Value) {
+        let m = self.sp64v(0xFFFF_FFFF_E000_0000);
+        let t = |e: &mut Self, v: Value| {
+            let i = e.vcast(types::I64X2, v);
+            let i = e.b.ins().band(i, m);
+            e.vcast(types::F64X2, i)
+        };
+        let (l, h) = (t(self, r.0), t(self, r.1));
+        let li = self.vcast(types::I64X2, l);
+        let hi = self.vcast(types::I64X2, h);
+        let hw = self.vshuf(li, hi, [4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31]);
+        let ex = self.b.ins().ushr_imm_u(hw, 20);
+        let c = self.sp32v(0x7FF);
+        let ex = self.b.ins().band(ex, c);
+        let zero = self.sp32v(0);
+        let z = self.b.ins().icmp(IntCC::Equal, ex, zero);
+        let c = self.sp32v(897);
+        let e2 = self.b.ins().isub(ex, c);
+        let c = self.sp32v(u32::MAX);
+        let ge = self.b.ins().icmp(IntCC::SignedGreaterThan, e2, c);
+        let c = self.sp32v(254);
+        let lt = self.b.ins().icmp(IntCC::SignedLessThan, e2, c);
+        let ok = self.b.ins().band(ge, lt);
+        let ok = self.b.ins().bor(ok, z);
+        ((l, h), self.b.ins().vall_true(ok))
+    }
+    /// two f64 pairs (already exact f32 values) -> 4 f32 lanes
+    fn vdemote(&mut self, r: (Value, Value)) -> Value {
+        let l = self.b.ins().fvdemote(r.0);
+        let h = self.b.ins().fvdemote(r.1);
+        self.vshuf(l, h, [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19, 20, 21, 22, 23])
+    }
+    /// As the VU JIT's `fmac_fast`: host f64 maths + truncation when every operand and
+    /// result is ordinary, else (cold) `vfmac_exact`
+    fn vfmac_fast(&mut self, k: u8, s: Value, bv: Value, av: Option<Value>) -> (Value, Value) {
+        let (fast, slow, join) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.set_cold_block(slow);
+        self.b.append_block_param(join, types::I32X4);
+        self.b.append_block_param(join, types::I32X4);
+        let (sa, b1) = self.vsane(s);
+        let (sb, b2) = self.vsane(bv);
+        let mut big = self.b.ins().bor(b1, b2);
+        let sc = av.map(|a| { let (x, b3) = self.vsane(a); big = self.b.ins().bor(big, b3); x });
+        let any = self.b.ins().vany_true(big);
+        self.b.ins().brif(any, slow, &[], fast, &[]);
+        self.b.switch_to_block(fast);
+        let pa = self.vpromote(sa);
+        let pb = self.vpromote(sb);
+        let r = match k {
+            0..=2 => self.vop2(k, pa, pb),
+            _ => {
+                let m = self.vop2(2, pa, pb);
+                let (m, ok) = self.vtrunc(m);
+                let next = self.b.create_block();
+                self.b.ins().brif(ok, next, &[], slow, &[]);
+                self.b.switch_to_block(next);
+                let pc = self.vpromote(sc.unwrap());
+                self.vop2(if k == 3 { 0 } else { 1 }, pc, m)
+            }
+        };
+        let (r, ok) = self.vtrunc(r);
+        let done = self.b.create_block();
+        self.b.ins().brif(ok, done, &[], slow, &[]);
+        self.b.switch_to_block(done);
+        let v = self.vdemote(r);
+        let z = self.sp32v(0);
+        self.b.ins().jump(join, &[ir::BlockArg::Value(v), ir::BlockArg::Value(z)]);
+        self.b.switch_to_block(slow);
+        let (v, f) = self.vfmac_exact(k, s, bv, av);
+        self.b.ins().jump(join, &[ir::BlockArg::Value(v), ir::BlockArg::Value(f)]);
+        self.b.switch_to_block(join);
+        let p = self.b.block_params(join);
+        (p[0], p[1])
+    }
+
+    /// FMAC macro op `i` (kind `k`, source `src`, to ACC) on VU0 at `p` (settled)
+    fn vu0_fmac(&mut self, p: Value, i: u32, k: u8, src: u8, acc: bool, o: Vu0Layout) {
+        let (dest, ft, fs, fd) = (i >> 21 & 15, (i >> 16 & 31) as usize, (i >> 11 & 31) as usize, (i >> 6 & 31) as usize);
+        let vf = MemFlagsData::trusted();
+        let ldv = |e: &mut Self, off: usize| e.b.ins().load(types::I32X4, vf, p, off as i32);
+        let s = ldv(self, o.vf + fs * 16);
+        let bv = match src {
+            0 => { let x = self.b.ins().load(types::I32, vf, p, (o.vf + ft * 16 + (i & 3) as usize * 4) as i32); self.b.ins().splat(types::I32X4, x) }
+            1 => { let x = self.b.ins().load(types::I32, vf, p, o.q as i32); self.b.ins().splat(types::I32X4, x) }
+            2 => { let x = self.b.ins().load(types::I32, vf, p, o.i as i32); self.b.ins().splat(types::I32X4, x) }
+            _ => ldv(self, o.vf + ft * 16),
+        };
+        let av = if k >= 3 { Some(ldv(self, o.acc)) } else { None };
+        let (res, fl) = if vu0_exact() { self.vfmac_exact(k, s, bv, av) } else { self.vfmac_fast(k, s, bv, av) };
+        // the result into the fields `dest` names
+        let to = if acc { Some(o.acc) } else if fd != 0 { Some(o.vf + fd * 16) } else { None };
+        if let Some(to) = to {
+            let v = if dest == 15 { res } else {
+                let old = ldv(self, to);
+                let m: Vec<u8> = (0..16).map(|b| if dest & (8 >> (b / 4)) != 0 { 0xFF } else { 0 }).collect();
+                let h = self.b.func.dfg.constants.insert(ir::ConstantData::from(m));
+                let mask = self.b.ins().vconst(types::I32X4, h);
+                self.b.ins().bitselect(mask, res, old)
+            };
+            self.b.ins().store(vf, v, p, to as i32);
+        }
+        // MAC: Z S U O groups, x in bit 3 of each
+        const REV4: [u8; 16] = [12, 13, 14, 15, 8, 9, 10, 11, 4, 5, 6, 7, 0, 1, 2, 3];
+        let rv = self.vshuf(res, res, REV4);
+        let c = self.sp32v(0x7FFF_FFFF);
+        let a = self.b.ins().band(rv, c);
+        let z0 = self.sp32v(0);
+        let zm = self.b.ins().icmp(IntCC::Equal, a, z0);
+        let z = self.b.ins().vhigh_bits(types::I32, zm);
+        let sg = self.b.ins().vhigh_bits(types::I32, rv);
+        let sg = self.b.ins().ishl_imm_u(sg, 4);
+        let rf = self.vshuf(fl, fl, REV4);
+        let u = self.b.ins().ishl_imm_u(rf, 31);
+        let u = self.b.ins().vhigh_bits(types::I32, u);
+        let ov = self.b.ins().ishl_imm_u(rf, 30);
+        let ov = self.b.ins().vhigh_bits(types::I32, ov);
+        let u = self.b.ins().ishl_imm_u(u, 8);
+        let ov = self.b.ins().ishl_imm_u(ov, 12);
+        let mac = self.b.ins().bor(z, sg);
+        let mac = self.b.ins().bor(mac, u);
+        let mac = self.b.ins().bor(mac, ov);
+        let m4 = dest & 15;
+        let mac = self.b.ins().band_imm_u(mac, (m4 | m4 << 4 | m4 << 8 | m4 << 12) as i64);
+        // status: Z S U O = whether each group has a bit; and the sticky copies (<< 6)
+        let t = self.b.ins().ushr_imm_u(mac, 1);
+        let t = self.b.ins().bor(mac, t);
+        let t2 = self.b.ins().ushr_imm_u(t, 2);
+        let t = self.b.ins().bor(t, t2);
+        let t = self.b.ins().band_imm_u(t, 0x1111);
+        let t = self.b.ins().imul_imm_u(t, 0x1248);
+        let t = self.b.ins().ushr_imm_u(t, 12);
+        let stat = self.b.ins().band_imm_u(t, 15);
+        let st = self.b.ins().load(types::I32, vf, p, o.status as i32);
+        let st = self.b.ins().band_imm_u(st, !0xFu32 as i32 as i64);
+        let st = self.b.ins().bor(st, stat);
+        let s6 = self.b.ins().ishl_imm_u(stat, 6);
+        let st = self.b.ins().bor(st, s6);
+        self.b.ins().store(vf, mac, p, o.mac as i32);
+        self.b.ins().store(vf, st, p, o.status as i32);
     }
 
     fn cop1(&mut self, pc: u32, i: u32, expect: Value, slot: bool) {
@@ -1835,16 +2321,19 @@ impl Em<'_, '_> {
             0x1E => (16, false), 0x1F => (16, true),
             0x20 | 0x24 => (1, false), 0x21 | 0x25 => (2, false), 0x23 | 0x27 => (4, false), 0x37 => (8, false),
             0x28 => (1, true), 0x29 => (2, true), 0x2B => (4, true), 0x31 => (4, false), 0x39 => (4, true),
-            0x36 => (16, false), 0x3E => (16, true), 0x1A | 0x1B => (8, false), 0x2C | 0x2D => (8, true), _ => (8, true),
+            0x36 => (16, false), 0x3E => (16, true), 0x1A | 0x1B => (8, false), 0x2C | 0x2D => (8, true),
+            0x22 | 0x26 => (4, false), 0x2A | 0x2E => (4, true), _ => (8, true),
         };
         let fpu = matches!(op, 0x31 | 0x39);
         let vf = matches!(op, 0x36 | 0x3E);
         let unal = matches!(op, 0x1A | 0x1B | 0x2C | 0x2D);
+        let unal_w = matches!(op, 0x22 | 0x26 | 0x2A | 0x2E);
         let base = self.g32(rs);
         let va0 = self.b.ins().iadd_imm_u(base, imm as i64);
         let mut va = va0;
         if n == 16 { va = self.b.ins().band_imm_u(va, 0xFFFF_FFF0u32 as i64); }
         if unal { va = self.b.ins().band_imm_u(va, 0xFFFF_FFF8u32 as i64); }
+        if unal_w { va = self.b.ins().band_imm_u(va, 0xFFFF_FFFCu32 as i64); }
         let fl = self.fl;
         // the host page (0: the interpreter)
         let idx = self.b.ins().ushr_imm_u(va, 12);
@@ -1901,6 +2390,37 @@ impl Em<'_, '_> {
             match n {
                 1 => { let v = self.g64(rt); self.b.ins().istore8(fl, v, h, 0); }
                 2 => { let v = self.g64(rt); self.b.ins().istore16(fl, v, h, 0); }
+                4 if unal_w => {
+                    // SWL / SWR: rt merged into the aligned word
+                    let m = self.b.ins().load(types::I32, fl, h, 0);
+                    let r = self.g64(rt);
+                    let r = self.b.ins().ireduce(types::I32, r);
+                    let s = self.b.ins().band_imm_u(va0, 3);
+                    let s = self.b.ins().ishl_imm_u(s, 3);
+                    let all = self.b.ins().iconst(types::I32, -1);
+                    let z = self.b.ins().iconst(types::I32, 0);
+                    let v = if op == 0x2A {
+                        let s8 = self.b.ins().iadd_imm_u(s, 8);
+                        let k = self.b.ins().ishl(all, s8);
+                        let top = self.b.ins().icmp_imm_u(IntCC::Equal, s, 24);
+                        let keep = self.b.ins().select(top, z, k);
+                        let c24 = self.b.ins().iconst(types::I32, 24);
+                        let sh = self.b.ins().isub(c24, s);
+                        let mv = self.b.ins().ushr(r, sh);
+                        let o = self.b.ins().band(m, keep);
+                        self.b.ins().bor(o, mv)
+                    } else {
+                        let c32 = self.b.ins().iconst(types::I32, 32);
+                        let sh = self.b.ins().isub(c32, s);
+                        let k = self.b.ins().ushr(all, sh);
+                        let bot = self.b.ins().icmp_imm_u(IntCC::Equal, s, 0);
+                        let keep = self.b.ins().select(bot, z, k);
+                        let mv = self.b.ins().ishl(r, s);
+                        let o = self.b.ins().band(m, keep);
+                        self.b.ins().bor(o, mv)
+                    };
+                    self.b.ins().store(fl, v, h, 0);
+                }
                 4 if fpu => { let v = self.b.ins().load(types::I32, fl, self.cpu, off_fpr(rt)); self.b.ins().store(fl, v, h, 0); }
                 4 => { let v = self.g64(rt); self.b.ins().istore32(fl, v, h, 0); }
                 8 if unal => {
@@ -1959,6 +2479,44 @@ impl Em<'_, '_> {
             let hi = self.b.ins().load(types::I64, fl, h, 8);
             let rv = self.c32(rt);
             self.call_ptr(self.vfw, &[self.ptr, types::I32, types::I64, types::I64], &[self.ctx, rv, lo, hi]);
+        } else if unal_w {
+            // LWL / LWR: the aligned word merged into rt's low word (LWL and a whole-word
+            // LWR sign-extend; a partial LWR keeps rt's high half)
+            let m = self.b.ins().load(types::I32, fl, h, 0);
+            let old = self.g64(rt);
+            let o32 = self.b.ins().ireduce(types::I32, old);
+            let s = self.b.ins().band_imm_u(va0, 3);
+            let s = self.b.ins().ishl_imm_u(s, 3);
+            let all = self.b.ins().iconst(types::I32, -1);
+            let z = self.b.ins().iconst(types::I32, 0);
+            if op == 0x22 {
+                let s8 = self.b.ins().iadd_imm_u(s, 8);
+                let k = self.b.ins().ushr(all, s8);
+                let top = self.b.ins().icmp_imm_u(IntCC::Equal, s, 24);
+                let keep = self.b.ins().select(top, z, k);
+                let c24 = self.b.ins().iconst(types::I32, 24);
+                let sh = self.b.ins().isub(c24, s);
+                let mv = self.b.ins().ishl(m, sh);
+                let o = self.b.ins().band(o32, keep);
+                let v = self.b.ins().bor(o, mv);
+                let v = self.b.ins().sextend(types::I64, v);
+                self.s64(rt, v);
+            } else {
+                let c32 = self.b.ins().iconst(types::I32, 32);
+                let sh = self.b.ins().isub(c32, s);
+                let k = self.b.ins().ishl(all, sh);
+                let bot = self.b.ins().icmp_imm_u(IntCC::Equal, s, 0);
+                let keep = self.b.ins().select(bot, z, k);
+                let mv = self.b.ins().ushr(m, s);
+                let o = self.b.ins().band(o32, keep);
+                let v = self.b.ins().bor(o, mv);
+                let whole = self.b.ins().sextend(types::I64, v);
+                let hi = self.b.ins().band_imm_u(old, 0xFFFF_FFFF_0000_0000u64 as i64);
+                let lo = self.b.ins().uextend(types::I64, v);
+                let part = self.b.ins().bor(hi, lo);
+                let r = self.b.ins().select(bot, whole, part);
+                self.s64(rt, r);
+            }
         } else if unal {
             // LDL / LDR: the aligned doubleword merged into rt
             let m = self.b.ins().load(types::I64, fl, h, 0);
@@ -2124,6 +2682,7 @@ impl R5900 {
             while c < target { c += self.step(bus); if super::slice_break() { break; } }
             return c;
         };
+        jit.take_done();
         if jit.mem != Some(mem) || jit.tlb != self.tlb_gen {
             jit.flush();
             jit.mem = Some(mem);
@@ -2284,6 +2843,30 @@ mod tests {
         }
     }
 
+    /// Compile time for real blocks: BENCH_RAM=ee_ram.bin BENCH_PCS=file (hex block
+    /// addresses, one a line). Prints ms a block (PS2_EE_JIT_OPT / PS2_EE_JIT_RA apply)
+    #[test]
+    #[ignore]
+    fn bench_translate() {
+        let (Ok(rp), Ok(pp)) = (std::env::var("BENCH_RAM"), std::env::var("BENCH_PCS")) else { return };
+        let mut bus = Ram(std::fs::read(rp).unwrap());
+        let pcs: Vec<u32> = std::fs::read_to_string(pp).unwrap().lines().filter_map(|l| u32::from_str_radix(l.trim(), 16).ok()).collect();
+        let mut jit = Jit::new();
+        let mut m = bus.jit_mem().unwrap();
+        m.ram_len = bus.0.len();
+        jit.mem = Some(m);
+        let cpu = R5900::new();
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        let mut ins = 0;
+        for (k, &pc) in pcs.iter().enumerate() {
+            let b = jit.translate::<Ram>(&cpu, 0x8000_0000 | (pc & 0x1FFF_FFFC), k as u32);
+            if b.f.is_some() { n += 1; ins += b.words.len(); }
+        }
+        let el = t.elapsed();
+        println!("{n} blocks ({ins} instructions) in {:.1} ms: {:.3} ms a block, {:?}", el.as_secs_f64() * 1e3, el.as_secs_f64() * 1e3 / n.max(1) as f64, jit_flags());
+    }
+
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; self.0 }
@@ -2334,7 +2917,7 @@ mod tests {
             11 => {
                 // LWC1 / SWC1, LDL / LDR (any alignment)
                 let base = if g.below(4) == 0 { 10 } else { 9 };
-                match g.below(8) {
+                match g.below(10) {
                     6 => i(0x2C, base, reg(g), g.below(0x1000)),
                     7 => i(0x2D, base, reg(g), g.below(0x1000)),
                     4 => i(0x36, base, g.below(32), g.below(0x400) * 16),
@@ -2342,7 +2925,9 @@ mod tests {
                     0 => i(0x31, base, g.below(8), g.below(0x400) * 4),
                     1 => i(0x39, base, g.below(8), g.below(0x400) * 4),
                     2 => i(0x1A, base, reg(g), g.below(0x1000)),
-                    _ => i(0x1B, base, reg(g), g.below(0x1000)),
+                    3 => i(0x1B, base, reg(g), g.below(0x1000)),
+                    // LWL / LWR / SWL / SWR (any alignment)
+                    _ => i([0x22, 0x26, 0x2A, 0x2E][g.below(4) as usize], base, reg(g), g.below(0x1000)),
                 }
             }
             0..=2 => {
@@ -2772,6 +3357,121 @@ mod tests {
         for _ in 0..2 { c.run_jit(&mut ram, &mut jit, 1); }
         assert_eq!(c.gpr[2], 0x204);
         assert_eq!(jit.stale, 1);
+    }
+
+    /// Background translation: random looping programs end as the interpreter does,
+    /// whenever the translations land (some runs wait for them, most don't)
+    #[test]
+    fn background_blocks_match_the_interpreter() {
+        let (mut ran, mut linked) = (0, 0);
+        for seed in 1..200u64 {
+            let mut g = Rng(seed * 0x9E37_79B9_7F4A_7C15 | 1);
+            let len = 8 + g.below(40) as usize;
+            let mut code = program(&mut g, len);
+            code.truncate(len);
+            code.extend([i(0x09, 20, 20, 0xFFFF), i(0x05, 20, 0, (-(len as i32) - 2) as u32), 0]);
+            let end = BASE + 4 * (len as u32 + 3);
+            code.extend([2 << 26 | (end >> 2 & 0x03FF_FFFF), 0]);
+            let mut g2 = Rng(seed);
+            let (mut a, mut ra) = setup(&mut g2, &code);
+            let mut g2 = Rng(seed);
+            let (mut b, mut rb) = setup(&mut g2, &code);
+            a.gpr[20] = 8;
+            b.gpr[20] = 8;
+            let mut jit = Jit::new();
+            jit.hot = 1;
+            jit.use_background();
+            assert!(jit.bg.is_some());
+            let mut k = 0;
+            while b.pc != end && k < 10_000 {
+                if g.below(4) == 0 { jit.wait_bg(); }
+                b.run_jit(&mut rb, &mut jit, 64);
+                k += 1;
+            }
+            let ctx = format!("seed {seed}: {:08X?}", code);
+            assert_eq!(b.pc, end, "{ctx}");
+            let mut k = 0;
+            while a.cycles < b.cycles && k < 100_000 { a.step(&mut ra); k += 1; }
+            let apc = if a.pc == end + 4 { end } else { a.pc };
+            assert_eq!((apc, a.cycles, a.cop0[COUNT]), (b.pc, b.cycles, b.cop0[COUNT]), "{ctx}");
+            for r in 0..32 { assert_eq!(a.gpr[r], b.gpr[r], "r{r} {ctx}"); }
+            assert_eq!((a.hi, a.lo, a.sa), (b.hi, b.lo, b.sa), "{ctx}");
+            assert_eq!((a.fpr, a.fcr31, a.acc), (b.fpr, b.fcr31, b.acc), "fpu {ctx}");
+            assert!(ra.0 == rb.0, "memory {ctx}");
+            ran += jit.blocks.iter().filter(|b| b.f.is_some()).count();
+            linked += jit.linked;
+        }
+        assert!(ran > 200, "only {ran} blocks translated in the background");
+        // (their exits are known: they link to each other)
+        assert!(linked > 300, "only {linked} linked runs");
+    }
+
+    /// A background translation that comes back after its block was translated again
+    /// (the code changed) is thrown away; the newer one is used
+    #[test]
+    fn a_late_translation_of_old_code_is_dropped() {
+        let mut ram = Ram(vec![0; 0x40_0000]);
+        let code = [i(0x09, 2, 2, 1), 2 << 26 | (BASE >> 2 & 0x03FF_FFFF), 0];
+        for (k, w) in code.iter().enumerate() { ram.write32(0x1000 + 4 * k as u32, *w); }
+        let mut c = R5900::new();
+        c.jump(BASE);
+        let mut jit = Jit::new();
+        jit.hot = 1;
+        // the compiler thread is this test: it takes the jobs and answers when it likes
+        let (jtx, jrx) = std::sync::mpsc::channel::<Msg>();
+        let (dtx, drx) = std::sync::mpsc::channel::<Done>();
+        jit.bg = Some(Bg { tx: Some(jtx), rx: drx, join: None, pending: 0 });
+        let mut comp = Compiler { module: None, fctx: FunctionBuilderContext::new(), names: 0 };
+        let mut answer = |m: Msg| {
+            let Msg::Job(j) = m else { panic!("not a job") };
+            let (f, targets, dynx) = comp.emit(j.va, &j.ins, j.links, j.idx, j.poll, j.pure, j.h);
+            Done { idx: j.idx, ver: j.ver, epoch: j.epoch, f: f as usize, targets, dynx }
+        };
+        // once round the loop (the interpreter stops after each instruction while there's
+        // no translation)
+        let round = |c: &mut R5900, ram: &mut Ram, jit: &mut Jit| {
+            for _ in 0..8 { c.run_jit(ram, jit, 1); if c.pc == BASE { return; } }
+            panic!("not round");
+        };
+        for _ in 0..4 { round(&mut c, &mut ram, &mut jit); }
+        // (a block from each place a slice stopped in it)
+        let old: Vec<Msg> = jrx.try_iter().collect();
+        assert!(!old.is_empty() && jit.pending() == old.len());
+        assert_eq!(c.gpr[2], 4);
+        // the code changes before the translation is back
+        ram.write32(0x1000, i(0x09, 2, 2, 0x100));
+        note_write(0x1000);
+        round(&mut c, &mut ram, &mut jit);
+        assert_eq!(c.gpr[2], 0x104);
+        assert_eq!(jit.stale, 1);
+        let new: Vec<Msg> = jrx.try_iter().collect();
+        assert!(!new.is_empty());
+        // the old code's translations land: not used
+        for m in old { dtx.send(answer(m)).unwrap(); }
+        round(&mut c, &mut ram, &mut jit);
+        assert_eq!(c.gpr[2], 0x204);
+        // (a block whose words didn't change keeps its translation)
+        let at_base = |jit: &Jit| jit.blocks.iter().find(|b| b.va == BASE).map(|b| b.f.is_some());
+        assert_eq!(at_base(&jit), Some(false));
+        // the new one's: used
+        for m in new { dtx.send(answer(m)).unwrap(); }
+        round(&mut c, &mut ram, &mut jit);
+        assert_eq!(c.gpr[2], 0x304);
+        assert_eq!(at_base(&jit), Some(true));
+        assert_eq!(jit.pending(), 0);
+        // and a flush throws away what is still out
+        for b in jit.blocks.iter_mut() { b.f = None; }
+        jit.flush();
+        round(&mut c, &mut ram, &mut jit);
+        let js: Vec<Msg> = jrx.try_iter().collect();
+        assert!(!js.is_empty());
+        for j in js {
+            let mut d = answer(j);
+            d.epoch = d.epoch.wrapping_sub(1);
+            dtx.send(d).unwrap();
+        }
+        round(&mut c, &mut ram, &mut jit);
+        assert!(jit.blocks.iter().all(|b| b.f.is_none()));
     }
 
     #[test]

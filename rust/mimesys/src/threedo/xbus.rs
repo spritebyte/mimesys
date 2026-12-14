@@ -5,13 +5,12 @@ use crate::common::disc::{lba_to_msf, Disc};
 // CLIO XBUS poll bits (0x0340_0540)
 const POL_STAT_VALID: u8 = 0x10; // Status FIFO has data
 const POL_DATA_VALID: u8 = 0x20; // Data FIFO has data
-const POL_NEW_STATUS: u8 = 0x80; // New status ready
+const POL_MEDIA_ACCESS: u8 = 0x80; // New status ready
 
 // Panasonic CR-560 status byte bits
 const CD_DOOR_CLOSED: u8 = 0x80;
 const CD_DISC_IN: u8 = 0x40;
 const CD_SPINNING: u8 = 0x20;
-const CD_FOCUS: u8 = 0x04;
 const CD_DOUBLE_SPEED: u8 = 0x02;
 const CD_READY: u8 = 0x01;
 
@@ -25,18 +24,16 @@ pub struct Xbus {
     pub status_fifo: VecDeque<u8>,
     pub data_fifo: VecDeque<u8>,
     pub current_lba: u32,
-    #[serde(skip)]
-    pub log: Vec<String>,
     pub irq_pending: bool,
     pub read_status_pending: bool,
     #[serde(skip)]
     pub cmd_log: Vec<String>,
-    #[serde(skip)]
-    pub reg_log: Vec<String>,
+    pub media_access: bool
 }
 
 impl Xbus {
     pub fn new(disc: Option<Disc>) -> Self {
+        let media_access = disc.is_some();
         Self {
             disc,
             selected_dev: 0,
@@ -45,10 +42,10 @@ impl Xbus {
             status_fifo: VecDeque::new(),
             data_fifo: VecDeque::new(),
             current_lba: 0,
-            log: Vec::new(),
             irq_pending: false,
-            cmd_log: Vec::new(), reg_log: Vec::new(),
+            cmd_log: Vec::new(),
             read_status_pending: false,
+            media_access,
         }
     }
 
@@ -61,6 +58,7 @@ impl Xbus {
         self.current_lba = 0;
         self.irq_pending = false;
         self.read_status_pending = false;
+        self.media_access = self.disc.is_some();
     }
 
     pub fn take_irq(&mut self) -> bool {
@@ -85,21 +83,28 @@ impl Xbus {
             0x00 => {
                 let mut p = self.poll_ctrl & 0x0F;
                 if !self.status_fifo.is_empty() {
-                    p |= POL_STAT_VALID | POL_NEW_STATUS;
+                    p |= POL_STAT_VALID;
                 }
                 if !self.data_fifo.is_empty() {
                     p |= POL_DATA_VALID;
                 }
+                if self.media_access {
+                    p |= POL_MEDIA_ACCESS;
+                }
                 p
             }
             0x80..=0x8F => 0x00, // Internal XBUS control
-            _ => 0xF0,           // Empty slot: status lines float high, IRQ enables = 0
+            _ => 0x70,           // Empty slot: status lines float high, IRQ enables = 0
         }
     }
 
     pub fn read32(&mut self, addr: u32) -> u32 {
         match addr & 0x1C0 {
-            0x000 => 0x80 | (self.selected_dev as u32 & 0x0F),
+            0x000 => match addr & 0x3F {
+                0x00 => 0x80 | (self.selected_dev as u32 & 0x0F), // SETEXPCTL (CPUHASXBUS)
+                0x10 => if self.media_access { 0x4000 } else { 0 },    // DIPIR1 latch
+                _ => 0,                                           // DIPIR2 (0x14), etc.
+            },
             0x100 => self.selected_dev as u32,
             0x140 => self.poll_byte() as u32,
             0x180 => {
@@ -111,7 +116,9 @@ impl Xbus {
             }
             0x1C0 => {
                 if self.selected_dev == 0x00 {
-                    self.data_fifo.pop_front().unwrap_or(0) as u32
+                    let b = self.data_fifo.pop_front().unwrap_or(0) as u32;
+                    self.complete_read_status();
+                    b
                 } else {
                     0xFF
                 }
@@ -121,7 +128,6 @@ impl Xbus {
     }
 
     pub fn write32(&mut self, addr: u32, val: u32) {
-        let reg = addr & 0x1C0;
         let byte = (val & 0xFF) as u8;
         match addr & 0x1C0 {
             0x100 => {
@@ -130,7 +136,7 @@ impl Xbus {
             }
             0x140 => {
                 if self.selected_dev == 0x00 {
-                    self.poll_ctrl = (val as u8) & 0x0F;
+                    self.poll_ctrl = byte & 0x0F;
                     if ((self.poll_ctrl & 0x01) != 0 && !self.status_fifo.is_empty())
                         || ((self.poll_ctrl & 0x02) != 0 && !self.data_fifo.is_empty())
                     {
@@ -163,11 +169,13 @@ impl Xbus {
 
     fn exec_cd_cmd(&mut self, cmd: [u8; 7]) {
         self.status_fifo.clear();
+        self.read_status_pending = false;
         let st = self.cd_status_byte();
 
         match cmd[0] {
             // 0x10: Read Data (cmd[1..4] = MSF, cmd[4..6] = sector count)
             0x10 => {
+                self.data_fifo.clear();
                 let m = cmd[1] as u32;
                 let s = cmd[2] as u32;
                 let f = cmd[3] as u32;
@@ -196,8 +204,9 @@ impl Xbus {
             0x81 => {
                 self.status_fifo.extend([0x81, st]);
             }
-            // 0x82: Read Error (echo + 8 error bytes + status = 10 bytes)
+            // 0x82: Read Error (echo + 8 error bytes + status = 10 bytes; clears POLMA)
             0x82 => {
+                self.media_access = false;
                 self.status_fifo.extend([0x82, 0, 0, 0, 0, 0, 0, 0, 0, st]);
             }
             // 0x83: Read Device ID (echo + 10-byte CR-560 ID + status = 12 bytes)

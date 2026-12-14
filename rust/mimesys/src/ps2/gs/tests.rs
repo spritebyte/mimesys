@@ -885,3 +885,50 @@ fn a_gif_tag_resets_q() {
     let q = f32::from_bits((gs.regs[RGBAQ] >> 32) as u32);
     assert_eq!(q, if std::env::var("PS2_GS_TAG_Q").is_ok_and(|v| v == "0") { 0.25 } else { 1.0 });
 }
+
+/// `feed_slice` skipping packets without A+D in one step stops at the same quadwords (the
+/// EE-visible writes) as scanning a quadword at a time, for any split of the stream
+#[test]
+fn scan_runs_stop_where_quadword_scans_do() {
+    let mut x = 0x2545_F491u32;
+    let mut rnd = move || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+    let adq = |r: usize, v: u64| v as u128 | (r as u128) << 64;
+    for case in 0..300 {
+        // a stream of packets: PACKED (some with A+D LABEL / FINISH writes), REGLIST, IMAGE
+        let mut qs: Vec<u128> = Vec::new();
+        for _ in 0..(1 + rnd() % 12) {
+            let flg = (rnd() % 3) as u128;
+            let nloop = (rnd() % 9) as u128;
+            let nreg = (rnd() % 5) as u128;
+            let n = if nreg == 0 { 16 } else { nreg };
+            let pick = [0x1u128, 0x2, 0x3, 0xF, 0xE];
+            let mut regs = 0u128;
+            for k in 0..n { regs |= pick[(rnd() % if flg == 0 { 5 } else { 4 }) as usize] << (4 * k); }
+            qs.push(nloop | flg << 58 | nreg << 60 | regs << 64);
+            let len = match flg { 0 => nloop * n, 1 => (nloop * n).div_ceil(2), _ => nloop } as usize;
+            for k in 0..len {
+                let r = if flg == 0 { (regs >> (4 * (k as u128 % n))) & 0xF } else { 0 };
+                qs.push(if r == 0xE {
+                    if rnd() % 4 == 0 { adq(FINISH, 0) } else { adq(LABEL, 0xFF << 32 | (rnd() & 0xFF) as u64) }
+                } else { rnd() as u128 & 0xFFFF });
+            }
+        }
+        let cuts: Vec<usize> = (0..20).map(|_| 1 + rnd() as usize % 9).collect();
+        let run = |runs: bool| {
+            super::front::SCAN_RUNS_TEST.with(|c| c.set(Some(runs)));
+            let mut gs = Gs::new();
+            let mut got = Vec::new();
+            let (mut at, mut c) = (0, 0);
+            while at < qs.len() {
+                let end = (at + cuts[c % cuts.len()]).min(qs.len());
+                c += 1;
+                let mut p = at;
+                while p < end { let n = gs.feed_slice(&qs[p..end]); got.push(n); p += n; }
+                at = end;
+            }
+            super::front::SCAN_RUNS_TEST.with(|c| c.set(None));
+            (got, gs.siglblid, gs.events())
+        };
+        assert_eq!(run(false), run(true), "case {case}");
+    }
+}

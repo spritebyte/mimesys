@@ -134,7 +134,7 @@ pub struct Vu {
     pub start_pc: u32,
     /// host time spent running programs (ns)
     #[serde(skip)]
-    pub host_ns: u64,
+    pub host_ticks: u64,
     /// debugging: copy the VU and its data memory as program number `snap_at` starts
     #[serde(skip)]
     pub snap_at: u64,
@@ -236,7 +236,24 @@ pub(crate) struct JitOffsets {
     pub next_due: usize, pub kick_on: usize, pub ending: usize, pub running: usize,
     pub vf: usize, pub vi: usize, pub acc: usize, pub acc_ready: usize, pub q: usize, pub i: usize,
     pub flags: usize, pub fl_head: usize, pub fl_len: usize, pub branch: usize, pub vi_hist: usize,
-    pub qp_due: usize, pub mac: usize, pub status: usize, pub clip: usize, pub q_pend: usize, pub p_pend: usize,
+    pub qp_due: usize, pub mac: usize, pub status: usize, pub clip: usize, pub q_pend: usize, pub p_pend: usize, pub p: usize,
+}
+
+/// An FMAC op's (kind, source, to ACC) from a 2048-entry table of `up_class`
+pub(crate) fn fmac_class(op: u32) -> Option<(u8, u8, bool)> {
+    static T: std::sync::OnceLock<Vec<UpClass>> = std::sync::OnceLock::new();
+    let t = T.get_or_init(|| (0..0x800).map(up_class).collect());
+    match t[(op & 0x7FF) as usize] { UpClass::Fm(k, s, a) => Some((k, s, a)), _ => None }
+}
+
+/// FMAC macro ops may be done inline by the EE JIT: the direct path is on and the VU
+/// adder rule (`vu_add_mask`, which `fmac4` then follows) is off
+pub(crate) fn macro_inline_ok() -> bool { macro_direct() && !crate::common::cpu::r5900::fpu::vu_add_mask() }
+
+/// PS2_VU0_MACRO_DIRECT=0: FMAC macro ops through `macro_op` (before 0467)
+fn macro_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| macro_fast() && std::env::var("PS2_VU0_MACRO_DIRECT").map_or(true, |v| v != "0"))
 }
 
 /// Upper macro ops take the settled short path (`Vu::macro_op`; PS2_VU0_MACRO_SLOW=1: off)
@@ -304,7 +321,7 @@ impl Vu {
             vu1, vf, vi: [0; 16], acc: [0; 4], q: 0, p: 0, i: 0, r: 0, status: 0, mac: 0, clip: 0,
             pc: 0, tpc: 0, running: false, cycle: 0, vf_ready: [[0; 4]; 32], acc_ready: 0, vf_ready_old: [0; 32], acc_ready_old: 0,
             flags: FlagQ::default(), q_pend: None, p_pend: None, branch: NO_BRANCH, ending: 0,
-            snap_at: 0, peer: Peer::default(), snap: None, host_ns: 0, reads: Vec::new(), dec: Vec::new(), vi_hist: [0; 5], br_stalled: false, start_pc: 0, kick: None, top: 0, itop: 0, programs: 0, kicks: 0, illegal: 0, total_cycles: 0, next_due: 0, qp_due: 0, code_gen: 0, jit_cycles: 0, interp_cycles: 0, kick_on: false, up_pend: None, jit: JitCell(None),
+            snap_at: 0, peer: Peer::default(), snap: None, host_ticks: 0, reads: Vec::new(), dec: Vec::new(), vi_hist: [0; 5], br_stalled: false, start_pc: 0, kick: None, top: 0, itop: 0, programs: 0, kicks: 0, illegal: 0, total_cycles: 0, next_due: 0, qp_due: 0, code_gen: 0, jit_cycles: 0, interp_cycles: 0, kick_on: false, up_pend: None, jit: JitCell(None),
         }
     }
 
@@ -414,7 +431,9 @@ impl Vu {
             self.snap = Some((Box::new(me), data.to_vec(), code.to_vec()));
         }
         let start = self.cycle;
-        let t0 = std::time::Instant::now();
+        // (host time in TSC ticks: Instant::now twice a program cost ~3% of Jak's
+        // emulation thread; `hclock::ns_per_tick` converts)
+        let t0 = super::hclock::ticks();
         if self.dec.len() != code.len() / 8 { self.dec = vec![Dec::default(); code.len() / 8]; }
         // debugging: VU_JITCHECK=1 runs each program on the interpreter too and reports
         // the first one whose results differ
@@ -503,7 +522,7 @@ impl Vu {
                 println!("vu prog {} at {:04X}: {} cycles, pc {:04X}, out {}", self.programs, self.start_pc, self.cycle - start, self.pc, path1.len());
             }
         }
-        self.host_ns += t0.elapsed().as_nanos() as u64;
+        self.host_ticks += super::hclock::ticks().wrapping_sub(t0);
         self.settle();
     }
 
@@ -597,7 +616,7 @@ impl Vu {
             fl_head: offset_of!(Vu, flags) + offset_of!(FlagQ, head), fl_len: offset_of!(Vu, flags) + offset_of!(FlagQ, len),
             branch: offset_of!(Vu, branch), vi_hist: offset_of!(Vu, vi_hist),
             qp_due: offset_of!(Vu, qp_due), mac: offset_of!(Vu, mac), status: offset_of!(Vu, status), clip: offset_of!(Vu, clip),
-            q_pend: offset_of!(Vu, q_pend), p_pend: offset_of!(Vu, p_pend) }
+            q_pend: offset_of!(Vu, q_pend), p_pend: offset_of!(Vu, p_pend), p: offset_of!(Vu, p) }
     }
     pub(crate) fn jit_bvi(&self, r: usize) -> u32 { self.bvi(r) as u32 }
     pub(crate) fn jit_wait_q(&mut self) { self.wait_q(); self.recalc_due(); }
@@ -678,6 +697,48 @@ impl Vu {
     /// One COP2 macro instruction (CO bit set) other than VCALLMS / VCALLMSR: results
     /// and flags land at once
     pub fn macro_op(&mut self, op: u32, data: &mut [u8]) { self.macro_op_with(op, data, macro_fast()) }
+
+    /// Nothing in VU0's pipeline: a macro op's result and flags may go straight in
+    #[inline]
+    pub fn settled(&self) -> bool { self.flags.len == 0 && self.cycle == 0 && self.q_pend.is_none() && self.p_pend.is_none() }
+
+    /// An FMAC macro op (ADD / SUB / MUL / MADD / MSUB with any source, to a VF or ACC)
+    /// with everything settled, done directly: the same result and flags as
+    /// `macro_op_with`'s short path without its layers (opcode table, flag queue push /
+    /// pop). False: not such an op or not settled; the caller takes the usual way.
+    /// `PS2_VU0_MACRO_DIRECT=0` off.
+    #[inline]
+    pub fn macro_fmac(&mut self, op: u32) -> bool {
+        if !macro_direct() || !self.settled() { return false; }
+        let Some((k, src, acc)) = fmac_class(op) else { return false };
+        let dest = op >> 21 & 15;
+        if dest == 0 { return false; }
+        let ft = (op >> 16 & 31) as usize;
+        let fs = (op >> 11 & 31) as usize;
+        let fd = (op >> 6 & 31) as usize;
+        let a = self.vf[fs];
+        let b = match src { BC => [self.vf[ft][(op & 3) as usize]; 4], Q => [self.q; 4], I => [self.i; 4], _ => self.vf[ft] };
+        use super::vu_simd as v;
+        let (res, fl) = match k {
+            ADD => v::fmac4::<{ v::ADD }>(a, b, self.acc),
+            SUB => v::fmac4::<{ v::SUB }>(a, b, self.acc),
+            MUL => v::fmac4::<{ v::MUL }>(a, b, self.acc),
+            MADD => v::fmac4::<{ v::MADD }>(a, b, self.acc),
+            _ => v::fmac4::<{ v::MSUB }>(a, b, self.acc),
+        };
+        if acc {
+            for i in 0..4 { if dest & (8 >> i) != 0 { self.acc[i] = res[i]; } }
+        } else if fd != 0 {
+            for i in 0..4 { if dest & (8 >> i) != 0 { self.vf[fd][i] = res[i]; } }
+        }
+        let m4 = dest & 15;
+        let mac = v::mac4(res, fl) & (m4 | m4 << 4 | m4 << 8 | m4 << 12);
+        let stat = (mac & 0xF != 0) as u32 * ST_Z | (mac & 0xF0 != 0) as u32 * ST_S
+            | (mac & 0xF00 != 0) as u32 * ST_U | (mac & 0xF000 != 0) as u32 * ST_O;
+        self.mac = mac;
+        self.status = (self.status & !0xF) | stat | (stat << 6);
+        true
+    }
 
     pub(crate) fn macro_op_with(&mut self, op: u32, data: &mut [u8], fast: bool) {
         let f = op & 0x3F;
@@ -1122,15 +1183,35 @@ impl Vu {
 
     /// Move the kicked packet's quadwords due by `until` (cycles); a wait (u64::MAX)
     /// finishes it and the VU stalls till then
-    fn pump_kick(&mut self, data: &[u8], path1: &mut Vec<u128>, until: u64) {
+    fn pump_kick(&mut self, data: &[u8], path1: &mut Vec<u128>, until: u64) { self.pump_kick_with(data, path1, until, kick_bulk_on()) }
+    /// (`bulk`: a run of data quadwords at once, the same as one by one)
+    fn pump_kick_with(&mut self, data: &[u8], path1: &mut Vec<u128>, until: u64, bulk: bool) {
         let qmask = (data.len() / 16 - 1) as u32;
         let rd = |a: u32| -> u128 { u128::from_le_bytes(data[a as usize * 16..a as usize * 16 + 16].try_into().unwrap()) };
         let Some(mut k) = self.kick else { return };
         let mut guard = 0u32;
+        let lim = (qmask + 1) * 4;
         loop {
             if k.at > until { self.kick = Some(k); return; }
             guard += 1;
-            if guard > (qmask + 1) * 4 { break; }
+            if guard > lim { break; }
+            if let (true, Some(n)) = (bulk, k.left) {
+                // m quadwords: each due by `until`, within the guard, before the memory's end
+                let room_t = if until == u64::MAX { n as u64 } else { until - k.at + 1 };
+                let m = (n as u64).min(room_t).min((lim - guard + 1) as u64).min((qmask + 1 - k.addr) as u64) as u32;
+                let a = k.addr as usize * 16;
+                path1.extend(data[a..a + m as usize * 16].chunks_exact(16).map(|c| u128::from_le_bytes(c.try_into().unwrap())));
+                k.addr = (k.addr + m) & qmask;
+                guard += m - 1;
+                if m == n {
+                    k.left = None;
+                    if k.eop || k.tags >= 64 { k.at += (m - 1) as u64; break; }
+                } else {
+                    k.left = Some(n - m);
+                }
+                k.at += m as u64;
+                continue;
+            }
             match k.left {
                 None => {
                     let tag = rd(k.addr);
@@ -1166,6 +1247,13 @@ pub enum Dst { Vf(usize, u32), Acc(u32) }
 
 #[derive(Clone, Copy)]
 enum Arith { Add, Sub, Mul, Madd, Msub }
+
+/// XGKICK data quadwords copied a run at a time (`VU_KICK_BULK=0`: one by one, as before
+/// 0472)
+fn kick_bulk_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VU_KICK_BULK").map_or(true, |v| v != "0"))
+}
 
 /// MAX / MINI compare the bits as sign-magnitude integers: denormals are not zero here
 /// (Iron Man builds GIF tags with LOI 1 / 6 / Eh and MAXi vf0, I). `PS2_VU_MM_DAZ=1`: the
@@ -1684,3 +1772,54 @@ pub(crate) static PEER_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::A
 /// `Vu::peer`: pointers (as usize: Vu stays Send) to VU1 and Hw's VU1 thread handle
 #[derive(Clone, Copy, Default)]
 pub struct Peer { pub vu: usize, pub mt: usize }
+
+#[cfg(test)]
+mod kick_tests {
+    use super::*;
+
+    /// Moving an XGKICK in bulk sends the same quadwords, ends at the same cycle and
+    /// leaves the same state as one by one, however the moves are split (packets that
+    /// wrap past the end of memory, run away or end early included)
+    #[test]
+    fn bulk_kicks_match_one_by_one() {
+        let mut x = 0x1234_5678u32;
+        let mut rnd = move || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+        for case in 0..3000 {
+            let mut data: Vec<u8> = (0..16 * 1024).map(|_| rnd() as u8).collect();
+            let p0 = rnd() % 0x400;
+            let mut a = p0;
+            let wild = rnd() % 8 == 0;
+            // (wild: long packets that run into the pump's guard)
+            let ntag = if wild { 4 + rnd() % 8 } else { 1 + rnd() % 4 };
+            for t in 0..ntag {
+                let nloop = if wild { rnd() & 0x7FFF } else { rnd() % 40 } as u128;
+                let flg = (rnd() % 3) as u128;
+                let nreg = (rnd() % 16) as u128;
+                let eop = (t + 1 == ntag || (!wild && rnd() % 8 == 0)) as u128;
+                let tag = nloop | eop << 15 | flg << 58 | nreg << 60 | (rnd() as u128) << 64;
+                let o = a as usize * 16;
+                data[o..o + 16].copy_from_slice(&tag.to_le_bytes());
+                let nr = if nreg == 0 { 16 } else { nreg };
+                let len = match flg { 0 => nloop * nr, 1 => (nloop * nr).div_ceil(2), _ => nloop } as u32;
+                a = (a + 1 + len.min(0x400)) & 0x3FF;
+            }
+            let mut v = Vu::new(true);
+            v.cycle = 100;
+            v.kick = Some(Kick { addr: p0, left: None, eop: false, at: 101, tags: 0 });
+            let (mut one, mut bulk) = (v.clone(), v);
+            let (mut p1, mut p2) = (Vec::new(), Vec::new());
+            let mut until = 100u64;
+            for _ in 0..(1 + rnd() % 12) {
+                until += (rnd() % 300) as u64;
+                one.pump_kick_with(&data, &mut p1, until, false);
+                bulk.pump_kick_with(&data, &mut p2, until, true);
+                let st = |v: &Vu| v.kick.map(|k| (k.addr, k.left, k.eop, k.at, k.tags));
+                assert_eq!((p1.len(), st(&one)), (p2.len(), st(&bulk)), "case {case} at {until}");
+            }
+            one.pump_kick_with(&data, &mut p1, u64::MAX, false);
+            bulk.pump_kick_with(&data, &mut p2, u64::MAX, true);
+            assert!(p1 == p2, "case {case}: {} / {} quadwords", p1.len(), p2.len());
+            assert_eq!(one.cycle, bulk.cycle, "case {case}");
+        }
+    }
+}

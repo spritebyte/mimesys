@@ -526,7 +526,53 @@ impl Dmac {
         let mut run = 0;
         let mut guard = 0;
         loop {
-            // the data
+            // the data: VIF0 / VIF1 from RAM in one copy as far as the FIFO room and the
+            // bus credit allow (`bulk_on`), else a quadword at a time
+            if (n == VIF1 || n == VIF0) && !inter && bulk_on() && self.ch[n].qwc > 0 {
+                let a = self.ch[n].madr;
+                let plain = a & 0x8000_0000 == 0 && a & 0x1E00_0000 == 0;
+                if plain {
+                    let o = (a & 0x01FF_FFF0) as usize;
+                    let mut k = (self.ch[n].qwc as usize).min((ram.len() - o) / 16);
+                    let room = if n == VIF1 { self.vif1_room } else { self.vif0_room };
+                    if room != u32::MAX { k = k.min(room as usize); }
+                    if n == VIF1 && self.vif1_credit != u32::MAX { k = k.min(self.vif1_credit as usize); }
+                    if k > 0 {
+                        let out = if n == VIF1 { &mut self.vif1_out } else { &mut self.vif0_out };
+                        out.extend(ram[o..o + 16 * k].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                        if room != u32::MAX { if n == VIF1 { self.vif1_room -= k as u32 } else { self.vif0_room -= k as u32 } }
+                        if n == VIF1 && self.vif1_credit != u32::MAX { self.vif1_credit -= k as u32; }
+                        let c = &mut self.ch[n];
+                        c.madr = c.madr.wrapping_add(16 * k as u32);
+                        c.qwc -= k as u32;
+                        c.moved = c.moved.wrapping_add(k as u32);
+                        guard += k;
+                    }
+                }
+            }
+            // SPR_TO from RAM: runs copied at once (up to the scratchpad's wrap, an
+            // interleave run's end) (`spr_bulk_on`)
+            if n == SPR_TO && spr_bulk_on() {
+                while self.ch[n].qwc > 0 {
+                    let c = &mut self.ch[n];
+                    if c.madr & 0x8000_0000 != 0 || c.madr & 0x1E00_0000 != 0 { break; }
+                    let o = (c.madr & 0x01FF_FFF0) as usize;
+                    let mut k = (c.qwc as usize).min((ram.len() - o) / 16).min((0x4000 - c.sadr as usize) / 16);
+                    if inter { k = k.min((tqwc - run) as usize); }
+                    if k == 0 { break; }
+                    let s0 = c.sadr as usize;
+                    spr[s0..s0 + 16 * k].copy_from_slice(&ram[o..o + 16 * k]);
+                    c.sadr = (c.sadr + 16 * k as u32) & 0x3FF0;
+                    c.madr = c.madr.wrapping_add(16 * k as u32);
+                    c.qwc -= k as u32;
+                    c.moved = c.moved.wrapping_add(k as u32);
+                    if inter {
+                        run += k as u32;
+                        if run == tqwc { run = 0; c.madr = c.madr.wrapping_add(sqwc * 16); }
+                    }
+                    guard += k;
+                }
+            }
             while self.ch[n].qwc > 0 {
                 // SIF1 waits while the SIF FIFO is full (the IOP's SIF1 channel drains it)
                 if n == SIF1 && sif.fifo1.len() >= sif1_fifo_words() { return; }
@@ -694,9 +740,9 @@ impl Dmac {
                     self.gif_stop = true;
                 }
             }
-            VIF0 => for k in 0..4 { self.vif0_out.push((q >> (32 * k)) as u32); },
+            VIF0 => self.vif0_out.extend_from_slice(&[q as u32, (q >> 32) as u32, (q >> 64) as u32, (q >> 96) as u32]),
             VIF1 => {
-                for k in 0..4 { self.vif1_out.push((q >> (32 * k)) as u32); }
+                self.vif1_out.extend_from_slice(&[q as u32, (q >> 32) as u32, (q >> 64) as u32, (q >> 96) as u32]);
                 if crate::common::cpu::r5900::src_track() {
                     let a = self.ch[VIF1].madr;
                     self.vif1_src.extend([a, a + 4, a + 8, a + 12]);
@@ -771,6 +817,28 @@ impl Dmac {
         let mut guard = 0u32;
         loop {
             let c = &mut self.ch[SPR_FROM];
+            // to RAM: runs copied at once (up to the scratchpad's wrap, an interleave run's
+            // end), the EE JIT told once a page (`spr_bulk_on`)
+            if !mfifo && spr_bulk_on() {
+                while c.qwc > 0 && c.madr & 0x8000_0000 == 0 && c.madr & 0x1E00_0000 == 0 {
+                    let o = (c.madr & 0x01FF_FFF0) as usize;
+                    let mut k = (c.qwc as usize).min((ram.len() - o) / 16).min((0x4000 - c.sadr as usize) / 16);
+                    if inter { k = k.min((tqwc - run) as usize); }
+                    if k == 0 { break; }
+                    let s0 = c.sadr as usize;
+                    ram[o..o + 16 * k].copy_from_slice(&spr[s0..s0 + 16 * k]);
+                    let mut p = o & !0xFFF;
+                    while p < o + 16 * k { crate::common::cpu::r5900::jit::note_write(p as u32); p += 0x1000; }
+                    c.sadr = (c.sadr + 16 * k as u32) & 0x3FF0;
+                    c.madr = c.madr.wrapping_add(16 * k as u32);
+                    c.qwc -= k as u32;
+                    if inter {
+                        run += k as u32;
+                        if run == tqwc { run = 0; c.madr = c.madr.wrapping_add(sqwc * 16); }
+                    }
+                    guard += k as u32;
+                }
+            }
             while c.qwc > 0 {
                 let q = mem_read(ram, spr, 0x8000_0000 | c.sadr);
                 // MFIFO: SPR_FROM fills the ring buffer (RBOR + offset & RBSR)
@@ -989,4 +1057,25 @@ pub fn vif1_rate() -> u32 {
 fn ibit_end_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PS2_VIF_TAG_IBIT_END").map_or(true, |v| v != "0"))
+}
+
+/// PS2_DMA_BULK=0: VIF0 / VIF1 data a quadword at a time (before 0470). Off while the DMA
+/// timeline, a value trace or VU1 source tracking watch each quadword
+/// SPR_TO / SPR_FROM between RAM and the scratchpad a run at a time (`PS2_SPR_BULK=0`:
+/// a quadword at a time, as before 0474; off while debugging DMA writes)
+fn spr_bulk_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SPR_BULK_TEST.with(|c| c.get()) { return v; }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_SPR_BULK").map_or(true, |v| v != "0"))
+        && !crate::common::cpu::r5900::src_track() && dma_watch().is_empty() && crate::common::cpu::r5900::watch_cfg().is_none()
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static SPR_BULK_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+
+fn bulk_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_DMA_BULK").map_or(true, |v| v != "0"))
+        && !crate::common::cpu::r5900::tl_on() && crate::common::cpu::r5900::value_trace().is_none() && !crate::common::cpu::r5900::src_track()
 }

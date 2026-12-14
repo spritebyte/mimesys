@@ -31,11 +31,7 @@ pub struct ThreeDoSystem {
     save_state_path: String,
     rate_adjust: f32,
     #[serde(skip)]
-    vec_hits: [u32; 8],
-    #[serde(skip)]
-    pub swi_log: Vec<String>,
-    #[serde(skip)]
-    last_exp_irq: bool,
+    dipir_log_count: u32,
 }
 
 impl ThreeDoSystem {
@@ -84,9 +80,7 @@ impl ThreeDoSystem {
             save_battery_path: "user://GD_EMU/3DO/Save".to_string(),
             save_state_path: "user://GD_EMU/3DO/State".to_string(),
             rate_adjust: 1.0,
-            vec_hits: [0; 8],
-            swi_log: Vec::new(),
-            last_exp_irq: false,
+            dipir_log_count: 0,
         };
         sys.reset();
         Ok(sys)
@@ -122,24 +116,34 @@ impl System for ThreeDoSystem {
                 self.cpu.fiq_line = self.bus.clio.fiq_pending();
                 let before = self.bus.cycles;
                 self.cpu.step(&mut self.bus);
-if self.bus.b0_read_hit {
-    self.bus.b0_read_hit = false;
-    let pc = self.cpu.pc() & !3;
-    self.bus.b0_reader_pc = pc;
-    println!(
-        "B0 READ @ frame={} PC={pc:08X} R0={:08X} R1={:08X} R2={:08X} R3={:08X} LR={:08X}",
-        self.current_frame,
-        self.cpu.r[0],
-        self.cpu.r[1],
-        self.cpu.r[2],
-        self.cpu.r[3],
-        self.cpu.r[14],
-    );
-for a in (0x0002_A040u32..0x0002_A160).step_by(4) {
-        println!("  {a:08X}: {:08X}", self.bus.read32_peek(a));
+if let Some((rw, addr, val)) = self.bus.mmio_event.take() {
+    if self.dipir_log_count < 80 {
+        self.dipir_log_count += 1;
+        println!(
+            "DP #{:02} f={} PC={:08X}: {rw} {addr:08X} {} {val:08X}",
+            self.dipir_log_count,
+            self.current_frame,
+            self.cpu.pc(),
+            if rw == 'R' { "->" } else { "=" },
+        );
+        
+        if self.dipir_log_count == 120 {
+            self.bus.trace_dipir = false;
+        }
     }
 }
-                
+
+                if self.bus.clio.take_dipir_reset() {
+                    println!("=== DIPIR RESET @ frame={} PC={:08X} ===", self.current_frame, self.cpu.pc());
+                    self.bus.trace_dipir = true;
+                    self.dipir_log_count = 0;
+                    let saved_sp = self.cpu.r[13];
+                    let saved_lr = self.cpu.r[14];
+                    self.bus.rom_overlay = true;
+                    self.cpu.reset(&mut self.bus);
+                    self.cpu.r[13] = saved_sp;
+                    self.cpu.r[14] = saved_lr;
+                }
                 if self.bus.cycles == before {
                     self.bus.cycles += 1;
                 }
@@ -255,8 +259,7 @@ mod tests {
         bios[0..4].copy_from_slice(&0xE3A0_0042u32.to_be_bytes());
         bios[4..8].copy_from_slice(&0xEAFF_FFFEu32.to_be_bytes());
 
-//        let mut sys = ThreeDoSystem::from_rom(&[], "", &bios).unwrap();
-        let mut sys = ThreeDoSystem::from_rom(&bios, &std::env::var("THREEDO_DISC").unwrap_or_default(), &bios).unwrap();
+        let mut sys = ThreeDoSystem::from_rom(&[], "", &bios).unwrap();
 
         sys.run_frame(0);
         assert_eq!(sys.cpu.r[0], 0x42);
@@ -264,7 +267,7 @@ mod tests {
         assert_eq!(sys.get_current_frame(), 1);
     }
 
-    /// Run a real 3DO BIOS headless, print unhandled MMIO accesses + CPU state, and save a PPM.
+  /// Run a real 3DO BIOS headless, print unhandled MMIO accesses + CPU state, and save a PPM.
     /// Usage:
     ///   THREEDO_BIOS=/path/to/panafz10.bin THREEDO_FRAMES=120 \
     ///     cargo test --release --lib threedo_bios_boot -- --ignored --nocapture
@@ -293,30 +296,6 @@ mod tests {
         }
         sys.bus.trace_mmio = true;
 
-if let Some(sec0) = sys.bus.xbus.disc.as_mut().and_then(|d| d.read_data(0)) {
-    println!("--- Disc LBA 0 (DiscLabel) ---");
-    for (i, chunk) in sec0[..128].chunks(16).enumerate() {
-        println!("  {:02X}: {:02X?}", i * 16, chunk);
-    }
-}
-
-if let Some(sec0) = sys.bus.xbus.disc.as_mut().and_then(|d| d.read_data(0)) {
-    println!("--- Disc LBA 0 (0x80..0x100 RomTags) ---");
-    for (i, chunk) in sec0[0x80..0x100].chunks(16).enumerate() {
-        println!("  {:02X}: {:02X?}", 0x80 + i * 16, chunk);
-    }
-}
-if let Some(root) = sys.bus.xbus.disc.as_mut().and_then(|d| d.read_data(0x0002_C192)) {
-    println!("--- Disc LBA 0x0002C192 (Root Dir) ---");
-    for (i, chunk) in root[..128].chunks(16).enumerate() {
-        let ascii: String = chunk
-            .iter()
-            .map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' })
-            .collect();
-        println!("  {:02X}: {:02X?}  |{ascii}|", i * 16, chunk);
-    }
-}
-
         for f in 0..frames {
             sys.run_frame(0);
             if f == 0 || (f + 1) % 30 == 0 {
@@ -333,163 +312,127 @@ if let Some(root) = sys.bus.xbus.disc.as_mut().and_then(|d| d.read_data(0x0002_C
             }
         }
 
-println!("--- 0x001FCD10..0x001FCD30 ---");
-for a in (0x001F_CD10u32..0x001F_CD30).step_by(4) {
-    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-}
-println!("--- 0x001FCDE0..0x001FCE00 ---");
-for a in (0x001F_CDE0u32..0x001F_CE00).step_by(4) {
-    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-}
-println!("--- 0x001FCE00..0x001FCE20 ---");
-for a in (0x001F_CE00u32..0x001F_CE20).step_by(4) {
-    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-}
-
         println!("R0-R7 : {:08X?}", &sys.cpu.r[0..8]);
         println!("R8-R15: {:08X?}", &sys.cpu.r[8..16]);
-
         println!(
-    "Vectors: RST={} UND={} SWI={} PABT={} DABT={} IRQ={} FIQ={}",
-    sys.vec_hits[0], sys.vec_hits[1], sys.vec_hits[2],
-    sys.vec_hits[3], sys.vec_hits[4], sys.vec_hits[6], sys.vec_hits[7],
-);
-println!(
-    "MADAM: mctl={:08X} vdl_cur={:08X} vdl_next={:08X} | CLIO: vint0={} vint1={}",
-    sys.bus.madam.mctl, sys.bus.madam.vdl_cur, sys.bus.madam.vdl_next,
-    sys.bus.clio.vint0, sys.bus.clio.vint1,
-);
-println!(
-    "CLIO: dma_en={:08X} IRQ0={:08X}/{:08X} IRQ1={:08X}/{:08X}",
-    sys.bus.clio.dma_enable,
-    sys.bus.clio.irq0_bits, sys.bus.clio.irq0_mask,
-    sys.bus.clio.irq1_bits, sys.bus.clio.irq1_mask,
-);
-println!("--- MADAM DMA writes ({}) ---", sys.bus.madam.dma_log.len());
-for l in &sys.bus.madam.dma_log {
-    println!("  {l}");
-}
+            "MADAM: mctl={:08X} vdl_cur={:08X} vdl_next={:08X} | CLIO: vint0={} vint1={}",
+            sys.bus.madam.mctl,
+            sys.bus.madam.vdl_cur,
+            sys.bus.madam.vdl_next,
+            sys.bus.clio.vint0,
+            sys.bus.clio.vint1,
+        );
+        println!(
+            "CLIO: dma_en={:08X} IRQ0={:08X}/{:08X} IRQ1={:08X}/{:08X}",
+            sys.bus.clio.dma_enable,
+            sys.bus.clio.irq0_bits,
+            sys.bus.clio.irq0_mask,
+            sys.bus.clio.irq1_bits,
+            sys.bus.clio.irq1_mask,
+        );
+        println!(
+            "pbus_dma_count={} xbus_dma_count={} irq_clears={} irq1_clears={} status_fifo={}",
+            sys.bus.pbus_dma_count,
+            sys.bus.xbus_dma_count,
+            sys.bus.clio.irq_clears,
+            sys.bus.clio.irq1_clears,
+            sys.bus.xbus.status_fifo.len(),
+        );
 
-println!(
-    "pbus_dma_count={} irq1_clears={}. xbus_dma_count={}",
-    sys.bus.pbus_dma_count, sys.bus.clio.irq1_clears, sys.bus.xbus_dma_count
-);
+        print!("IRQ0 clears by bit:");
+        for (b, &c) in sys.bus.clio.irq0_counts.iter().enumerate() {
+            if c > 0 {
+                print!(" b{b}={c}");
+            }
+        }
+        println!();
 
-print!("IRQ0 clears by bit:");
-for (b, &c) in sys.bus.clio.irq0_counts.iter().enumerate() {
-    if c > 0 {
-        print!(" b{b}={c}");
-    }
-}
-println!();
+        println!("--- XBUS commands ({}) ---", sys.bus.xbus.cmd_log.len());
+        for l in &sys.bus.xbus.cmd_log {
+            println!("  {l}");
+        }
 
-println!("--- XBUS commands ({}) ---", sys.bus.xbus.cmd_log.len());
-for l in &sys.bus.xbus.cmd_log {
-    println!("  {l}");
-}
+        println!("CLIO prescale={}", sys.bus.clio.timer_prescale);
+        for (i, t) in sys.bus.clio.timers.iter().enumerate() {
+            if t.count != 0 || t.backup != 0 || t.flags != 0 {
+                println!(
+                    "  T{i:02}: count={:04X} backup={:04X} flags={:X}",
+                    t.count, t.backup, t.flags
+                );
+            }
+        }
 
-println!("CLIO prescale={}", sys.bus.clio.timer_prescale);
-for (i, t) in sys.bus.clio.timers.iter().enumerate() {
-    if t.count != 0 || t.backup != 0 || t.flags != 0 {
-        println!("  T{i:02}: count={:04X} backup={:04X} flags={:X}", t.count, t.backup, t.flags);
-    }
-}
+        let read_cstr = |bus: &ThreeDoBus, mut addr: u32| -> String {
+            let mut s = String::new();
+            if addr == 0 || addr >= 0x0310_0000 {
+                return s;
+            }
+            for _ in 0..32 {
+                let w = bus.read32_peek(addr & !3);
+                let b = w.to_be_bytes()[(addr & 3) as usize];
+                if b == 0 {
+                    break;
+                }
+                s.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' });
+                addr += 1;
+            }
+            s
+        };
 
-println!("CLIO irq_clears={}", sys.bus.clio.irq_clears);
-println!("--- Last {} SWIs ---", sys.swi_log.len());
-for s in &sys.swi_log {
-    println!("  {s}");
-}
+        let kb = 0x0001_CB50u32;
+        for (label, off) in [("Folios", 0x7Cu32), ("Tasks", 0x88u32)] {
+            let list = sys.bus.read32_peek(kb + off);
+            if !(0x0001_0000..0x0020_0000).contains(&list) {
+                continue;
+            }
+            let tail = list + 0x18;
+            let mut node = sys.bus.read32_peek(list + 0x14);
+            let mut items = Vec::new();
+            for _ in 0..32 {
+                if !(0x0001_0000..0x0020_0000).contains(&node) || node == tail {
+                    break;
+                }
+                let name = read_cstr(&sys.bus, sys.bus.read32_peek(node + 0x10));
+                if !name.is_empty() {
+                    items.push(format!("{name}@{node:08X}"));
+                }
+                node = sys.bus.read32_peek(node);
+            }
+            println!("{label}: {}", items.join(", "));
+        }
 
-println!("status_fifo len: {:04X}", sys.bus.xbus.status_fifo.len());
-let read_cstr = |bus: &crate::threedo::threedo_bus::ThreeDoBus, mut addr: u32| -> String {
-    let mut s = String::new();
-    if addr == 0 || addr >= 0x0310_0000 { return s; }
-    for _ in 0..32 {
-        let w = bus.read32_peek(addr & !3);
-        let b = w.to_be_bytes()[(addr & 3) as usize];
-        if b == 0 { break; }
-        s.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' });
-        addr += 1;
-    }
-    s
-};
+        let fs_list = 0x001F_BF00u32 + 0x94; // File folio @ 0x001FBF00
+        let mut node = sys.bus.read32_peek(fs_list + 0x14);
+        print!("Mounted filesystems:");
+        for _ in 0..16 {
+            if !(0x0001_0000..0x0020_0000).contains(&node) {
+                break;
+            }
+            let next = sys.bus.read32_peek(node);
+            if next == 0 {
+                break;
+            }
+            let name = read_cstr(&sys.bus, sys.bus.read32_peek(node + 0x10));
+            if !name.is_empty() {
+                print!(" {name}@{node:08X}");
+            }
+            node = next;
+        }
+        println!();
 
-let kb = 0x0001_CB50u32;
-for (label, off) in [("Folios", 0x7Cu32), ("Tasks", 0x88u32)] {
-    let list = sys.bus.read32_peek(kb + off);
-    let tail = list + 0x18;
-    let mut node = sys.bus.read32_peek(list + 0x14);
-    let mut items = Vec::new();
-    for _ in 0..32 {
-        if node < 0x0001_0000 || node >= 0x0020_0000 || node == tail { break; }
-        let name = read_cstr(&sys.bus, sys.bus.read32_peek(node + 0x10));
-        if !name.is_empty() { items.push(format!("{name}@{node:08X}")); }
-        node = sys.bus.read32_peek(node);
-    }
-    println!("{label}: {}", items.join(", "));
-}
-
-println!("--- code @ 0x001FCD30..0x001FCD45 ---");
-for a in (0x001F_CD30u32..0x001F_CD45).step_by(4) {
-    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-}
-
-println!("--- code @ 0x001FCE00..0x001FCE15 ---");
-for a in (0x001F_CE00u32..0x001F_CE15).step_by(4) {
-    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-}
-
-println!("--- Unique CCBs ({}) ---", sys.bus.cel_log.len());
+        println!("--- Unique CCBs ({}) ---", sys.bus.cel_log.len());
         for (flags, pixc, pre0, pre1) in &sys.bus.cel_log {
             println!("  flags={flags:08X} pixc={pixc:08X} pre0={pre0:08X} pre1={pre1:08X}");
         }
 
-let shell_g = sys.bus.read32_peek(0x0005_04F0);
-let ioreq_item = sys.bus.read32_peek(shell_g + 0xDC);
-println!("shell_g={shell_g:08X} ioreq_item={ioreq_item:08X}");
-
-let nonzero_vram = sys.bus.vram.chunks_exact(4).filter(|c| *c != [0, 0, 0, 0]).count();
-println!("VRAM non-zero words: {nonzero_vram} / {}", sys.bus.vram.len() / 4);
+        let nonzero_vram = sys.bus.vram.chunks_exact(4).filter(|c| *c != [0, 0, 0, 0]).count();
+        println!("VRAM non-zero words: {nonzero_vram} / {}", sys.bus.vram.len() / 4);
 
         println!("Unhandled MMIO ({} unique):", sys.bus.unhandled_mmio.len());
         for (kind, addr) in &sys.bus.unhandled_mmio {
             println!("  {kind} 0x{addr:08X}");
         }
 
-        let rpc = sys.bus.pbus_reader_pc & !3;
-println!("pbus_reader_pc={rpc:08X} pbus_reads_late={}", sys.bus.pbus_reads_late);
-if rpc >= 0x20 {
-    for a in (rpc - 0x20..rpc + 0x40).step_by(4) {
-        println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-    }
-}
-
-println!("--- Control Port handler @ 0x00025CC0..0x00025DF0 ---");
-for a in (0x0002_5CC0u32..0x0002_5DF0).step_by(4) {
-    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-}
-println!("--- 0x0006DCF8..0x0006DD08 ---");
-for a in (0x0006_DCF8u32..0x0006_DD08).step_by(4) {
-    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-}
-
-let bpc = sys.bus.b0_reader_pc & !3;
-println!("b0_reader_pc={bpc:08X}");
-if bpc >= 0x20 {
-    for a in (bpc - 0x20..bpc + 0x40).step_by(4) {
-        println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-    }
-}
-println!("--- spin loop @ 0x0009B800..0x0009B840 ---");
-for a in (0x0009_B800u32..0x0009_B840).step_by(4) {
-    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-}
-
-println!("--- eventbroker parser @ 0x00069990..0x00069AE0 ---");
-for a in (0x0006_9990u32..0x0006_9AE0).step_by(4) {
-    println!("  {a:08X}: {:08X}", sys.bus.read32_peek(a));
-}
         if let Ok(out) = std::env::var("THREEDO_SHOT") {
             let mut ppm = format!("P6\n{FRAME_W} {FRAME_H}\n255\n").into_bytes();
             for px in sys.framebuffer().chunks_exact(4) {

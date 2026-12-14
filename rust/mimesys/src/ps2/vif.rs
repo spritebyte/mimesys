@@ -42,7 +42,7 @@ impl VifCtx<'_> {
         match self.q.as_deref_mut() {
             Some(q) => match q.last_mut() {
                 Some(Cmd::Gs(2, g)) => g.push(v),
-                _ => q.push(Cmd::Gs(2, vec![v])),
+                _ => { let mut g = super::pool::qs(); g.push(v); q.push(Cmd::Gs(2, g)) }
             },
             None => self.gs.push(v),
         }
@@ -54,7 +54,9 @@ impl VifCtx<'_> {
         if let Some(Cmd::Code { addr: a, words }) = q.last_mut() {
             if *a + 4 * words.len() as u32 == addr { words.extend_from_slice(w); return; }
         }
-        q.push(Cmd::Code { addr, words: w.to_vec() });
+        let mut words = super::pool::u32s();
+        words.extend_from_slice(w);
+        q.push(Cmd::Code { addr, words });
     }
 }
 
@@ -567,7 +569,7 @@ impl Vif {
         if let Some(q) = cx.q.as_deref_mut() {
             q.push(Cmd::Unpack(Unpack {
                 code: self.code, addr: self.addr, cl: self.cl, wl: self.wl, mode: self.mode, mask: self.mask, col: self.col,
-                buf: std::mem::take(&mut self.buf),
+                buf: std::mem::replace(&mut self.buf, super::pool::u32s()),
             }));
             return;
         }
@@ -587,7 +589,7 @@ impl Vif {
         self.mode = u.mode;
         self.mask = u.mask;
         self.col = u.col;
-        self.buf = u.buf;
+        super::pool::give_u32s(std::mem::replace(&mut self.buf, u.buf));
         self.unpack_now(cx);
     }
 

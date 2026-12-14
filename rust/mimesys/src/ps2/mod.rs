@@ -27,6 +27,7 @@ pub mod mtvu;
 pub mod vu;
 pub mod deint;
 pub mod cheats;
+pub mod pool;
 mod vu_simd;
 mod vu_jit;
 #[cfg(test)]
@@ -47,7 +48,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0464";
+const PATCH: &str = "0475";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -111,10 +112,10 @@ pub struct Ps2System {
     /// VIF, VU1, SPU2...), and the frame total; ns at the last report
     host_ns: [u64; 4],
     host_last: [u64; 5],
-    /// PS2_TICK_PROFILE=1: host time in `tick` by part (timers, DMAC + VIF less VU,
-    /// GIF→GS, SPU2, IOP DMA / CDVD / SIO2, IPU + rest) and at the last report
-    tick_ns: [u64; 6],
-    tick_last: [u64; 6],
+    /// PS2_TICK_PROFILE=1: host time in `tick` by part (`TICK_PARTS`; host clock ticks)
+    /// and at the last report; [TICK_N] counts ticks
+    tick_ns: [u64; TICK_N + 1],
+    tick_last: [u64; TICK_N + 1],
     gs_flushes_last: u64,
     gs_busy_last: u64,
     /// GS thread waits at the last report (`Gs::thread_wait`)
@@ -213,10 +214,16 @@ pub(crate) mod hclock {
     }
 }
 
-fn tick_profile() -> bool {
+/// PS2_TICK_PROFILE=1: time `tick`'s parts on the host clock (report line `tick parts`);
+/// `=sync` also keeps VU1 on the emulation thread (as before 0473, when any value did)
+pub(crate) fn tick_profile() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PS2_TICK_PROFILE").is_ok_and(|v| v != "0"))
 }
+
+const TICK_N: usize = 11;
+const TICK_PARTS: [&str; TICK_N] = ["timers", "DMAC", "IPU", "VIF feed (less VU)", "VIF1 waits", "VU1 thread's GS data", "PATH3 -> GS",
+    "SPU2", "IOP DMA / SPU2 DMA", "CDVD / SIO2 / SIF0", "irqs"];
 
 fn int0_delay() -> u64 { int0_mode().0 }
 
@@ -271,7 +278,7 @@ impl Ps2System {
             skipped_iop: 0,
             host_ns: [0; 4],
             host_last: [0; 5],
-            tick_ns: [0; 6], tick_last: [0; 6],
+            tick_ns: [0; TICK_N + 1], tick_last: [0; TICK_N + 1],
             gs_flushes_last: 0,
             gs_busy_last: 0,
             gs_thr_last: (0, 0),
@@ -305,6 +312,9 @@ impl Ps2System {
             jit_on: std::env::var_os("PS2_NOJIT").is_none() && !crate::common::cpu::r5900::watching(),
         };
         s.reset_cpus();
+        // EE blocks translated on their own thread (0471; `PS2_EE_JIT_BG=0`: here). Tests
+        // keep translating here, so they run the same every time
+        if s.jit_on && !cfg!(test) { s.jit.use_background(); }
         // a disc image: the frontend sends its path
         if rom.starts_with(crate::segacd::PATH_MAGIC) {
             let path = crate::segacd::disc_path(rom).ok_or("not a disc image path")?;
@@ -459,13 +469,14 @@ impl Ps2System {
     /// Timers and DMA after `ee` EE cycles, `iop` IOP cycles and `hblank` HBLANKs
     fn tick(&mut self, ee: u32, iop: u32, hblank: u32) {
         let prof = tick_profile();
-        let mut t = prof.then(std::time::Instant::now);
-        let vu0 = if prof { self.hw.vu1.host_ns + self.hw.vu0.host_ns } else { 0 };
+        let mut t = if prof { hclock::ticks() } else { 0 };
+        let vu0 = if prof { self.hw.vu1.host_ticks + self.hw.vu0.host_ticks } else { 0 };
         let tick_ns = &mut self.tick_ns;
-        let mut lap = |k: usize, sub: u64| if let Some(t0) = t.as_mut() {
-            let n = std::time::Instant::now();
-            tick_ns[k] += ((n - *t0).as_nanos() as u64).saturating_sub(sub);
-            *t0 = n;
+        if prof { tick_ns[TICK_N] += 1; }
+        let mut lap = |k: usize, sub: u64| if prof {
+            let n = hclock::ticks();
+            tick_ns[k] += n.wrapping_sub(t).saturating_sub(sub);
+            t = n;
         };
         let h = &mut self.hw;
         for n in 0..4 {
@@ -500,6 +511,7 @@ impl Ps2System {
             h.gs.flush();
             h.dmac.vif1_from_gs(&mut h.ram, &mut self.ee.scratch, &mut h.gs.readback);
         }
+        lap(1, 0);
         // the IPU: input from IPU_TO, a command's work, output to IPU_FROM
         if h.ipu.busy || !h.ipu.fifo_out.is_empty() || h.dmac.ch[dmac::IPU_TO].chcr & 0x100 != 0 {
             if h.ipu.step(&mut h.dmac, &mut h.ram, &mut self.ee.scratch) {
@@ -507,27 +519,36 @@ impl Ps2System {
                 if crate::common::cpu::r5900::tl_on() { crate::common::cpu::r5900::tl(&format!("IPU done: {}", h.ipu.tl_state())); }
             }
         }
+        lap(2, 0);
         // VIF1: its DIRECT quadwords join the GIF's (PATH2 before PATH3)
+        // (the buffers go back emptied with their room: taken and left empty, they grew from
+        // nothing again every tick)
         if !h.dmac.vif0_out.is_empty() {
-            let words = std::mem::take(&mut h.dmac.vif0_out);
+            let mut words = std::mem::take(&mut h.dmac.vif0_out);
             h.vif_feed(false, &words);
+            words.clear();
+            if h.dmac.vif0_out.is_empty() { h.dmac.vif0_out = words; }
         }
         if !h.dmac.vif1_out.is_empty() {
-            let words = std::mem::take(&mut h.dmac.vif1_out);
+            let mut words = std::mem::take(&mut h.dmac.vif1_out);
             if crate::common::cpu::r5900::src_track() {
                 h.vif1.dbg_srcq.extend(std::mem::take(&mut h.dmac.vif1_src));
             }
             h.vif_feed(true, &words);
+            words.clear();
+            if h.dmac.vif1_out.is_empty() { h.dmac.vif1_out = words; }
         }
+        let vu = if prof { h.vu1.host_ticks + h.vu0.host_ticks - vu0 } else { 0 };
+        lap(3, vu);
         h.vif1_later_tick(ee);
         h.vif1_busy_tick(ee);
-        let vu = if prof { h.vu1.host_ns + h.vu0.host_ns - vu0 } else { 0 };
-        lap(1, vu);
+        lap(4, 0);
         // GIF PATH3: what the GIF channel moved goes to the GS (busy for ~2 cycles a qword)
         h.gif_busy = h.gif_busy.saturating_sub(ee);
         if h.gs.finish_tick(ee) { h.update_gs_irq(); }
         // (VU1 on its own thread: what it has ready goes to the GS; PATH3 waits behind the rest)
         h.vu1_drain();
+        lap(5, 0);
         if !h.dmac.gif_out.is_empty() && h.mt.as_deref().is_some_and(|m| !m.idle) {
             let q = std::mem::take(&mut h.dmac.gif_out);
             h.gif_busy = h.gif_busy.max(16 + 2 * q.len() as u32);
@@ -540,7 +561,12 @@ impl Ps2System {
             gs::set_feed_path(3);
             h.gs.set_path(3);
             let src = std::mem::take(&mut h.dmac.gif_src);
-            if src.is_empty() { h.gs.feed_all(&q); } else {
+            if src.is_empty() {
+                h.gs.feed_all(&q);
+                let mut q = q;
+                q.clear();
+                if h.dmac.gif_out.is_empty() { h.dmac.gif_out = q; }
+            } else {
                 for (i, v) in q.into_iter().enumerate() {
                     gs::set_feed_src(src.get(i).copied().unwrap_or(u32::MAX));
                     h.gs.feed(v);
@@ -551,13 +577,14 @@ impl Ps2System {
         }
         // VIF1 at a FLUSHA goes on now PATH3's data is in
         h.vif1_flusha_check();
-        lap(2, 0);
+        lap(6, 0);
         // the SPU2: voices and auto-DMA input play; auto-DMA transfers end at the audio's pace
         h.spu2.tick(iop);
         if std::mem::take(&mut h.spu2.irq) { h.i_stat |= hw::IOP_SPU2; }
-        lap(3, 0);
+        lap(7, 0);
         h.iop_dma.tick_spu(iop);
         if h.iop_dma.step(&mut h.iop_ram, &mut h.sif, &mut h.sio2, &mut h.spu2) { h.i_stat |= hw::IOP_DMA; }
+        lap(8, 0);
         // the CDVD drive: seeks, and sectors into DMA channel 3
         h.cdvd.tick(iop, &mut h.iop_dma, &mut h.iop_ram, &mut h.i_stat);
         if h.iop_dma.irq_rise() { h.i_stat |= hw::IOP_DMA; }
@@ -568,9 +595,9 @@ impl Ps2System {
         }
         // a SIF0 transfer may have new data for the EE
         if h.dmac.ch[dmac::SIF0].chcr & 0x100 != 0 { h.dmac.step_sif0(&mut h.ram, &mut self.ee.scratch, &mut h.sif); }
-        lap(4, 0);
+        lap(9, 0);
         self.update_irqs();
-        if let Some(t0) = t { self.tick_ns[5] += t0.elapsed().as_nanos() as u64; }
+        if prof { self.tick_ns[10] += hclock::ticks().wrapping_sub(t); }
     }
 
     fn update_irqs(&mut self) {
@@ -648,8 +675,8 @@ impl Ps2System {
             self.gs_busy_last = self.hw.gs.draw_busy_ns;
             // (EE / IOP / tick in host clock ticks)
             let tk = hclock::ns_per_tick();
-            let ms = |k: usize, now: u64| (now - self.host_last[k]) as f64 * if k < 3 { tk } else { 1.0 } / frames / 1e6;
-            let vu = self.hw.vu1.host_ns + self.hw.vu0.host_ns;
+            let ms = |k: usize, now: u64| (now - self.host_last[k]) as f64 * if k != 3 { tk } else { 1.0 } / frames / 1e6;
+            let vu = self.hw.vu1.host_ticks + self.hw.vu0.host_ticks;
             let ipu = ipu::IPU_NS.load(std::sync::atomic::Ordering::Relaxed);
             crate::dlog!("PS2:   host time a frame: total {:.1} ms = EE {:.1} + IOP {:.1} + DMA/VIF/VU/GS/SPU2 {:.1} (VU {:.1}, IPU decoding {:.1}, waiting for GS drawing {:.1}) + other {:.1} (display)",
                 ms(3, self.host_ns[3]), ms(0, self.host_ns[0]), ms(1, self.host_ns[1]), ms(2, self.host_ns[2]), ms(4, vu),
@@ -660,14 +687,17 @@ impl Ps2System {
         if tick_profile() {
             if let Some((_, f0, ..)) = self.last_report {
                 let frames = (cur.0 - f0).max(1) as f64;
-                let d: Vec<f64> = (0..6).map(|k| (self.tick_ns[k] - self.tick_last[k]) as f64 / frames / 1e6).collect();
-                crate::dlog!("PS2:   tick parts a frame: timers {:.1} + DMAC/VIF (less VU) {:.1} + GIF->GS {:.1} + SPU2 {:.1} + IOP DMA/CDVD/SIO2 {:.1} + irqs {:.1} ms",
-                    d[0], d[1], d[2], d[3], d[4], d[5]);
+                let tk = hclock::ns_per_tick();
+                let d: Vec<f64> = (0..TICK_N).map(|k| (self.tick_ns[k] - self.tick_last[k]) as f64 * tk / frames / 1e6).collect();
+                let n = (self.tick_ns[TICK_N] - self.tick_last[TICK_N]) as f64 / frames;
+                let parts: Vec<String> = (0..TICK_N).map(|k| format!("{} {:.2}", TICK_PARTS[k], d[k])).collect();
+                crate::dlog!("PS2:   tick parts a frame ({:.0} ticks a frame, {:.2} ms total, {:.0} ns a tick): {} ms",
+                    n, d.iter().sum::<f64>(), d.iter().sum::<f64>() * 1e6 / n.max(1.0), parts.join(", "));
             }
             self.tick_last = self.tick_ns;
         }
         self.last_report = Some((now, cur.0, cur.1, cur.2, cur.3, cur.4, cur.5, cur.6, cur.7));
-        self.host_last = [self.host_ns[0], self.host_ns[1], self.host_ns[2], self.host_ns[3], self.hw.vu1.host_ns + self.hw.vu0.host_ns];
+        self.host_last = [self.host_ns[0], self.host_ns[1], self.host_ns[2], self.host_ns[3], self.hw.vu1.host_ticks + self.hw.vu0.host_ticks];
         let (e, i, h) = (&self.ee, &self.iop, &self.hw);
         if let Some(p) = self.iop_prof.as_mut() {
             let total: u64 = p.values().sum();
@@ -851,8 +881,10 @@ impl Ps2System {
             let tm: Vec<String> = self.hw.timers.iter().map(|t| format!("mode {:X} count {:X} comp {:X}", t.mode, t.count, t.comp)).collect();
             crate::dlog!("PS2:   EE timers: {}", tm.join(" | "));
         }
-        crate::dlog!("PS2:   EE JIT: {} | {} blocks, {} translated, {} retranslated (code changed), {} runs ({} through links{})",
-            if self.jit_on { "on" } else { "off" }, self.jit.len(), self.jit.translated, self.jit.stale, self.jit.runs,
+        crate::dlog!("PS2:   EE JIT: {} | {} blocks, {} translated ({}), {} retranslated (code changed), {} runs ({} through links{})",
+            if self.jit_on { "on" } else { "off" }, self.jit.len(), self.jit.translated,
+            if self.jit.background() { format!("in the background, {} waiting", self.jit.pending()) } else { "here".into() },
+            self.jit.stale, self.jit.runs,
             self.jit.linked, if crate::common::cpu::r5900::jit::linking() { "" } else { ", linking off" });
         {
             let e = self.jit.exits;

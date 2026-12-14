@@ -15,7 +15,6 @@ pub fn is_bios(data: &[u8], file: &str) -> bool {
 pub fn open_disc(data: &[u8]) -> Result<String, String> {
     let path = crate::segacd::disc_path(data).ok_or("not a disc path")?;
     let mut disc = crate::common::disc::Disc::open(&path)?;
-//    let mut sec0 = [0u8; 2048];
     let sec0 = disc.read_data(0).ok_or("can't read sector 0")?;
 
     let is_opera = sec0[0] == 0x01

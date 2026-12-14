@@ -275,6 +275,18 @@ fn cycle_mem() -> bool {
     *V.get_or_init(|| std::env::var("VU_JIT_CYCLE_MEM").is_ok_and(|v| v != "0"))
 }
 
+/// ILWR / ISWR / MFP translated inline (Jak's hottest handler calls: ILWR about half);
+/// `VU_JIT_LOWER_MORE=0`: through the lower handler as before 0472
+fn lower_more_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VU_JIT_LOWER_MORE").map_or(true, |v| v != "0"))
+}
+
+fn qp_inline_on() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("VU_JIT_QP_INLINE").map_or(true, |v| v != "0"))
+}
+
 fn kick_every() -> bool {
     static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *V.get_or_init(|| std::env::var("VU_JIT_KICK_EVERY").is_ok_and(|v| v != "0"))
@@ -1768,7 +1780,74 @@ impl Em<'_, '_> {
         let qp = self.ld(types::I64, o.qp_due);
         let cyc = self.cyc();
         let d = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cyc, qp);
-        self.if_then(d, |e| { e.call(h_land as *const () as usize, &[], false); });
+        self.if_then(d, |e| e.land_qp_now());
+    }
+
+    /// Q / P are due (`qp_due` passed): land them as `land_q` / `land_p` inline (the Option
+    /// layouts known: `pend_layouts`), else through h_land. (The flags touch status bits
+    /// 0-3 and 6-9, Q bits 4-5 and 10-11: landing Q before the flags gives the same.)
+    /// `VU_JIT_QP_INLINE=0`: h_land as before 0472
+    fn land_qp_now(&mut self) {
+        let lay = if qp_inline_on() { super::vu::pend_layouts() } else { None };
+        let Some(((qtag, qf), (ptag, pf))) = lay else {
+            self.call(h_land as *const () as usize, &[], false);
+            return;
+        };
+        let o = self.o;
+        let cyc = self.cyc();
+        let some = |e: &mut Self, base: usize, tag: &[(usize, u64, u64, u64, u64)]| -> Value {
+            let mut s = e.b.ins().iconst(types::I8, 1);
+            for &(off, _, mask, some, _) in tag {
+                if mask == 0 { continue; }
+                let w = e.ld(types::I64, base + off);
+                let w = e.b.ins().band_imm_u(w, mask as i64);
+                let x = e.b.ins().icmp_imm_s(IntCC::Equal, w, some as i64);
+                s = e.b.ins().band(s, x);
+            }
+            s
+        };
+        let none = |e: &mut Self, base: usize, tag: &[(usize, u64, u64, u64, u64)]| {
+            for &(off, _, mask, _, none) in tag {
+                if mask == 0 { continue; }
+                let t = e.b.ins().iconst(types::I64, none as i64);
+                e.st(t, base + off);
+            }
+        };
+        let never = self.b.ins().iconst(types::I64, -1);
+        // Q
+        let q_some = some(self, o.q_pend, &qtag);
+        let q_at = self.ld(types::I64, o.q_pend + qf[0]);
+        let q_due = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, q_at, cyc);
+        let q_due = self.b.ins().band(q_some, q_due);
+        self.if_then(q_due, |e| {
+            let v = e.ld(types::I32, o.q_pend + qf[1]);
+            let st = e.ld(types::I32, o.q_pend + qf[2]);
+            e.st(v, o.q);
+            let s0 = e.ld(types::I32, o.status);
+            let s1 = e.b.ins().band_imm_u(s0, !(super::vu::ST_I | super::vu::ST_D) as i64);
+            let s1 = e.b.ins().bor(s1, st);
+            let s6 = e.b.ins().ishl_imm_u(st, 6);
+            let s1 = e.b.ins().bor(s1, s6);
+            e.st(s1, o.status);
+            none(e, o.q_pend, &qtag);
+        });
+        let q_left = self.b.ins().band_not(q_some, q_due);
+        let q_next = self.b.ins().select(q_left, q_at, never);
+        // P
+        let p_some = some(self, o.p_pend, &ptag);
+        let p_at = self.ld(types::I64, o.p_pend + pf[0]);
+        let p_due = self.b.ins().icmp(IntCC::UnsignedLessThanOrEqual, p_at, cyc);
+        let p_due = self.b.ins().band(p_some, p_due);
+        self.if_then(p_due, |e| {
+            let v = e.ld(types::I32, o.p_pend + pf[1]);
+            e.st(v, o.p);
+            none(e, o.p_pend, &ptag);
+        });
+        let p_left = self.b.ins().band_not(p_some, p_due);
+        let p_next = self.b.ins().select(p_left, p_at, never);
+        let lt = self.b.ins().icmp(IntCC::UnsignedLessThan, q_next, p_next);
+        let due = self.b.ins().select(lt, q_next, p_next);
+        self.st(due, o.qp_due);
     }
 
     /// Land Q / P when due (with the flags due first)
@@ -1778,7 +1857,7 @@ impl Em<'_, '_> {
         let qp = self.ld(types::I64, o.qp_due);
         let cyc = self.cyc();
         let d = self.b.ins().icmp(IntCC::UnsignedGreaterThanOrEqual, cyc, qp);
-        self.if_then(d, |e| { e.call(h_land as *const () as usize, &[], false); });
+        self.if_then(d, |e| e.land_qp_now());
     }
 
     /// Land the MAC / status / CLIP results due (as `land_flags`). Translated code does
@@ -2118,7 +2197,8 @@ impl Em<'_, '_> {
             0x10 | 0x12 | 0x13 | 0x14 | 0x16 | 0x17 | 0x18 | 0x1A | 0x1B | 0x1C => true,
             0x40 => matches!(sf, 0x30 | 0x31 | 0x32 | 0x34 | 0x35)
                 || (sf & 0x3C == 0x3C && matches!(sn, 0x30 | 0x31 | 0x34 | 0x35 | 0x36 | 0x37 | 0x3C | 0x3D))
-                || (sf & 0x3C == 0x3C && qop_on() && matches!(sn, 0x38..=0x3A)),
+                || (sf & 0x3C == 0x3C && qop_on() && matches!(sn, 0x38..=0x3A))
+                || (sf & 0x3C == 0x3C && lower_more_on() && matches!(sn, 0x3E | 0x3F | 0x64)),
             _ => false,
         };
         if !ok { return false; }
@@ -2309,6 +2389,32 @@ impl Em<'_, '_> {
                     0x3C => {
                         let v = self.ld(types::I32, o.vf + fs * 16 + fsf * 4);
                         self.set_vi(it, v);
+                    }
+                    0x3E => {
+                        // ILWR: as ILW, the address is vi[is]
+                        let q = self.vi(is);
+                        let v = if self.vu0 {
+                            let x = self.dload(q);
+                            self.b.ins().extractlane(x, first as u8)
+                        } else {
+                            let p = self.daddr(q);
+                            self.b.ins().load(types::I32, vfl(), p, (first * 4) as i32)
+                        };
+                        self.set_vi(it, v);
+                    }
+                    0x3F => {
+                        // ISWR: as ISW
+                        let q = self.vi(is);
+                        let v = self.vi(it);
+                        let v = self.b.ins().splat(types::I32X4, v);
+                        self.dstore(q, dest, v);
+                    }
+                    0x64 => {
+                        // MFP: P (landed if due) to every dest field
+                        self.land_qp();
+                        let v = self.ld(types::I32, o.p);
+                        let v = self.b.ins().splat(types::I32X4, v);
+                        self.write_vf(ft, dest, v);
                     }
                     0x38..=0x3A => {
                         // DIV / SQRT / RSQRT: inline when nothing is pending (`qop_fast`),
@@ -2584,8 +2690,10 @@ mod tests {
         let dest = r.below(16);
         let (ft, fs) = (r.below(32), r.below(32));
         let sp = |n: u32| 0x40 << 25 | dest << 21 | ft << 16 | fs << 11 | (n >> 2) << 6 | 0x3C | (n & 3);
-        match r.below(19) {
+        match r.below(21) {
             0 => 0x8000_033C,
+            19 => sp([0x70, 0x72, 0x76, 0x78, 0x79, 0x7A, 0x7C][r.below(7) as usize]),          // EFU ops (P)
+            20 => sp(0x64),                                                                    // MFP
             18 => match r.below(5) {                                                           // FCEQ / FCSET / FCAND / FCOR / FCGET
                 4 => 0x1C << 25 | (ft & 15) << 16,
                 k => (0x10 + k) << 25 | r.below(0x100_0000),
@@ -2597,7 +2705,8 @@ mod tests {
             11 => 0x40 << 25 | r.below(16) << 16 | r.below(16) << 11 | r.below(16) << 6 | [0x30, 0x31, 0x34, 0x35, 0x32][r.below(5) as usize],
             12 => dest << 21 | ft << 16 | (fs & 15) << 11 | r.below(0x800),                 // LQ
             13 => 1 << 25 | dest << 21 | (ft & 15) << 16 | fs << 11 | r.below(0x800),       // SQ
-            14 => [4u32, 5][r.below(2) as usize] << 25 | dest << 21 | (ft & 15) << 16 | (fs & 15) << 11 | r.below(0x800), // ILW / ISW
+            14 => if r.below(3) == 0 { sp([0x3E, 0x3F][r.below(2) as usize]) & !(0x10 << 16 | 0x10 << 11) }   // ILWR / ISWR
+                  else { [4u32, 5][r.below(2) as usize] << 25 | dest << 21 | (ft & 15) << 16 | (fs & 15) << 11 | r.below(0x800) }, // ILW / ISW
             _ => [8u32, 9][r.below(2) as usize] << 25 | r.below(16) << 21 | (ft & 15) << 16 | (fs & 15) << 11 | r.below(0x800), // IADDIU / ISUBIU
         }
     }
@@ -2605,7 +2714,7 @@ mod tests {
     fn same(a: &Vu, b: &Vu) -> bool {
         let fq = |v: &Vu| (0..v.flags.len).map(|k| { let f = v.flags.q[(v.flags.head + k) as usize & 15]; (f.at, f.mac, f.stat, f.clip, f.is_clip) }).collect::<Vec<_>>();
         a.vf == b.vf && a.vi == b.vi && a.acc == b.acc && a.q == b.q && a.i == b.i && a.mac == b.mac && a.status == b.status
-            && a.clip == b.clip && a.cycle == b.cycle && a.pc == b.pc && fq(a) == fq(b)
+            && a.clip == b.clip && a.p == b.p && a.cycle == b.cycle && a.pc == b.pc && fq(a) == fq(b)
     }
 
     /// Q / P pending states can be read and written by translated code (`qop_fast`)

@@ -2076,7 +2076,7 @@ fn vif1_frame_replay() {
         let mut gs = Vec::new();
         let t0 = std::time::Instant::now();
         let c0 = vu.total_cycles;
-        let h0 = vu.host_ns;
+        let h0 = vu.host_ticks;
         let mut out: Vec<u8> = Vec::new();
         let findq0: Option<usize> = std::env::var("VIF_FINDQ").ok().and_then(|v| v.parse().ok());
         let progs = std::env::var_os("VIF_PROGS").is_some();
@@ -2159,7 +2159,7 @@ fn vif1_frame_replay() {
         let cns = vu.jit.0.as_ref().map_or(0, |j| j.compile_ns) as f64;
         println!("time {:.1} ms, VU1 {} cycles ({:.2} ns a cycle, VIF included); JIT translating {:.1} ms, without it {:.1} ms",
             ns / 1e6, vu.total_cycles - c0, ns / (vu.total_cycles - c0).max(1) as f64, cns / 1e6, (ns - cns) / 1e6);
-        println!("VU host time {:.1} ms (translating included)", (vu.host_ns - h0) as f64 / 1e6);
+        println!("VU host time {:.1} ms (translating included)", (vu.host_ticks - h0) as f64 * super::hclock::ns_per_tick() / 1e6);
         println!("VU cycles translated {} / interpreted {}", vu.jit_cycles, vu.interp_cycles);
     if let Some(j) = vu.jit.0.as_ref() { println!("hot blocks (pc, pairs, runs): {:X?}", j.hot(8)); }
     if let Some(j) = vu.jit.0.as_ref() { println!("JIT: {} translated ({} stale), {} runs, status flag unread: {}", j.translated, j.stale, j.runs, j.status_skipped()); }
@@ -2530,7 +2530,8 @@ fn vu0_macro_short_path_matches() {
             let (dest, ft, fs, fd) = (rnd() % 16, rnd() % 32, rnd() % 32, rnd() % 32);
             let f = match rnd() % 4 { 0 => 0x3C | rnd() % 4 | (rnd() % 0x10) << 6, _ => rnd() % 0x30 };
             let op = 0x4A00_0000 | dest << 21 | ft << 16 | fs << 11 | fd << 6 | f;
-            a.macro_op_with(op, &mut da, true);
+            // (the direct FMAC path where it applies, 0467)
+            if !a.macro_fmac(op) { a.macro_op_with(op, &mut da, true); }
             b.macro_op_with(op, &mut db, false);
         }
         assert!(a.vf == b.vf && a.acc == b.acc && a.mac == b.mac && a.status == b.status && a.clip == b.clip && a.q == b.q,
@@ -2550,4 +2551,371 @@ fn mark_sets_vif1_stat_mrk() {
     assert_eq!(h.ee_io_read(0x1000_3C30), 5);
     h.ee_io_write(0x1000_3C30, 0, !0);
     assert_eq!(h.ee_io_read(0x1000_3C00) >> 6 & 1, 0, "writing MARK clears MRK");
+}
+
+/// VU0 FMAC macro ops inline in the EE JIT (0468) end with the same VU0 registers and
+/// flags as the interpreter's path, over random ops, sources, dest masks and float classes
+#[test]
+fn ee_jit_vu0_fmac_matches_the_interpreter() {
+    use crate::common::cpu::r5900::jit::Jit;
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut rnd = move || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u32 };
+    let fl = |v: u32| -> u32 {
+        match v % 8 {
+            0 => 0, 1 => v & 0x8000_0000, 2 => v | 0x7F80_0000, 3 => v & 0x807F_FFFF,
+            _ => (v & 0x807F_FFFF) | (100 + v % 56) << 23,
+        }
+    };
+    for round in 0..300 {
+        let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+        for r in 1..32 { for f in 0..4 { h.vu0.vf[r][f] = fl(rnd()); } }
+        for f in 0..4 { h.vu0.acc[f] = fl(rnd()); }
+        h.vu0.i = fl(rnd());
+        h.vu0.q = fl(rnd());
+        // 24 COP2 FMAC ops (any kind / source / dest / ACC form), then J to the end
+        let mut code = Vec::new();
+        for _ in 0..24 {
+            let (dest, ft, fs, fd) = (rnd() % 16, rnd() % 32, rnd() % 32, rnd() % 32);
+            let f = match rnd() % 4 { 0 => 0x3C | rnd() % 4 | (rnd() % 0x0C) << 6, _ => rnd() % 0x30 };
+            code.push(0x4A00_0000 | dest << 21 | ft << 16 | fs << 11 | fd << 6 | f);
+        }
+        let end = 0x10_0000 + 4 * code.len() as u32;
+        code.push(0x0800_0000 | end >> 2);   // J end (spins there)
+        code.push(0);
+        for (k, w) in code.iter().enumerate() { h.ram[0x10_0000 + 4 * k..0x10_0004 + 4 * k].copy_from_slice(&w.to_le_bytes()); }
+        let mut h2 = Hw::new(vec![0; hw::BIOS_SIZE]);
+        h2.ram.copy_from_slice(&h.ram);
+        h2.vu0 = h.vu0.clone();
+        let mut a = R5900::new();
+        a.cop0[12] |= 1 << 30 | 1 << 29;
+        a.jump(0x8010_0000);
+        let mut b = a.clone();
+        let mut k = 0;
+        while a.pc & 0x1FFF_FFFF != end && k < 1000 { a.step(&mut hw::EeView(&mut h)); k += 1; }
+        let mut jit = Jit::new();
+        jit.hot = 1;
+        let mut k = 0;
+        while b.pc & 0x1FFF_FFFF != end && k < 1000 { b.run_jit(&mut hw::EeView(&mut h2), &mut jit, 64); k += 1; }
+        assert_eq!(b.pc & 0x1FFF_FFFF, end, "round {round}: the JIT didn't finish");
+        let (u, v) = (&h.vu0, &h2.vu0);
+        assert!(u.vf == v.vf && u.acc == v.acc && u.mac == v.mac && u.status == v.status, "round {round}: VU0 differs");
+    }
+}
+
+/// VIF1 DMA in bulk runs (0470) hands the VIF exactly the tags' VIF codes and the data, in
+/// order, also when the bus credit splits runs mid-tag
+#[test]
+fn vif1_bulk_dma_keeps_the_order() {
+    if super::dmac::vif1_rate() != 2 { return; }
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let mut spr = vec![0u8; 0x4000];
+    let w = |h: &mut Hw, a: usize, v: u128| h.ram[a..a + 16].copy_from_slice(&v.to_le_bytes());
+    // CNT 5 qw at 0x2010.. (tag codes 0xA1, 0xA2), then REF 7 qw from 0x8000 (codes B1 B2), then END 3 qw (C1 C2)
+    w(&mut h, 0x2000, 5 | 1 << 28 | (0xA1u128 << 64) | (0xA2u128 << 96));
+    for k in 0..5 { w(&mut h, 0x2010 + 16 * k, (0x1000 + k as u128) * 0x0001_0001_0001_0001); }
+    w(&mut h, 0x2060, 7 | 3 << 28 | (0x8000u128 << 32) | (0xB1u128 << 64) | (0xB2u128 << 96));
+    for k in 0..7 { w(&mut h, 0x8000 + 16 * k, (0x2000 + k as u128) * 0x0001_0001_0001_0001); }
+    w(&mut h, 0x2070, 3 | 7 << 28 | (0xC1u128 << 64) | (0xC2u128 << 96));
+    for k in 0..3 { w(&mut h, 0x2080 + 16 * k, (0x3000 + k as u128) * 0x0001_0001_0001_0001); }
+    h.ee_io_write(0x1000_E000, 1, !0);
+    h.ee_io_write(0x1000_9030, 0x2000, !0);
+    h.ee_io_write(0x1000_9020, 0, !0);
+    h.ee_io_write(0x1000_9000, 0x145, !0);
+    let mut got = Vec::new();
+    for _ in 0..40 {
+        h.dmac.vif1_credit_tick(7);        // 3 quadwords a tick
+        h.dmac.step(&mut h.ram, &mut spr, &mut h.sif);
+        got.extend(std::mem::take(&mut h.dmac.vif1_out));
+    }
+    let q4 = |v: u128| [v as u32, (v >> 32) as u32, (v >> 64) as u32, (v >> 96) as u32];
+    let mut want = vec![0xA1, 0xA2];
+    for k in 0..5 { want.extend(q4((0x1000 + k as u128) * 0x0001_0001_0001_0001)); }
+    want.extend([0xB1, 0xB2]);
+    for k in 0..7 { want.extend(q4((0x2000 + k as u128) * 0x0001_0001_0001_0001)); }
+    want.extend([0xC1, 0xC2]);
+    for k in 0..3 { want.extend(q4((0x3000 + k as u128) * 0x0001_0001_0001_0001)); }
+    assert_eq!(got, want);
+}
+
+/// Bench: the emulation thread's per-slice work (`Ps2System::tick`) on a recorded VIF1
+/// stream sent by VIF1 DMA (REF tags of 8-40 qw from RAM), VU1 on its own thread, the GS
+/// on its own: `PS2_VIF_FRAME=.../vif1_frame.bin` (TICK_EE = EE cycles a tick, default
+/// 256). Prints host time in `tick` and, with PS2_TICK_PROFILE=1, its parts
+#[test]
+#[ignore]
+fn tick_bench() {
+    use super::hw::VifEvent;
+    let path = std::env::var("PS2_VIF_FRAME").expect("PS2_VIF_FRAME");
+    let file = std::fs::read(path).unwrap();
+    assert_eq!(&file[..4], b"VIF1");
+    let n = u64::from_le_bytes(file[4..12].try_into().unwrap()) as usize;
+    let cfg = bincode::config::standard().with_fixed_int_encoding();
+    let ((vif, vu, code, data), _): ((super::vif::Vif, super::vu::Vu, Vec<u8>, Vec<u8>), usize) =
+        bincode::serde::decode_from_slice(&file[12..12 + n], cfg).unwrap();
+    let (ev, _): (Vec<VifEvent>, usize) = bincode::serde::decode_from_slice(&file[12 + n..], cfg).unwrap();
+    let mut words: Vec<u32> = Vec::new();
+    for e in ev { if let VifEvent::Feed(w, ..) = e { words.extend(w); } }
+    while words.len() % 4 != 0 { words.push(0); }
+    let qws = words.len() / 4;
+    let bios = vec![0u8; super::BIOS_SIZE];
+    let mut s = Ps2System::from_rom(&bios, "scph_bench.bin", &[]).unwrap();
+    s.hw.vif1 = vif;
+    s.hw.vu1 = vu;
+    s.hw.vu1_code = code;
+    s.hw.vu1_data = data;
+    s.hw.gs.use_thread(true);
+    // the stream at 16 MB, a REF chain to it at 8 MB
+    let base = 0x0100_0000usize;
+    for (k, w) in words.iter().enumerate() { s.hw.ram[base + 4 * k..base + 4 * k + 4].copy_from_slice(&w.to_le_bytes()); }
+    let mut tag = 0x0080_0000usize;
+    let (mut q, mut k) = (0usize, 0usize);
+    while q < qws {
+        let len = (8 + (k * 7) % 33).min(qws - q);
+        let t = len as u128 | 3 << 28 | ((base + 16 * q) as u128) << 32;
+        s.hw.ram[tag..tag + 16].copy_from_slice(&t.to_le_bytes());
+        tag += 16;
+        q += len;
+        k += 1;
+    }
+    s.hw.ram[tag..tag + 16].copy_from_slice(&(7u128 << 28).to_le_bytes());
+    s.hw.ee_io_write(0x1000_3C20, 1, !0);            // VIF1_ERR: MII (no I-bit stalls)
+    s.hw.ee_io_write(0x1000_E000, 1, !0);
+    s.hw.ee_io_write(0x1000_9030, 0x0080_0000, !0);
+    s.hw.ee_io_write(0x1000_9020, 0, !0);
+    s.hw.ee_io_write(0x1000_9000, 0x105, !0);
+    let ee: u32 = std::env::var("TICK_EE").ok().and_then(|v| v.parse().ok()).unwrap_or(256);
+    // TICK_REPEAT=n: send the stream n times (default 1)
+    let reps: u32 = std::env::var("TICK_REPEAT").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    // this thread's CPU time (not time it was descheduled: the other threads share few cores here)
+    unsafe extern "C" { fn clock_gettime(clk: i32, tp: *mut [i64; 2]) -> i32; }
+    let cpu = || { let mut t = [0i64; 2]; unsafe { clock_gettime(3, &mut t) }; t[0] as f64 * 1e3 + t[1] as f64 / 1e6 };
+    let t0 = hclock::ticks();
+    let c0 = cpu();
+    let mut ticks = 0u64;
+    let mut in_tick = 0u64;
+    for rep in 0..reps {
+        if rep > 0 {
+            s.hw.ee_io_write(0x1000_9030, 0x0080_0000, !0);
+            s.hw.ee_io_write(0x1000_9020, 0, !0);
+            s.hw.ee_io_write(0x1000_9000, 0x105, !0);
+        }
+        let mut k = 0;
+        while k < 2_000_000 {
+            let a = hclock::ticks();
+            s.tick(ee, ee / 8, 0);
+            in_tick += hclock::ticks() - a;
+            ticks += 1;
+            k += 1;
+            if s.hw.gs.csr & 3 != 0 { let c = s.hw.gs.csr & 3; s.hw.gs.csr_write(c); }
+            if s.hw.dmac.ch[dmac::VIF1].chcr & 0x100 == 0 && s.hw.dmac.vif1_out.is_empty() && s.hw.vif1.fifo_room().is_none() { break; }
+        }
+    }
+    let cpu_ms = cpu() - c0;
+    s.hw.vu1_sync_all(super::mtvu::W_OTHER);
+    let tk = hclock::ns_per_tick();
+    let qws = qws * reps as usize;
+    println!("{qws} qw in {ticks} ticks: {:.1} ms in tick ({:.0} ns a tick, {:.1} ns a qw), this thread's CPU {:.1} ms ({:.1} ns a qw), {:.1} ms in all; VU1 {} cycles, {} programs",
+        in_tick as f64 * tk / 1e6, in_tick as f64 * tk / ticks as f64, in_tick as f64 * tk / qws as f64,
+        cpu_ms, cpu_ms * 1e6 / qws as f64, (hclock::ticks() - t0) as f64 * tk / 1e6, s.hw.vu1.total_cycles, s.hw.vu1.programs);
+    if tick_profile() {
+        let parts: Vec<String> = (0..TICK_N).map(|k| format!("{} {:.2}", TICK_PARTS[k], s.tick_ns[k] as f64 * tk / 1e6)).collect();
+        println!("tick parts (ms): {}", parts.join(", "));
+    }
+}
+
+/// Bench (callgrind): scratchpad DMA as Jak uses it (~1300 SPR_TO / SPR_FROM transfers a
+/// frame): `SPR_N` rounds (default 2000) of SPR_TO 64 qw RAM -> scratchpad, then
+/// SPR_FROM 64 qw scratchpad -> RAM
+#[test]
+#[ignore]
+fn spr_dma_bench() {
+    let n: u32 = std::env::var("SPR_N").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let mut spr = vec![0u8; 0x4000];
+    for k in 0..0x10000 { h.ram[0x10_0000 + k] = k as u8; }
+    h.ee_io_write(0x1000_E000, 1, !0);
+    for r in 0..n {
+        let a = 0x10_0000 + (r % 64) * 0x400;
+        h.ee_io_write(0x1000_D410, a, !0);                 // SPR_TO MADR
+        h.ee_io_write(0x1000_D420, 64, !0);                // QWC
+        h.ee_io_write(0x1000_D480, (r * 0x400) & 0x3FF0, !0); // SADR
+        h.ee_io_write(0x1000_D400, 0x100, !0);             // STR, normal
+        while h.dmac.ch[dmac::SPR_TO].chcr & 0x100 != 0 { h.dmac.end_tick(1000); h.dmac.step(&mut h.ram, &mut spr, &mut h.sif); }
+        h.ee_io_write(0x1000_D010, 0x20_0000 + (r % 64) * 0x400, !0);
+        h.ee_io_write(0x1000_D020, 64, !0);
+        h.ee_io_write(0x1000_D080, (r * 0x400) & 0x3FF0, !0);
+        h.ee_io_write(0x1000_D000, 0x100, !0);
+        while h.dmac.ch[dmac::SPR_FROM].chcr & 0x100 != 0 { h.dmac.end_tick(1000); h.dmac.step(&mut h.ram, &mut spr, &mut h.sif); }
+    }
+    assert_eq!(&h.ram[0x20_0000..0x20_0400], &h.ram[0x10_0000..0x10_0400]);
+}
+
+/// SPR_TO / SPR_FROM a run at a time (`dmac::spr_bulk_on`) leave memory, the scratchpad
+/// and the channel's registers as a quadword at a time: normal, interleave, chain,
+/// scratchpad wrap, transfers to VU memory
+#[test]
+fn bulk_scratchpad_dma_matches_quadword_dma() {
+    let mut x = 0x9E37_79B9u32;
+    let mut rnd = move || { x ^= x << 13; x ^= x >> 17; x ^= x << 5; x };
+    for case in 0..400 {
+        let seed = rnd();
+        let run = |bulk: bool| {
+            dmac::SPR_BULK_TEST.with(|c| c.set(Some(bulk)));
+            let mut r = seed;
+            let mut rnd = move || { r ^= r << 13; r ^= r >> 17; r ^= r << 5; r };
+            let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+            let mut spr: Vec<u8> = (0..0x4000).map(|_| rnd() as u8).collect();
+            for k in 0..0x4_0000 { h.ram[0x10_0000 + k] = rnd() as u8; }
+            h.ee_io_write(0x1000_E000, 1, !0);
+            h.ee_io_write(0x1000_E030, (1 + rnd() % 8) << 16 | rnd() % 8, !0);      // D_SQWC: TQWC, SQWC
+            let to = rnd() % 2 == 0;
+            let (base, ch) = if to { (0x1000_D400, dmac::SPR_TO) } else { (0x1000_D000, dmac::SPR_FROM) };
+            let mode = rnd() % 3;      // normal, chain, interleave
+            let qwc = 1 + rnd() % 200;
+            let madr = 0x10_0000 + (rnd() % 0x3000) * 16;
+            let sadr = if rnd() % 3 == 0 { 0x4000 - 16 * (1 + rnd() % 8) } else { (rnd() % 0x400) * 16 };
+            if mode == 1 {
+                // a chain: CNT / REF (to) or CNT / CNTS / END destination tags (from), each 1-40 qw
+                let mut t = if to { 0x12_0000u32 } else { sadr };
+                for k in 0..4 {
+                    let n = 1 + rnd() % 40;
+                    let last = k == 3;
+                    let a = 0x10_0000 + (rnd() % 0x3000) * 16;
+                    let id = if to { if last { 7 } else if rnd() % 2 == 0 { 1 } else { 3 } } else if last { 7 } else { rnd() % 2 };
+                    let tag = n as u128 | (id as u128) << 28 | (a as u128) << 32;
+                    if to {
+                        h.ram[t as usize..t as usize + 16].copy_from_slice(&tag.to_le_bytes());
+                        t = if id == 1 { t + 16 + 16 * n } else { t + 16 };
+                    } else {
+                        spr[t as usize..t as usize + 16].copy_from_slice(&tag.to_le_bytes());
+                        t = (t + 16 + 16 * n) & 0x3FF0;
+                    }
+                }
+                if to { h.ee_io_write(base + 0x30, 0x12_0000, !0); }
+            }
+            h.ee_io_write(base + 0x10, madr, !0);
+            h.ee_io_write(base + 0x20, if mode == 1 { 0 } else { qwc }, !0);
+            h.ee_io_write(base + 0x80, sadr, !0);
+            h.ee_io_write(base, 0x100 | if mode == 1 { 4 } else if mode == 2 { 8 } else { 0 }, !0);
+            let mut steps = 0;
+            while h.dmac.ch[ch].chcr & 0x100 != 0 && steps < 100 { h.dmac.end_tick(100_000); h.dmac.step(&mut h.ram, &mut spr, &mut h.sif); steps += 1; }
+            dmac::SPR_BULK_TEST.with(|c| c.set(None));
+            let c = &h.dmac.ch[ch];
+            (h.ram[0x10_0000..0x14_0000].to_vec(), spr, c.madr, c.qwc, c.sadr, c.tadr, c.chcr)
+        };
+        let (a, b) = (run(false), run(true));
+        assert!(a.0 == b.0, "case {case}: memory differs");
+        assert!(a.1 == b.1, "case {case}: scratchpad differs");
+        assert_eq!((a.2, a.3, a.4, a.5, a.6), (b.2, b.3, b.4, b.5, b.6), "case {case}: registers");
+    }
+}
+
+/// An EE loop calling a short VU0 micro program `n` times (VCALLMS: LQ, 4 ADD / MUL, SQ,
+/// 10 pairs), ready to run from 0x8010_0000 to 0x8010_0010
+fn vcallms_rig(n: u32) -> (Hw, R5900) {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let up = |dest: u32, ft: u32, fs: u32, fd: u32, f: u32| dest << 21 | ft << 16 | fs << 11 | fd << 6 | f;
+    let (nop_u, nop_l) = (0x0000_02FFu32, 0x8000_033Cu32);
+    let lq = 0x0F << 21 | 1 << 16 | 0u32;                            // LQ.xyzw vf1, 0(vi0)
+    let sq = 1 << 25 | 0x0F << 21 | 6 << 11 | 1u32;                  // SQ.xyzw vf6, 1(vi0)
+    let prog: [(u32, u32); 10] = [
+        (lq, nop_u), (nop_l, nop_u), (nop_l, nop_u), (nop_l, nop_u),
+        (nop_l, up(15, 10, 1, 2, 0x28)), (nop_l, up(15, 11, 2, 3, 0x2A)), (nop_l, up(15, 12, 3, 4, 0x28)),
+        (nop_l, up(15, 13, 4, 6, 0x2A)), (sq, nop_u | 1 << 30), (nop_l, nop_u),
+    ];
+    for (k, (lo, hi)) in prog.iter().enumerate() {
+        h.vu0_code[8 * k..8 * k + 4].copy_from_slice(&lo.to_le_bytes());
+        h.vu0_code[8 * k + 4..8 * k + 8].copy_from_slice(&hi.to_le_bytes());
+    }
+    for r in 10..14 { for f in 0..4 { h.vu0.vf[r][f] = 0x3F80_0000 + (r as u32) * 0x1_0000; } }
+    for k in 0..16 { h.vu0_data[k] = (k as u8).wrapping_mul(37) | 0x40; }
+    let code: [u32; 8] = [
+        0x4A00_0038,                       // VCALLMS 0
+        0x4802_3000,                       // QMFC2 r2? (placeholder, replaced below)
+        0x2442_FFFF,                       // ADDIU r2, r2, -1
+        0x1440_FFFC,                       // BNE r2, r0, -4
+        0,
+        0x0804_0005,                       // J 0x100014 (itself: the end)
+        0,
+        0,
+    ];
+    let mut code = code;
+    code[1] = 0x48A0_0000 | 6 << 16 | 1 << 11;  // QMTC2 r6, vf1 (feeds the next round)
+    for (k, w) in code.iter().enumerate() { h.ram[0x10_0000 + 4 * k..0x10_0004 + 4 * k].copy_from_slice(&w.to_le_bytes()); }
+    let mut c = R5900::new();
+    c.cop0[12] |= 1 << 30 | 1 << 29;
+    c.jump(0x8010_0000);
+    c.gpr[2] = n as u128;
+    c.gpr[6] = 0x3F80_0000_4000_0000_3F00_0000_4040_0000;
+    (h, c)
+}
+
+/// VCALLMS from translated EE code (straight to `cop2_op`, `jit::vcallms_on`) ends as the
+/// interpreter does: VU0's registers and memory, the EE's cycles
+#[test]
+fn ee_jit_vcallms_matches_the_interpreter() {
+    use crate::common::cpu::r5900::jit::Jit;
+    let (mut ha, mut a) = vcallms_rig(40);
+    let mut guard = 0;
+    while a.pc != 0x8010_0014 && guard < 100_000 { a.step(&mut hw::EeView(&mut ha)); guard += 1; }
+    let (mut hb, mut b) = vcallms_rig(40);
+    let mut jit = Jit::new();
+    jit.hot = 1;
+    // (run to the interpreter's cycle count, ending exactly there: then it must be at the end)
+    jit.exact = true;
+    let mut guard = 0;
+    while b.cycles < a.cycles && guard < 100_000 {
+        let left = (a.cycles - b.cycles).min(64) as u32;
+        b.run_jit(&mut hw::EeView(&mut hb), &mut jit, left);
+        guard += 1;
+    }
+    assert_eq!(a.pc, 0x8010_0014);
+    assert_eq!(b.pc, 0x8010_0014);
+    assert_eq!(ha.vu0.programs, 40);
+    assert_eq!(hb.vu0.programs, 40);
+    assert_eq!(ha.vu0.vf, hb.vu0.vf);
+    assert_eq!(ha.vu0_data[..64], hb.vu0_data[..64]);
+    assert_eq!((ha.vu0.status, ha.vu0.mac), (hb.vu0.status, hb.vu0.mac));
+    assert_eq!(a.cycles, b.cycles);
+    assert!(jit.runs > 0);
+}
+
+/// Bench (callgrind): `vcallms_rig` with `MACRO_N` rounds (default 20 000), as Jak starts
+/// ~20 K VU0 programs a frame (`/tmp/w/cgvc.sh`)
+#[test]
+#[ignore]
+fn vcallms_bench() {
+    use crate::common::cpu::r5900::jit::Jit;
+    let n: u32 = std::env::var("MACRO_N").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let (mut h, mut c) = vcallms_rig(n);
+    let mut jit = Jit::new();
+    let t = std::time::Instant::now();
+    while c.pc != 0x8010_0014 { c.run_jit(&mut hw::EeView(&mut h), &mut jit, 256); }
+    println!("{n} rounds in {:?}; VU0 programs {}", t.elapsed(), h.vu0.programs);
+}
+
+/// Bench (callgrind): Jak's VU0 micro programs (`VU0_MEM=vu0_mem.bin`: 4 KB code + 4 KB
+/// data) started at `VU0_PCS` (hex byte addresses, default 0,180,9B8,9D0), `MACRO_N`
+/// rounds each (default 2000), as VCALLMS runs them
+#[test]
+#[ignore]
+fn vu0_programs_bench() {
+    let mem = std::fs::read(std::env::var("VU0_MEM").expect("VU0_MEM")).unwrap();
+    let n: u32 = std::env::var("MACRO_N").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
+    let pcs: Vec<u32> = std::env::var("VU0_PCS").unwrap_or("0,180,9B8,9D0".into()).split(',')
+        .filter_map(|x| u32::from_str_radix(x.trim(), 16).ok()).collect();
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    h.vu0_code.copy_from_slice(&mem[..4096]);
+    let data0 = mem[4096..8192].to_vec();
+    for r in 1..32 { for f in 0..4 { h.vu0.vf[r][f] = 0x3F80_0000 + (r as u32) * 0x1_0000 + f as u32 * 0x100; } }
+    for &pc in &pcs {
+        let (c0, p0, t0) = (h.vu0.total_cycles, h.vu0.programs, std::time::Instant::now());
+        for _ in 0..n {
+            h.vu0_data.copy_from_slice(&data0);
+            for r in 1..16 { h.vu0.vi[r] = 0; }
+            h.run_vu0(pc);
+        }
+        println!("program {pc:04X}: {:.1} cycles a run, {:.0} ns a run", (h.vu0.total_cycles - c0) as f64 / (h.vu0.programs - p0) as f64,
+            t0.elapsed().as_nanos() as f64 / n as f64);
+    }
 }

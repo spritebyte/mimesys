@@ -15,6 +15,20 @@ pub const MSUB: u8 = 4;
 #[inline(always)]
 pub fn mac4(v: [u32; 4], fl: [u32; 4]) -> u32 {
     const REV: [u32; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: SSE2 is part of the x86-64 baseline
+    unsafe {
+        // Z / S / U / O per field from movemasks (one compare, three shifts)
+        use std::arch::x86_64::*;
+        let x = _mm_loadu_si128(v.as_ptr() as *const __m128i);
+        let f = _mm_loadu_si128(fl.as_ptr() as *const __m128i);
+        let z = _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(_mm_and_si128(x, _mm_set1_epi32(0x7FFF_FFFF)), _mm_setzero_si128()))) as usize;
+        let s = _mm_movemask_ps(_mm_castsi128_ps(x)) as usize;
+        let u = _mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(f, 31))) as usize;
+        let o = _mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(f, 30))) as usize;
+        return REV[z] | REV[s] << 4 | REV[u] << 8 | REV[o] << 12;
+    }
+    #[allow(unreachable_code)]
     let (mut z, mut s, mut u, mut o) = (0usize, 0usize, 0usize, 0usize);
     for i in 0..4 {
         z |= ((v[i] & 0x7FFF_FFFF == 0) as usize) << i;

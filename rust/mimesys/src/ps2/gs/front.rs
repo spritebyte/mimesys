@@ -64,10 +64,13 @@ unsafe impl Send for Gs {}
 /// come before (`at`)
 #[derive(Default)]
 struct Chunk { qs: Vec<u128>, ctrl: Vec<(usize, Ctrl)> }
+
+/// Chunks' quadword buffers, back from the GS thread (`ps2::pool`)
+static CHUNK_QS: crate::ps2::pool::Pool<Vec<u128>> = crate::ps2::pool::Pool::new(16);
 enum Ctrl { Side(u8), Reset, Display(Box<([u64; 15], u64, bool)>) }
 
 impl Chunk {
-    fn new() -> Self { Chunk { qs: Vec::with_capacity(CHUNK + 1024), ctrl: Vec::new() } }
+    fn new() -> Self { Chunk { qs: CHUNK_QS.take().unwrap_or_else(|| Vec::with_capacity(CHUNK + 1024)), ctrl: Vec::new() } }
     fn is_empty(&self) -> bool { self.qs.is_empty() && self.ctrl.is_empty() }
 }
 
@@ -84,6 +87,18 @@ struct GsThread {
 const CHUNK: usize = 2048;
 
 /// `PS2_GS_THREAD=0`: the drawing half runs on the emulation thread (before 0455)
+/// `feed_slice` skips packets with no A+D register at once (`PS2_GS_SCAN_RUNS=0`: a
+/// quadword at a time, as before 0474)
+fn scan_runs_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = SCAN_RUNS_TEST.with(|c| c.get()) { return v; }
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PS2_GS_SCAN_RUNS").map_or(true, |v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static SCAN_RUNS_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
+
 pub fn thread_on() -> bool {
     static C: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *C.get_or_init(|| std::env::var("PS2_GS_THREAD").map_or(true, |v| v.trim() != "0"))
@@ -137,6 +152,10 @@ impl Gs {
                     g.feed_draw(q);
                 }
                 for (_, k) in ctrl { run_ctrl(g, k); }
+                // (the chunk's room goes back for the next one)
+                let mut qs = c.qs;
+                qs.clear();
+                CHUNK_QS.give(qs);
                 let mut n = dn.0.lock().unwrap();
                 *n += 1;
                 dn.1.notify_all();
@@ -303,11 +322,14 @@ impl Gs {
             self.sig_backlog.extend(qs.iter().map(|&q| (s, q)));
             return qs.len();
         }
-        let mut n = qs.len();
-        let mut ev = None;
-        for (i, &q) in qs.iter().enumerate() {
-            if let Some(e) = self.scan_q(q) { n = i + 1; ev = Some(e); break; }
-        }
+        let (n, ev) = if scan_runs_on() { self.scan_run(qs) } else {
+            let mut n = qs.len();
+            let mut ev = None;
+            for (i, &q) in qs.iter().enumerate() {
+                if let Some(e) = self.scan_q(q) { n = i + 1; ev = Some(e); break; }
+            }
+            (n, ev)
+        };
         if let Some((_, r)) = &mut self.rec { r.extend_from_slice(&qs[..n]); }
         self.put_qs(&qs[..n]);
         if let Some((r, v)) = ev { self.ee_reg(r, v); }
@@ -318,6 +340,40 @@ impl Gs {
     pub fn feed_all(&mut self, qs: &[u128]) {
         let mut at = 0;
         while at < qs.len() { at += self.feed_slice(&qs[at..]); }
+    }
+
+    /// `scan_q` over `qs` up to the first EE-visible write (how many taken, it), skipping
+    /// in one step the rest of a packet that has no A+D register (IMAGE, REGLIST, PACKED
+    /// without A+D: no SIGNAL / FINISH / LABEL / TRXDIR can be in it)
+    fn scan_run(&mut self, qs: &[u128]) -> (usize, Option<(usize, u64)>) {
+        let mut i = 0;
+        while i < qs.len() {
+            let g = &mut self.scan[self.side as usize];
+            let ad = g.flg == 0 && (0..g.nreg).any(|k| (g.regs >> (4 * k)) & 0xF == 0xE);
+            if g.active && !ad {
+                // registers left in the packet; a quadword takes 1 (PACKED), 2 (REGLIST)
+                // or a whole loop (IMAGE)
+                let regs = (g.nloop as u64 - 1) * g.nreg as u64 + (g.nreg - g.reg) as u64;
+                let (per, total) = match g.flg { 0 => (1, regs), 1 => (2, regs), _ => (0, g.nloop as u64) };
+                let need = if per == 0 { total } else { total.div_ceil(per) };
+                let k = need.min((qs.len() - i) as u64);
+                if per == 0 {
+                    g.nloop -= k as u32;
+                } else {
+                    let used = (k * per).min(regs);
+                    let at = g.reg as u64 + used;
+                    g.reg = (at % g.nreg as u64) as u32;
+                    g.nloop -= (at / g.nreg as u64) as u32;
+                }
+                if g.nloop == 0 { g.active = false; g.reg = 0; }
+                i += k as usize;
+                continue;
+            }
+            let q = qs[i];
+            i += 1;
+            if let Some(e) = self.scan_q(q) { return (i, Some(e)); }
+        }
+        (qs.len(), None)
     }
 
     /// The packet walk of `GsDraw::feed_tag` without the drawing: an A+D write the EE sees

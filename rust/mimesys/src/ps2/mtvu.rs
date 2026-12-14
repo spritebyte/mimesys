@@ -60,6 +60,9 @@ pub enum Cmd {
     Gs(u8, Vec<u128>),
 }
 
+/// Batches' command lists, back from the VU1 thread (`ps2::pool`)
+static CMDS: super::pool::Pool<Vec<Cmd>> = super::pool::Pool::new(16);
+
 pub struct Unpack {
     pub code: u32,
     pub addr: u32,
@@ -152,7 +155,7 @@ impl Mtvu {
     /// Send the queued commands
     pub fn send(&mut self, p: Ptrs) {
         if self.batch.is_empty() { return; }
-        let cmds = std::mem::take(&mut self.batch);
+        let cmds = std::mem::replace(&mut self.batch, CMDS.take().unwrap_or_default());
         let vif: *mut Vif = &mut *self.vif;
         if let Some(tx) = &self.tx {
             if tx.send(Batch(p, vif, cmds)).is_ok() {
@@ -233,12 +236,12 @@ fn worker(rx: mpsc::Receiver<Batch>, out: mpsc::Sender<(u64, u8, Vec<u128>)>, do
     let mut path1 = Vec::new();
     let mut none = Vec::new();
     let mut b = 0u64;
-    while let Ok(Batch(p, vif, cmds)) = rx.recv() {
+    while let Ok(Batch(p, vif, mut cmds)) = rx.recv() {
         // SAFETY: the emulation thread leaves these alone until this batch is done
         let (vu, code, data, vif) = unsafe {
             (&mut *p.vu, std::slice::from_raw_parts_mut(p.code, p.code_len), std::slice::from_raw_parts_mut(p.data, p.data_len), &mut *vif)
         };
-        for c in cmds {
+        for c in cmds.drain(..) {
             match c {
                 Cmd::Code { mut addr, words } => {
                     let mask = code.len() - 1;
@@ -248,6 +251,7 @@ fn worker(rx: mpsc::Receiver<Batch>, out: mpsc::Sender<(u64, u8, Vec<u128>)>, do
                         addr += 4;
                     }
                     vu.code_gen += words.len() as u64;
+                    super::pool::give_u32s(words);
                 }
                 Cmd::Unpack(u) => {
                     let mut cx = VifCtx { code: &mut *code, data: &mut *data, vu: &mut *vu, gs: &mut none, gif_running: false, gif_held: false, q: None };
@@ -265,11 +269,12 @@ fn worker(rx: mpsc::Receiver<Batch>, out: mpsc::Sender<(u64, u8, Vec<u128>)>, do
                     // (how long it took: VIF1 waits about as long next time, `vif::vu_busy_on`)
                     let c = vu.total_cycles.wrapping_sub(c0);
                     super::vif::note_prog_cycles(if mscnt { None } else { Some(pc as u32) }, c);
-                    if !path1.is_empty() { let _ = out.send((b, 2, std::mem::take(&mut path1))); }
+                    if !path1.is_empty() { let _ = out.send((b, 2, std::mem::replace(&mut path1, super::pool::qs()))); }
                 }
                 Cmd::Gs(path, q) => { let _ = out.send((b, path, q)); }
             }
         }
+        CMDS.give(cmds);
         b += 1;
         done.fetch_add(1, Ordering::SeqCst);
         if waiter.0.load(Ordering::SeqCst) { waiter.1.unpark(); }
