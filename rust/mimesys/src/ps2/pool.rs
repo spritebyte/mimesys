@@ -27,8 +27,9 @@ pub static U32: Pool<Vec<u32>> = Pool::new(512);
 /// Vec<u128>: GS quadwords from / to the VU1 thread
 pub static Q: Pool<Vec<u128>> = Pool::new(512);
 
-pub fn u32s() -> Vec<u32> { U32.take().unwrap_or_default() }
-pub fn qs() -> Vec<u128> { Q.take().unwrap_or_default() }
+// (a new Vec starts with room, so the first pushes don't grow it from nothing)
+pub fn u32s() -> Vec<u32> { U32.take().unwrap_or_else(|| Vec::with_capacity(1024)) }
+pub fn qs() -> Vec<u128> { Q.take().unwrap_or_else(|| Vec::with_capacity(256)) }
 pub fn give_u32s(mut v: Vec<u32>) { if v.capacity() > 0 { v.clear(); U32.give(v); } }
 pub fn give_qs(mut v: Vec<u128>) { if v.capacity() > 0 { v.clear(); Q.give(v); } }
 

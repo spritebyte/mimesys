@@ -193,8 +193,9 @@ impl IopDma {
 
     /// Move data on every running channel; true when the master flag rises (I_STAT 3)
     pub fn step(&mut self, ram: &mut [u8], sif: &mut Sif, sio2: &mut Sio2, spu2: &mut Spu2) -> bool {
-        for n in 0..13 {
-            if self.ch[n].chcr >> 24 & 1 == 0 || !self.enabled(n) || self.dmacen & 1 == 0 { continue; }
+        // (DMACEN off: no channel runs; checked once rather than per channel)
+        for n in 0..if self.dmacen & 1 == 0 { 0 } else { 13 } {
+            if self.ch[n].chcr >> 24 & 1 == 0 || !self.enabled(n) { continue; }
             match n {
                 SIF0 => self.sif0(ram, sif),
                 SIF1 => if self.sif1_timer == 0 { self.sif1(ram, sif) },

@@ -2919,3 +2919,17 @@ fn vu0_programs_bench() {
             t0.elapsed().as_nanos() as f64 / n as f64);
     }
 }
+
+/// Bench (callgrind): `Ps2System::tick` with nothing to do (no DMA, timers counting),
+/// `IDLE_TICKS` times (default 100 000)
+#[test]
+#[ignore]
+fn idle_tick_bench() {
+    let n: u32 = std::env::var("IDLE_TICKS").ok().and_then(|v| v.parse().ok()).unwrap_or(100_000);
+    let bios = vec![0u8; super::BIOS_SIZE];
+    let mut s = Ps2System::from_rom(&bios, "scph_bench.bin", &[]).unwrap();
+    s.hw.gs.use_thread(true);
+    let t = std::time::Instant::now();
+    for _ in 0..n { s.tick(256, 32, 0); }
+    println!("idle_tick_bench: {:.1} ns a tick", t.elapsed().as_nanos() as f64 / n as f64);
+}

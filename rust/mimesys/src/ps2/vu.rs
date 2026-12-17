@@ -1189,6 +1189,7 @@ impl Vu {
         let qmask = (data.len() / 16 - 1) as u32;
         let rd = |a: u32| -> u128 { u128::from_le_bytes(data[a as usize * 16..a as usize * 16 + 16].try_into().unwrap()) };
         let Some(mut k) = self.kick else { return };
+        path1.reserve(256);
         let mut guard = 0u32;
         let lim = (qmask + 1) * 4;
         loop {

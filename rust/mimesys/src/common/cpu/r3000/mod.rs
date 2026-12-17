@@ -21,6 +21,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod gte;
+pub mod jit;
 pub use gte::Gte;
 
 /// Physical addresses (already masked to 29 bits, or FFFE0000+ for KSEG2 never reaches it).

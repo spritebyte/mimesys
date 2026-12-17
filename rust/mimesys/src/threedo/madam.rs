@@ -14,6 +14,26 @@ pub const JOYPAD_X: u16     = 1 << 4; // Stop (opens Storage Manager)
 pub const JOYPAD_R: u16     = 1 << 3;
 pub const JOYPAD_L: u16     = 1 << 2;
 
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct DmaChannel {
+    pub cur_addr: u32,
+    pub cur_len: u32,
+    pub next_addr: u32,
+    pub next_len: u32,
+}
+
+impl DmaChannel {
+    pub const fn stopped() -> Self {
+        Self {
+            cur_addr: 0,
+            cur_len: 0xFFFF_FFFC,
+            next_addr: 0,
+            next_len: 0xFFFF_FFFC,
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Madam {
     pub msysbits: u32,
@@ -39,6 +59,7 @@ pub struct Madam {
     pub xbus_dma_len: u32,
     pub xbus_dma_next_addr: u32,
     pub xbus_dma_next_len: u32,
+    pub dspp_dma: [DmaChannel; 17],
 }
 
 impl Madam {
@@ -63,6 +84,7 @@ impl Madam {
             xbus_dma_len: 0,
             xbus_dma_next_addr: 0,
             xbus_dma_next_len: 0,
+            dspp_dma: [DmaChannel::stopped(); 17],
         }
     }
 
@@ -88,6 +110,7 @@ impl Madam {
         self.xbus_dma_len = 0;
         self.xbus_dma_next_addr = 0;
         self.xbus_dma_next_len = 0;
+        self.dspp_dma = [DmaChannel::stopped(); 17];
     }
 
     pub fn take_cel_kick(&mut self) -> bool {
@@ -129,6 +152,21 @@ impl Madam {
             0x01C4 => self.pbus_in[1],
             0x01C8 => self.pbus_in[2],
             0x01CC => self.pbus_in[3],
+            0x0400..=0x04CF | 0x0500..=0x053F => {
+                let off = addr & 0xFFFF;
+                let ch = if off < 0x0500 {
+                    ((off - 0x0400) >> 4) as usize
+                } else {
+                    13 + ((off - 0x0500) >> 4) as usize
+                };
+                let d = &self.dspp_dma[ch];
+                match off & 0xF {
+                    0x0 => d.cur_addr,
+                    0x4 => d.cur_len,
+                    0x8 => d.next_addr,
+                    _ => d.next_len,
+                }
+            }
             0x0540 => self.xbus_dma_addr,
             0x0544 => self.xbus_dma_len,
             0x0548 => self.xbus_dma_next_addr,
@@ -167,6 +205,21 @@ impl Madam {
             0x0138 => self.regctl2 = val,
             0x013C => self.regctl3 = val,
             0x0200..=0x027F => {}   // Memory protection FENCE registers
+            0x0400..=0x04CF | 0x0500..=0x053F => {
+                let off = addr & 0xFFFF;
+                let ch = if off < 0x0500 {
+                    ((off - 0x0400) >> 4) as usize
+                } else {
+                    13 + ((off - 0x0500) >> 4) as usize
+                };
+                let d = &mut self.dspp_dma[ch];
+                match off & 0xF {
+                    0x0 => d.cur_addr = val,
+                    0x4 => d.cur_len = val,
+                    0x8 => d.next_addr = val,
+                    _ => d.next_len = val,
+                }
+            }
             0x0540 => self.xbus_dma_addr = val,
             0x0544 => self.xbus_dma_len = val,
             0x0548 => self.xbus_dma_next_addr = val,

@@ -125,6 +125,7 @@ pub struct Mtvu {
     /// buffer it shows now got its drawing from those)
     pub flip_mark: u64,
     /// debugging: host ns feeding the VU1 thread's GS data to the GS
+    /// (host clock ticks, `hclock`)
     pub feed_ns: u64,
     /// the emulation thread, parked while it waits (the VU1 thread unparks it)
     waiter: Arc<(AtomicBool, std::thread::Thread)>,
@@ -155,7 +156,7 @@ impl Mtvu {
     /// Send the queued commands
     pub fn send(&mut self, p: Ptrs) {
         if self.batch.is_empty() { return; }
-        let cmds = std::mem::replace(&mut self.batch, CMDS.take().unwrap_or_default());
+        let cmds = std::mem::replace(&mut self.batch, CMDS.take().unwrap_or_else(|| Vec::with_capacity(64)));
         let vif: *mut Vif = &mut *self.vif;
         if let Some(tx) = &self.tx {
             if tx.send(Batch(p, vif, cmds)).is_ok() {

@@ -30,8 +30,6 @@ pub struct ThreeDoSystem {
     save_battery_path: String,
     save_state_path: String,
     rate_adjust: f32,
-    #[serde(skip)]
-    dipir_log_count: u32,
 }
 
 impl ThreeDoSystem {
@@ -80,7 +78,6 @@ impl ThreeDoSystem {
             save_battery_path: "user://GD_EMU/3DO/Save".to_string(),
             save_state_path: "user://GD_EMU/3DO/State".to_string(),
             rate_adjust: 1.0,
-            dipir_log_count: 0,
         };
         sys.reset();
         Ok(sys)
@@ -116,27 +113,8 @@ impl System for ThreeDoSystem {
                 self.cpu.fiq_line = self.bus.clio.fiq_pending();
                 let before = self.bus.cycles;
                 self.cpu.step(&mut self.bus);
-if let Some((rw, addr, val)) = self.bus.mmio_event.take() {
-    if self.dipir_log_count < 80 {
-        self.dipir_log_count += 1;
-        println!(
-            "DP #{:02} f={} PC={:08X}: {rw} {addr:08X} {} {val:08X}",
-            self.dipir_log_count,
-            self.current_frame,
-            self.cpu.pc(),
-            if rw == 'R' { "->" } else { "=" },
-        );
-        
-        if self.dipir_log_count == 120 {
-            self.bus.trace_dipir = false;
-        }
-    }
-}
-
                 if self.bus.clio.take_dipir_reset() {
                     println!("=== DIPIR RESET @ frame={} PC={:08X} ===", self.current_frame, self.cpu.pc());
-                    self.bus.trace_dipir = true;
-                    self.dipir_log_count = 0;
                     let saved_sp = self.cpu.r[13];
                     let saved_lr = self.cpu.r[14];
                     self.bus.rom_overlay = true;
@@ -297,19 +275,23 @@ mod tests {
         sys.bus.trace_mmio = true;
 
         for f in 0..frames {
-            sys.run_frame(0);
-            if f == 0 || (f + 1) % 30 == 0 {
-                println!(
-                    "frame {:>3}: PC={:08X} CPSR={:08X} VDL={:08X} IRQ0={:08X}/{:08X} overlay={}",
-                    f + 1,
-                    sys.cpu.pc(),
-                    sys.cpu.cpsr,
-                    sys.bus.madam.vdl_cur,
-                    sys.bus.clio.irq0_bits,
-                    sys.bus.clio.irq0_mask,
-                    sys.bus.rom_overlay,
-                );
-            }
+//            sys.run_frame(0);
+            let input = if (760..=800).contains(&f) { pad::START | pad::A } else { 0 };
+sys.run_frame(input);
+        if f == 0 || (f + 1) % 60 == 0 {
+    println!(
+        "frame {:>4}: PC={:08X} CPSR={:08X} VDL={:08X} IRQ0={:08X}/{:08X} xcmd={} xdma={} ccb={}",
+        f + 1,
+        sys.cpu.pc(),
+        sys.cpu.cpsr,
+        sys.bus.madam.vdl_cur,
+        sys.bus.clio.irq0_bits,
+        sys.bus.clio.irq0_mask,
+        sys.bus.xbus.cmd_count,
+        sys.bus.xbus_dma_count,
+        sys.bus.cel_log.len(),
+    );
+}
         }
 
         println!("R0-R7 : {:08X?}", &sys.cpu.r[0..8]);
@@ -379,7 +361,11 @@ mod tests {
             s
         };
 
-        let kb = 0x0001_CB50u32;
+        let kb = if read_cstr(&sys.bus, sys.bus.read32_peek(0x0001_F140 + 0x10)) == "kernel" {
+    0x0001_F140u32
+} else {
+    0x0001_CB50u32
+};
         for (label, off) in [("Folios", 0x7Cu32), ("Tasks", 0x88u32)] {
             let list = sys.bus.read32_peek(kb + off);
             if !(0x0001_0000..0x0020_0000).contains(&list) {
@@ -431,6 +417,16 @@ mod tests {
         println!("Unhandled MMIO ({} unique):", sys.bus.unhandled_mmio.len());
         for (kind, addr) in &sys.bus.unhandled_mmio {
             println!("  {kind} 0x{addr:08X}");
+        }
+
+println!("--- Active DSPP DMA channels ---");
+        for (ch, d) in sys.bus.madam.dspp_dma.iter().enumerate() {
+            if d.cur_addr != 0 || d.next_addr != 0 {
+                println!(
+                    "  ch{ch:02}: cur={:08X} len={:08X} next={:08X} nlen={:08X}",
+                    d.cur_addr, d.cur_len, d.next_addr, d.next_len
+                );
+            }
         }
 
         if let Ok(out) = std::env::var("THREEDO_SHOT") {

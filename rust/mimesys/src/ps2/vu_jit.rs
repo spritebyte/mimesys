@@ -172,16 +172,16 @@ struct Block {
     /// the code_gen it was last found to match at
     seen: u64,
     hits: u64,
-    /// translated without sticky status bits from dead pushes (`VuJit::nf`)
-    nf: bool,
+    /// how much of status it computes (`VuJit::nf`)
+    nf: u8,
     /// micro memory read beyond the block by `dead_pushes_global` (address, word)
     foot: Box<[(u32, u64)]>,
 }
 
 /// To the translator thread: a block to translate, or start over (dropping all code)
-enum Msg { Tr { pc: u32, addr: usize, words: Box<[u64]>, epoch: u32, nf: bool, vu0: bool, dead: Option<Vec<bool>>, foot: Box<[(u32, u64)]> }, Reset }
+enum Msg { Tr { pc: u32, addr: usize, words: Box<[u64]>, epoch: u32, nf: u8, vu0: bool, dead: Option<Vec<bool>>, foot: Box<[(u32, u64)]> }, Reset }
 /// A translation (valid while its epoch is current)
-struct Done { pc: u32, addr: usize, words: Box<[u64]>, f: usize, ns: u64, epoch: u32, nf: bool, foot: Box<[(u32, u64)]> }
+struct Done { pc: u32, addr: usize, words: Box<[u64]>, f: usize, ns: u64, epoch: u32, nf: u8, foot: Box<[(u32, u64)]> }
 
 /// FMAC flag pushes nobody sees (`dead_pushes`) skip their sticky status bits too when
 /// micro memory has no instruction that reads status (`VU_JIT_NOFLAGS=0`: always kept;
@@ -189,6 +189,32 @@ struct Done { pc: u32, addr: usize, words: Box<[u64]>, f: usize, ns: u64, epoch:
 fn nf_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("VU_JIT_NOFLAGS").map_or(true, |v| v != "0") && std::env::var_os("VU_JITCHECK").is_none())
+}
+
+/// FMACs compute all of status / all but the sticky bits of dead pushes (nothing reads
+/// them: `status_read_mask`) / none (nothing reads status: `flags_unread`)
+const NF_ALL: u8 = 0;
+const NF_STICKY: u8 = 1;
+const NF_NONE: u8 = 2;
+/// Status bits an FMAC's push sets sticky (ZS / SS / US / OS)
+const STICKY_PUSHED: u32 = 0x3C0;
+/// VU_JIT_NOSTICKY=0: dead pushes keep their sticky bits unless no program reads status
+fn nosticky_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VU_JIT_NOSTICKY").map_or(true, |v| v != "0"))
+}
+
+/// The status bits any program in `code` can see: FSAND's mask, FSOR's bits not forced to
+/// 1 by its immediate, all of them for FSEQ. (Jak and Daxter's VU1 code only tests the
+/// sign bit with FSAND 2, so its dead pushes needn't keep sticky bits)
+fn status_read_mask(code: &[u8]) -> u32 {
+    code.chunks_exact(8).fold(0, |m, p| {
+        let w = u64::from_le_bytes(p.try_into().unwrap());
+        let (lo, hi) = (w as u32, (w >> 32) as u32);
+        if hi & (1 << 31) != 0 { return m; }
+        let imm = (lo >> 21 & 1) << 11 | lo & 0x7FF;
+        m | match lo >> 25 { 0x14 => 0xFFF, 0x16 => imm, 0x17 => !imm & 0xFFF, _ => 0 }
+    })
 }
 
 /// No FSEQ / FSAND / FSOR anywhere in `code`: no program in micro memory can read the
@@ -244,7 +270,7 @@ pub struct VuJit {
     pub compile_ns: u64,
     /// dead pushes skip the sticky status bits (`flags_unread`), as worked out at code
     /// generation `nf_gen`; `flags_always` (tests comparing with the interpreter) never
-    nf: bool,
+    nf: u8,
     nf_gen: u64,
     pub flags_always: bool,
     /// VU0's micro memory (4 KB): data accesses check for VU1's registers (`Vu::peer`)
@@ -578,7 +604,7 @@ fn spawn() -> Option<(std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Do
 impl VuJit {
     pub fn new() -> Self {
         Self { table: Vec::new(), cold: Vec::new(), pending: Vec::new(), local: None, worker: None, vu0: false, epoch: 0, in_epoch: 0, sync: false, in_flight: 0, cgen: 0, quick: Vec::new(),
-               translated: 0, stale: 0, runs: 0, last: None, compile_ns: 0, nf: false, nf_gen: u64::MAX, flags_always: false }
+               translated: 0, stale: 0, runs: 0, last: None, compile_ns: 0, nf: NF_ALL, nf_gen: u64::MAX, flags_always: false }
     }
 
     /// One that translates on this thread
@@ -586,7 +612,11 @@ impl VuJit {
 
     pub fn in_flight(&self) -> usize { self.in_flight }
     /// Dead pushes skip status (no FS* reader in micro memory) at the last lookup
-    pub fn status_skipped(&self) -> bool { self.nf }
+    pub fn status_skipped(&self) -> bool { self.nf == NF_NONE }
+    /// What FMACs leave out of status at the last lookup (report)
+    pub fn status_mode(&self) -> &'static str {
+        match self.nf { NF_NONE => "yes", NF_STICKY => "sticky bits only (VU_JIT_NOSTICKY=0 keeps them)", _ => "no" }
+    }
     pub fn epoch(&self) -> u32 { self.epoch }
 
     /// The most-run blocks: (start pc, pairs, runs) (debugging)
@@ -616,7 +646,10 @@ impl VuJit {
         self.vu0 = code.len() == 0x1000;
         if self.nf_gen != cgen {
             self.nf_gen = cgen;
-            self.nf = !self.flags_always && nf_on() && flags_unread(code);
+            self.nf = if self.flags_always || !nf_on() { NF_ALL }
+                else if flags_unread(code) { NF_NONE }
+                else if nosticky_on() && status_read_mask(code) & STICKY_PUSHED == 0 { NF_STICKY }
+                else { NF_ALL };
         }
         let n = code.len() / 8;
         if self.table.len() != n {
@@ -751,13 +784,14 @@ impl VuJit {
 impl Translator {
     fn new() -> Self {
         let opt = std::env::var("VU_JIT_OPT").unwrap_or_else(|_| "speed".into());
-        let b = JITBuilder::with_flags(&[("opt_level", opt.as_str()), ("enable_alias_analysis", "false"),
+        let mut b = JITBuilder::with_flags(&[("opt_level", opt.as_str()), ("enable_alias_analysis", "false"),
             ("enable_verifier", "false"), ("preserve_frame_pointers", "true")],
             cranelift_module::default_libcall_names()).expect("host ISA");
+        crate::common::jit_mem::use_packed(&mut b);
         Translator { module: JITModule::new(b), fctx: FunctionBuilderContext::new(), names: 0 }
     }
 
-    fn emit(&mut self, pc: u32, words: &[u64], nf: bool, vu0: bool, dead: Option<Vec<bool>>) -> BlockFn {
+    fn emit(&mut self, pc: u32, words: &[u64], nf: u8, vu0: bool, dead: Option<Vec<bool>>) -> BlockFn {
         self.names += 1;
         let name = format!("vu{}", self.names);
         let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
@@ -867,8 +901,8 @@ struct Em<'a, 'b> {
     /// this pair's MAC / status push is never seen (see `dead_pushes`): only its sticky
     /// status bits are kept
     dead_push: bool,
-    /// dead pushes skip the sticky status bits (nothing can read status: `flags_unread`)
-    nf: bool,
+    /// how much of status FMACs compute (`NF_ALL` / `NF_STICKY` / `NF_NONE`)
+    nf: u8,
     /// VU0 code: quadwords 400h-43Fh are VU1's registers (`h_peer_load` / `h_peer_store`)
     vu0: bool,
     /// Vu::cycle, kept in a variable through the block: stored before helper calls and
@@ -1730,7 +1764,7 @@ impl Em<'_, '_> {
             (res, self.uo_bits(fl))
         };
         let _ = MSUB;
-        if self.nf && self.dead_push { return Up::Fm { res, acc, fd, dest }; }
+        if self.nf != NF_ALL && self.dead_push { return Up::Fm { res, acc, fd, dest }; }
         // MAC: Z S U O groups, x in bit 3 of each
         self.cat(7);
         let rv = self.shuf(res, res, REV4);
@@ -1746,7 +1780,7 @@ impl Em<'_, '_> {
         let m4 = dest & 15;
         let mac = self.b.ins().band_imm_u(mac, (m4 | m4 << 4 | m4 << 8 | m4 << 12) as i64);
         // (no program can read status: its value doesn't matter)
-        if self.nf {
+        if self.nf == NF_NONE {
             let z = self.c32(0);
             self.push_flags(mac, z, z, z);
             return Up::Fm { res, acc, fd, dest };
@@ -2730,9 +2764,32 @@ mod tests {
     #[test]
     fn jit_matches_the_interpreter_with_branches() { random_programs(0x1234_5679, true); }
 
-    fn random_programs(seed: u32, branches: bool) {
+    /// Programs whose status readers never look at the sticky bits (as Jak's FSAND 2): the
+    /// JIT picks NF_STICKY on its own, and only those bits differ from the interpreter
+    #[test]
+    fn dead_pushes_skip_unread_sticky_bits() { random_programs_with(0x0BAD_5EED, true, true); }
+
+    fn random_programs(seed: u32, branches: bool) { random_programs_with(seed, branches, false) }
+
+    /// Which status bits FSAND / FSOR / FSEQ let a program see
+    #[test]
+    fn status_read_masks() {
+        let pair = |lo: u32, hi: u32| { let mut c = vec![0u8; 8]; c[..4].copy_from_slice(&lo.to_le_bytes()); c[4..].copy_from_slice(&hi.to_le_bytes()); c };
+        let fs = |op: u32, imm: u32| op << 25 | (imm >> 11 & 1) << 21 | 1 << 16 | imm & 0x7FF;
+        assert_eq!(status_read_mask(&pair(fs(0x16, 2), 0x2FF)), 2);                  // FSAND 2 (Jak)
+        assert_eq!(status_read_mask(&pair(fs(0x16, 0xFC0), 0x2FF)), 0xFC0);          // FSAND of sticky bits
+        assert_eq!(status_read_mask(&pair(fs(0x17, 0xFFF), 0x2FF)), 0);              // FSOR all ones
+        assert_eq!(status_read_mask(&pair(fs(0x17, 0x03F), 0x2FF)), 0xFC0);          // FSOR leaves sticky bits
+        assert_eq!(status_read_mask(&pair(fs(0x14, 0), 0x2FF)), 0xFFF);              // FSEQ
+        assert_eq!(status_read_mask(&pair(fs(0x15, 0xFC0), 0x2FF)), 0);              // FSSET writes only
+        assert_eq!(status_read_mask(&pair(fs(0x16, 0xFC0), 0x8000_02FF)), 0);        // I bit: the lower word is a float
+    }
+
+    fn random_programs_with(seed: u32, branches: bool, sticky_free: bool) {
         let mut r = Rng(seed);
         let progs: usize = std::env::var("VU_JIT_PROGS").ok().and_then(|v| v.parse().ok()).unwrap_or(1500);
+        // (programs whose dead pushes' sticky bits the JIT left out)
+        let mut sticky_skipped = 0;
         for prog in 0..progs {
             let mut code = vec![0u8; 16 * 1024];
             let n = 8 + r.below(40) as usize;
@@ -2741,7 +2798,7 @@ mod tests {
                 let (mut lo, mut hi) = (lower(&mut r), upper(&mut r));
                 if k >= n { lo = 0x8000_033C; hi = 0x2FF; }
                 if k == n { hi |= 1 << 30; }
-                if k < n && r.below(12) == 0 { hi |= 1 << 31; lo = r.float(); }      // I bit
+                if k < n && !(sticky_free && k == 0) && r.below(12) == 0 { hi |= 1 << 31; lo = r.float(); }      // I bit
                 else if branches && k + 1 < n && !after_branch && r.below(5) == 0 {
                     // B / IBEQ / IBNE / IBLTZ / IBGTZ / IBLEZ / IBGEZ to a later pair (0: the delay slot)
                     let op = [0x20u32, 0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F][r.below(7) as usize];
@@ -2749,6 +2806,17 @@ mod tests {
                     lo = op << 25 | r.below(16) << 16 | r.below(16) << 11 | off;
                 }
                 after_branch = hi & (1 << 31) == 0 && branches && k < n && (lo >> 25 == 0x20 || lo >> 25 >= 0x28 && lo >> 25 <= 0x2F);
+                if sticky_free && k < n && hi & (1 << 31) == 0 {
+                    // status readers see no sticky bit (FSAND masks them, FSOR sets them; no
+                    // FSEQ); pair 0 always reads status, so micro memory has a reader
+                    let op = lo >> 25;
+                    let fs = op == 0x16 || op == 0x17 || op == 0x14 || k == 0;
+                    if fs {
+                        let mut imm = (lo >> 21 & 1) << 11 | lo & 0x7FF;
+                        let op = if op == 0x17 { imm |= STICKY_PUSHED; 0x17 } else { imm &= !STICKY_PUSHED; 0x16 };
+                        lo = op << 25 | (imm >> 11 & 1) << 21 | (lo & (15 << 16)) | imm & 0x7FF;
+                    }
+                }
                 code[8 * k..8 * k + 4].copy_from_slice(&lo.to_le_bytes());
                 code[8 * k + 4..8 * k + 8].copy_from_slice(&hi.to_le_bytes());
             }
@@ -2767,7 +2835,9 @@ mod tests {
             let mut steps = 0;
             while a.running && steps < 500 { a.step(&code, &mut da, &mut pa); steps += 1; }
             let mut j = VuJit::new_sync();
+            if sticky_free { j.flags_always = false; }
             assert!(j.get(&code, 0, true, 0).is_none());
+            if sticky_free { assert_eq!(j.nf, if nosticky_on() { NF_STICKY } else { NF_ALL }, "program {prog}"); }
             b.start(0);
             b.jit_prepare();
             let mut guard = 0;
@@ -2782,6 +2852,11 @@ mod tests {
             // (translated code lands flags / Q / P only where they're read)
             a.jit_land();
             b.jit_land();
+            if sticky_free {
+                if a.status & STICKY_PUSHED != b.status & STICKY_PUSHED { sticky_skipped += 1; }
+                a.status &= !STICKY_PUSHED;
+                b.status &= !STICKY_PUSHED;
+            }
             if !same(&a, &b) || da != db {
                 for k in 0..n { let w = u64::from_le_bytes(code[8 * k..8 * k + 8].try_into().unwrap()); eprintln!("  {:08X} {:08X}", (w >> 32) as u32, w as u32); }
                 for reg in 0..32 { if a.vf[reg] != b.vf[reg] { eprintln!("  vf{reg} {:08X?} / {:08X?}", a.vf[reg], b.vf[reg]); } }
@@ -2789,6 +2864,7 @@ mod tests {
                     a.vi, b.vi, a.acc, b.acc, a.mac, b.mac, a.status, b.status, a.clip, b.clip, a.cycle, b.cycle, a.pc, b.pc, a.q, b.q, da == db);
             }
         }
+        if sticky_free && nosticky_on() { assert!(sticky_skipped > progs / 20, "sticky bits skipped in {sticky_skipped} of {progs} programs"); }
     }
     /// VU0 micro mode reaches VU1's registers at qw 400h+ (Arc the Lad sets VU1 vf30 this
     /// way), in the interpreter and translated code alike

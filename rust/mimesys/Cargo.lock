@@ -666,6 +666,7 @@ dependencies = [
  "cranelift-module",
  "godot",
  "godot-binary-serialization",
+ "region",
  "serde",
  "serde_bytes",
 ]

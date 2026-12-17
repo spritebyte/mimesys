@@ -28,7 +28,9 @@ pub struct Xbus {
     pub read_status_pending: bool,
     #[serde(skip)]
     pub cmd_log: Vec<String>,
-    pub media_access: bool
+    pub media_access: bool,
+    #[serde(skip)]
+    pub cmd_count: u32,
 }
 
 impl Xbus {
@@ -46,6 +48,7 @@ impl Xbus {
             cmd_log: Vec::new(),
             read_status_pending: false,
             media_access,
+            cmd_count: 0,
         }
     }
 
@@ -59,6 +62,7 @@ impl Xbus {
         self.irq_pending = false;
         self.read_status_pending = false;
         self.media_access = self.disc.is_some();
+        self.cmd_count = 0;
     }
 
     pub fn take_irq(&mut self) -> bool {
@@ -171,6 +175,7 @@ impl Xbus {
         self.status_fifo.clear();
         self.read_status_pending = false;
         let st = self.cd_status_byte();
+        self.cmd_count += 1;
 
         match cmd[0] {
             // 0x10: Read Data (cmd[1..4] = MSF, cmd[4..6] = sector count)
@@ -263,12 +268,13 @@ impl Xbus {
         {
             self.irq_pending = true;
         }
-        if self.cmd_log.len() < 40 {
-            self.cmd_log.push(format!(
-                "dev={:02X} cmd={:02X?} st={st:02X} -> stat={} data={}",
-                self.selected_dev, cmd, self.status_fifo.len(), self.data_fifo.len()
-            ));
+        if self.cmd_log.len() >= 30 {
+            self.cmd_log.remove(0);
         }
+        self.cmd_log.push(format!(
+            "#{:04} dev={:02X} cmd={:02X?} st={st:02X} -> stat={} data={}",
+            self.cmd_count, self.selected_dev, cmd, self.status_fifo.len(), self.data_fifo.len()
+        ));
     }
 
     pub fn complete_read_status(&mut self) {

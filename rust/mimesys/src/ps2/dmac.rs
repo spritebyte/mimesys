@@ -539,7 +539,7 @@ impl Dmac {
                     if n == VIF1 && self.vif1_credit != u32::MAX { k = k.min(self.vif1_credit as usize); }
                     if k > 0 {
                         let out = if n == VIF1 { &mut self.vif1_out } else { &mut self.vif0_out };
-                        out.extend(ram[o..o + 16 * k].chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+                        extend_words(out, &ram[o..o + 16 * k]);
                         if room != u32::MAX { if n == VIF1 { self.vif1_room -= k as u32 } else { self.vif0_room -= k as u32 } }
                         if n == VIF1 && self.vif1_credit != u32::MAX { self.vif1_credit -= k as u32; }
                         let c = &mut self.ch[n];
@@ -1078,4 +1078,19 @@ fn bulk_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("PS2_DMA_BULK").map_or(true, |v| v != "0"))
         && !crate::common::cpu::r5900::tl_on() && crate::common::cpu::r5900::value_trace().is_none() && !crate::common::cpu::r5900::src_track()
+}
+
+/// `bytes` (a multiple of 4) onto `out` as little-endian words, in one copy
+pub(crate) fn extend_words(out: &mut Vec<u32>, bytes: &[u8]) {
+    let n = bytes.len() / 4;
+    if cfg!(target_endian = "little") {
+        out.reserve(n);
+        // SAFETY: room for n more words was reserved; any bytes are valid u32s
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().add(out.len()) as *mut u8, 4 * n);
+            out.set_len(out.len() + n);
+        }
+    } else {
+        out.extend(bytes.chunks_exact(4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])));
+    }
 }

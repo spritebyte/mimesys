@@ -48,10 +48,8 @@ pub struct ThreeDoBus {
     pub xbus_dma_delay: u32,
     #[serde(skip)]
     pub xbus_dma_count: u32,
-    #[serde(skip)]
-    pub trace_dipir: bool,
-    #[serde(skip)]
-    pub mmio_event: Option<(char, u32, u32)>,
+    pub dspp_accum: u32,
+    pub dspp_frame_accum: u32,
 }
 
 struct BitReader<'a> {
@@ -110,8 +108,8 @@ impl ThreeDoBus {
             pbus_pending_job: None,
             xbus_dma_delay: 0,
             xbus_dma_count: 0,
-            trace_dipir: false,
-            mmio_event: None,
+            dspp_accum: 0,
+            dspp_frame_accum: 0,
         }
     }
 
@@ -128,6 +126,8 @@ impl ThreeDoBus {
         self.pbus_pending_job = None;
         self.xbus_dma_delay = 0;
         self.xbus_dma_count = 0;
+        self.dspp_accum = 0;
+        self.dspp_frame_accum = 0;
     }
 
     /// Re-attach non-serialized assets after loading a save state.
@@ -152,6 +152,7 @@ impl ThreeDoBus {
             }
         }
         self.step_xbus_dma(delta);
+        self.step_dspp_dma(delta);
     }
 
     #[inline]
@@ -179,7 +180,6 @@ impl ThreeDoBus {
             }
             0x0318_0000..=0x031B_FFFF => { val = 0; }, // Slowbus 2 / Diag
             0x0320_0000..=0x0320_FFFF => {
-                // Latch 2 KB VRAM page (512 pages * 2048 bytes = 1 MB VRAM)
                 self.sport_src = (a & 0x07FC) << 9;
                 val = 0;
             }
@@ -198,27 +198,13 @@ impl ThreeDoBus {
                 val = 0;
             }
         }
-if self.trace_dipir
-    && (0x0330_0000..=0x034F_FFFF).contains(&a)
-    && a != 0x0340_0034
-    && !(0x0340_0100..=0x0340_017F).contains(&a)
-    && !(0x0340_C000..=0x0340_C0FF).contains(&a)
-{
-    self.mmio_event = Some(('R', a, val)); // or 'W'
-}
+        
         val
     }
 
     fn write32_raw(&mut self, addr: u32, val: u32) {
         let a = addr & !3;
-if self.trace_dipir
-    && (0x0330_0000..=0x034F_FFFF).contains(&a)
-    && a != 0x0340_0034
-    && !(0x0340_0100..=0x0340_017F).contains(&a)
-    && !(0x0340_C000..=0x0340_C0FF).contains(&a)
-{
-            self.mmio_event = Some(('W', a, val));
-        }
+
         match a {
             0x0000_0000..=0x001F_FFFF => {
                 self.rom_overlay = false;
@@ -321,7 +307,7 @@ if self.trace_dipir
         }
 
         self.madam.pbus_in_addr = in_addr.wrapping_add(count as u32);
-        self.clio.irq0_bits |= 1 << 30;
+        self.clio.raise_irq1(0);
     }
 
     fn cel_read8(&self, addr: u32) -> u8 {
@@ -418,6 +404,9 @@ if self.trace_dipir
             if !skip && src_ptr != 0 {
                 let packed = (flags & (1 << 9)) != 0;
                 let use_av = (flags & (1 << 10)) != 0;
+                let pxor = (flags & (1 << 11)) != 0;
+                let noblk = (flags & (1 << 4)) != 0;
+                let pluta = flags & 0xF;
                 let (pre0, pre1, data_ptr) = if (flags & (1 << 22)) != 0 {
                     (
                         self.cel_read32(cur_ccb.wrapping_add(0x34)),
@@ -429,12 +418,27 @@ if self.trace_dipir
                 } else {
                     (self.cel_read32(src_ptr), self.cel_read32(src_ptr.wrapping_add(4)), src_ptr.wrapping_add(8))
                 };
+                if self.trace_mmio && flags == 0x7FE7_C420 {
+                    static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        println!("--- SSF2T CCB @ {cur_ccb:08X} (src={src_ptr:08X}) ---");
+                        for off in (0..0x40u32).step_by(4) {
+                            println!("  +{off:02X}: {:08X}", self.cel_read32(cur_ccb.wrapping_add(off)));
+                        }
+                        println!("  src[0..4]: {:08X} {:08X} {:08X} {:08X}",
+                            self.cel_read32(src_ptr),
+                            self.cel_read32(src_ptr.wrapping_add(4)),
+                            self.cel_read32(src_ptr.wrapping_add(8)),
+                            self.cel_read32(src_ptr.wrapping_add(12)),
+                        );
+                    }
+                }
                 if self.trace_mmio {
                     self.cel_log.insert((flags, pixc, pre0, pre1));
                 }
 
                 let bpp: u8 = match pre0 & 0x7 {
-                    1 => 1,
+                    0 | 1 => 1,
                     2 => 2,
                     3 => 4,
                     4 => 6,
@@ -443,18 +447,21 @@ if self.trace_dipir
                     _ => 0,
                 };
                 if bpp > 0 {
+                    let mut raw_hist = [0u32; 64];
+
                     let uncoded = (pre0 & (1 << 4)) != 0;
-                    let bgnd = ((flags & (1 << 5)) != 0) || ((pre0 & (1 << 3)) != 0);
+                    let rep8 = (pre0 & (1 << 3)) != 0;
+                    let bgnd = ((flags & (1 << 5)) != 0) || ((pre0 & (1 << 30)) != 0);
                     let skipx = ((pre0 >> 24) & 0xF) as usize;
                     let vcnt = (((pre0 >> 6) & 0x3FF) as usize) + 1;
                     let pover = (flags >> 7) & 0x3;
                     let lrform = !packed && bpp == 16 && (pre1 & (1 << 11)) != 0;
 
-                    let decode_texel = |raw: u32| -> Option<(u16, u8)> {
-                        if !bgnd && raw == 0 {
-                            return None;
-                        }
+                    let mut decode_texel = |raw: u32| -> Option<(u16, u8, u8)> {
                         if uncoded {
+                            if !bgnd && raw == 0 {
+                                return None;
+                            }
                             if bpp == 16 {
                                 let rgb = (raw & 0x7FFF) as u16;
                                 let pmode = match pover {
@@ -462,21 +469,46 @@ if self.trace_dipir
                                     3 => 1,
                                     _ => ((raw >> 15) & 1) as u8,
                                 };
-                                Some((rgb, pmode))
+                                Some((rgb, pmode, 0))
                             } else {
-                                let r = ((raw >> 5) & 0x7) << 2;
-                                let g = ((raw >> 2) & 0x7) << 2;
-                                let b = (raw & 0x3) << 3;
-                                Some((((r << 10) | (g << 5) | b) as u16, 0))
+                                let r3 = (raw >> 5) & 0x7;
+                                let g3 = (raw >> 2) & 0x7;
+                                let b2 = raw & 0x3;
+                                let (r, g, b) = if rep8 {
+                                    ((r3 << 2) | (r3 >> 1), (g3 << 2) | (g3 >> 1), (b2 << 3) | (b2 << 1) | (b2 >> 1))
+                                } else {
+                                    (r3 << 2, g3 << 2, b2 << 3)
+                                };
+                                let pmode = match pover {
+                                    2 => 0,
+                                    3 => 1,
+                                    _ => 0,
+                                };
+                                Some((((r << 10) | (g << 5) | b) as u16, pmode, 0))
                             }
                         } else {
-                            let idx = (raw & 0x1F) as usize;
+                            let idx = match bpp {
+                                1 => (((pluta & 0xF) << 1) | (raw & 1)) as usize,
+                                2 => (((pluta & 0xE) << 1) | (raw & 3)) as usize,
+                                4 => (((pluta & 0x8) << 1) | (raw & 0xF)) as usize,
+                                _ => (raw & 0x1F) as usize,
+                            };
+                            let entry = plut[idx];
+                            let dec_pmode = if bpp == 6 {
+                                ((raw >> 5) & 1) as u8
+                            } else {
+                                ((entry >> 15) & 1) as u8
+                            };
+                            if !bgnd && (entry & 0x7FFF) == 0 && dec_pmode == 0 {
+                                return None;
+                            }
                             let pmode = match pover {
                                 2 => 0,
                                 3 => 1,
-                                _ => if bpp >= 6 { ((raw >> 5) & 1) as u8 } else { ((plut[idx] >> 15) & 1) as u8 },
+                                _ => dec_pmode,
                             };
-                            Some((plut[idx] & 0x7FFF, pmode))
+                            let amv = if bpp == 8 { ((raw >> 5) & 0x7) as u8 } else { 0 };
+                            Some((entry & 0x7FFF, pmode, amv))
                         }
                     };
 
@@ -491,7 +523,7 @@ if self.trace_dipir
                     let mut line_ptr = data_ptr;
 
                     for ty in 0..total_rows {
-                        let mut row_pixels: Vec<Option<(u16, u8)>> = Vec::with_capacity(unpacked_width.min(512));
+                        let mut row_pixels: Vec<Option<(u16, u8, u8)>> = Vec::with_capacity(unpacked_width.min(512));
                         if lrform {
                             // Even row = upper 16 bits of each 32-bit word; odd row = lower 16 bits
                             let odd = (ty & 1) as u32;
@@ -553,47 +585,81 @@ if self.trace_dipir
                         let ty_i = ty as i64;
                         let rx = xpos + ty_i * vdx;
                         let ry = ypos + ty_i * vdy;
-                        let rhdx = (hdx + ty_i * hddx) >> 4; // 12.20 -> 16.16
-                        let rhdy = (hdy + ty_i * hddy) >> 4;
+                        let cur_hdx = hdx + ty_i * hddx; // 12.20
+                        let cur_hdy = hdy + ty_i * hddy;
+                        let next_rx = xpos + (ty_i + 1) * vdx;
+                        let next_ry = ypos + (ty_i + 1) * vdy;
+                        let next_hdx = hdx + (ty_i + 1) * hddx;
+                        let next_hdy = hdy + (ty_i + 1) * hddy;
 
                         for (tx, texel) in row_pixels.into_iter().enumerate() {
-                            let Some((rgb, pmode)) = texel else { continue };
+                            let Some((rgb, pmode, amv)) = texel else { continue };
                             let tx_i = tx as i64;
-                            let x00 = rx + tx_i * rhdx;
-                            let y00 = ry + tx_i * rhdy;
-                            let x10 = x00 + rhdx;
-                            let y10 = y00 + rhdy;
-                            let x01 = x00 + vdx;
-                            let y01 = y00 + vdy;
-                            let x11 = x10 + vdx;
-                            let y11 = y10 + vdy;
+                            let x00 = rx + ((tx_i * cur_hdx) >> 4);
+                            let y00 = ry + ((tx_i * cur_hdy) >> 4);
+                            let x10 = rx + (((tx_i + 1) * cur_hdx) >> 4);
+                            let y10 = ry + (((tx_i + 1) * cur_hdy) >> 4);
+                            let x01 = next_rx + ((tx_i * next_hdx) >> 4);
+                            let y01 = next_ry + ((tx_i * next_hdy) >> 4);
+                            let x11 = next_rx + (((tx_i + 1) * next_hdx) >> 4);
+                            let y11 = next_ry + (((tx_i + 1) * next_hdy) >> 4);
 
-                            let raw_min_x = (x00.min(x10).min(x01).min(x11) >> 16) as i32;
-                            let raw_max_x = ((x00.max(x10).max(x01).max(x11) - 1) >> 16).max(raw_min_x as i64) as i32;
-                            let raw_min_y = (y00.min(y10).min(y01).min(y11) >> 16) as i32;
-                            let raw_max_y = ((y00.max(y10).max(y01).max(y11) - 1) >> 16).max(raw_min_y as i64) as i32;
+                            let x_min_fp = x00.min(x10).min(x01).min(x11);
+                            let x_max_fp = x00.max(x10).max(x01).max(x11);
+                            let y_min_fp = y00.min(y10).min(y01).min(y11);
+                            let y_max_fp = y00.max(y10).max(y01).max(y11);
 
-                            // Reject completely offscreen texels before clamping
-                            if raw_max_x < 0 || raw_min_x > clip_xmax || raw_max_y < 0 || raw_min_y > clip_ymax {
+                            let raw_min_x = ((x_min_fp + 0x7FFF) >> 16) as i32;
+                            let raw_max_x = ((x_max_fp - 0x8001) >> 16) as i32;
+                            let raw_min_y = ((y_min_fp + 0x7FFF) >> 16) as i32;
+                            let raw_max_y = ((y_max_fp - 0x8001) >> 16) as i32;
+
+                            // Reject degenerate or offscreen texels before clamping
+                            if raw_min_x > raw_max_x
+                                || raw_min_y > raw_max_y
+                                || raw_max_x < 0
+                                || raw_min_x > clip_xmax
+                                || raw_max_y < 0
+                                || raw_min_y > clip_ymax
+                            {
                                 continue;
                             }
                             let min_x = raw_min_x.max(0);
                             let max_x = raw_max_x.min(clip_xmax);
                             let min_y = raw_min_y.max(0);
                             let max_y = raw_max_y.min(clip_ymax);
-
                             let cfg = if pmode == 1 { (pixc >> 16) as u16 } else { pixc as u16 };
                             let prim_fb = (cfg & 0x8000) != 0;
-                            let mf = (((cfg >> 10) & 0x7) + 1) as i32;
-                            let df = match (cfg >> 8) & 0x3 {
+                            let ms = (cfg >> 13) & 0x3;
+                            let ccb_mf = (((cfg >> 10) & 0x7) + 1) as i32;
+                            let ccb_df = match (cfg >> 8) & 0x3 {
                                 0 => 16,
                                 1 => 2,
                                 2 => 4,
                                 _ => 8,
                             };
                             let sec_src = (cfg >> 6) & 0x3;
-                            let av = if use_av { ((cfg >> 1) & 0x1F) as i32 } else { 0 };
+                            let av_bits = ((cfg >> 1) & 0x1F) as i32;
                             let div2 = (cfg & 1) != 0;
+
+                            let sdv = if use_av {
+                                match (av_bits >> 3) & 0x3 {
+                                    1 => 2,
+                                    2 => 4,
+                                    _ => 1,
+                                }
+                            } else {
+                                1
+                            };
+                            let wrap = use_av && (av_bits & 0x04) != 0;
+                            let sign_ext = use_av && (av_bits & 0x02) != 0;
+                            let sub = use_av && (av_bits & 0x01) != 0;
+
+                            let cel_c = [
+                                ((rgb >> 10) & 0x1F) as i32,
+                                ((rgb >> 5) & 0x1F) as i32,
+                                (rgb & 0x1F) as i32,
+                            ];
 
                             for sy in min_y..=max_y {
                                 for sx in min_x..=max_x {
@@ -602,32 +668,64 @@ if self.trace_dipir
                                         + (sx as usize) * 4
                                         + ((sy as usize) & 1) * 2;
                                     if voff + 2 <= self.vram.len() {
-                                        let dst = u16::from_be_bytes([self.vram[voff], self.vram[voff + 1]]);
-                                        let out_px = if cfg == 0x1F00 || cfg == 0x1F40 {
+                                        let mut out_px = if !pxor && (cfg == 0x1F00 || (cfg == 0x1F40 && !use_av)) {
                                             rgb
                                         } else {
-                                            let p = if prim_fb { dst } else { rgb };
-                                            let (pr, pg, pb) = (
-                                                (((p >> 10) & 0x1F) as i32 * mf) / df,
-                                                (((p >> 5) & 0x1F) as i32 * mf) / df,
-                                                ((p & 0x1F) as i32 * mf) / df,
-                                            );
-                                            let (sr, sg, sb) = match sec_src {
-                                                1 => (av, av, av),
-                                                2 => (((dst >> 10) & 0x1F) as i32, ((dst >> 5) & 0x1F) as i32, (dst & 0x1F) as i32),
-                                                3 => (((rgb >> 10) & 0x1F) as i32, ((rgb >> 5) & 0x1F) as i32, (rgb & 0x1F) as i32),
-                                                _ => (0, 0, 0),
-                                            };
-                                            let (mut r, mut g, mut b) = (pr + sr, pg + sg, pb + sb);
-                                            if div2 {
-                                                r >>= 1;
-                                                g >>= 1;
-                                                b >>= 1;
+                                            let dst = u16::from_be_bytes([self.vram[voff], self.vram[voff + 1]]);
+                                            let dst_c = [
+                                                ((dst >> 10) & 0x1F) as i32,
+                                                ((dst >> 5) & 0x1F) as i32,
+                                                (dst & 0x1F) as i32,
+                                            ];
+                                            let prim_c = if prim_fb { dst_c } else { cel_c };
+                                            let mut res = [0u16; 3];
+                                            for i in 0..3 {
+                                                let (mf, df) = match ms {
+                                                    1 => ((amv as i32) + 1, ccb_df),
+                                                    2 => (
+                                                        ((cel_c[i] >> 2) & 0x7) + 1,
+                                                        match cel_c[i] & 0x3 {
+                                                            0 => 16,
+                                                            1 => 2,
+                                                            2 => 4,
+                                                            _ => 8,
+                                                        },
+                                                    ),
+                                                    3 => (((cel_c[i] >> 2) & 0x7) + 1, ccb_df),
+                                                    _ => (ccb_mf, ccb_df),
+                                                };
+                                                let p = (prim_c[i] * mf) / df;
+                                                let mut s = match sec_src {
+                                                    1 => if use_av { 0 } else { av_bits },
+                                                    2 => dst_c[i],
+                                                    3 => cel_c[i],
+                                                    _ => 0,
+                                                };
+                                                if sign_ext && s >= 16 {
+                                                    s -= 32;
+                                                }
+                                                s /= sdv;
+                                                let mut v = if pxor {
+                                                    p ^ s
+                                                } else if sub {
+                                                    p - s
+                                                } else {
+                                                    p + s
+                                                };
+                                                if div2 {
+                                                    v >>= 1;
+                                                }
+                                                res[i] = if wrap {
+                                                    (v & 31) as u16
+                                                } else {
+                                                    v.clamp(0, 31) as u16
+                                                };
                                             }
-                                            (((r.clamp(0, 31) as u16) << 10)
-                                                | ((g.clamp(0, 31) as u16) << 5)
-                                                | (b.clamp(0, 31) as u16))
+                                            (res[0] << 10) | (res[1] << 5) | res[2]
                                         };
+                                        if !noblk && out_px == 0 {
+                                            out_px = 0x0400;
+                                        }
                                         self.vram[voff..voff + 2].copy_from_slice(&out_px.to_be_bytes());
                                     }
                                 }
@@ -697,6 +795,57 @@ if self.trace_dipir
         }
     }
 
+    fn step_dspp_dma(&mut self, delta: u32) {
+        // Advance enabled DSPP DMA channels by 4 bytes every ~567 CPU cycles (44.1 kHz 16-bit mono)
+        const WORD_CYCLES: u32 = 567;
+        const FRAME_CYCLES: u32 = 283;
+        self.dspp_frame_accum += delta;
+        while self.dspp_frame_accum >= FRAME_CYCLES {
+            self.dspp_frame_accum -= FRAME_CYCLES;
+            self.clio.dspp_frame_count = self.clio.dspp_frame_count.wrapping_add(1);
+        }
+
+        self.dspp_accum += delta;
+        while self.dspp_accum >= WORD_CYCLES {
+            self.dspp_accum -= WORD_CYCLES;
+            for ch in 0..17 {
+                let en_bit = if ch < 13 { 1u32 << ch } else { 1u32 << (16 + (ch - 13)) };
+                if (self.clio.dma_enable & en_bit) == 0 {
+                    continue;
+                }
+                let d = &mut self.madam.dspp_dma[ch];
+                if d.cur_addr == 0 || (d.cur_len as i32) < 0 {
+                    continue;
+                }
+                // Skip Audio Folio's parked 32-byte silence/sink ring buffers
+                let is_dummy_loop = d.next_addr != 0
+                    && d.next_len <= 0x20
+                    && d.cur_len <= 0x20
+                    && d.cur_addr >= d.next_addr
+                    && d.cur_addr <= d.next_addr.wrapping_add(0x24);
+                if is_dummy_loop {
+                    continue;
+                }
+                d.cur_addr = d.cur_addr.wrapping_add(4);
+                d.cur_len = d.cur_len.wrapping_sub(4);
+                if (d.cur_len as i32) < 0 {
+                    if d.next_addr != 0 && (d.next_len as i32) >= 0 {
+                        d.cur_addr = d.next_addr;
+                        d.cur_len = d.next_len;
+                    } else {
+                        d.cur_len = 0xFFFF_FFFC;
+                        self.clio.dma_enable &= !en_bit;
+                    }
+                    if ch < 13 {
+                        self.clio.irq0_bits |= 1u32 << (16 + ch);
+                    } else {
+                        self.clio.irq1_bits |= 1u32 << (ch - 13);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn read8_peek(&self, addr: u32) -> u8 {
         ((self.read32_peek(addr & !3) >> (24 - (addr & 3) * 8)) & 0xFF) as u8
     }
@@ -707,7 +856,10 @@ impl ArmBus for ThreeDoBus {
         self.charge(access);
         match addr {
             0x0000_0000..=0x000F_FFFF if self.rom_overlay => self.bios[addr as usize],
-            0x0000_0000..=0x001F_FFFF => self.dram[(addr as usize) & (DRAM_SIZE - 1)],
+            0x0000_0000..=0x001F_FFFF => {
+                let v = self.dram[(addr as usize) & (DRAM_SIZE - 1)];
+                v
+            }
             0x0020_0000..=0x002F_FFFF => self.vram[(addr as usize - 0x0020_0000) & (VRAM_SIZE - 1)],
             0x0300_0000..=0x030F_FFFF => self.bios[(addr as usize - 0x0300_0000) & (BIOS_SIZE - 1)],
             _ => {

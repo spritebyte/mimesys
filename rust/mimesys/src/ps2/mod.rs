@@ -48,7 +48,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0475";
+const PATCH: &str = "0482";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -167,6 +167,10 @@ pub struct Ps2System {
     /// the EE's JIT (off: PS2_NOJIT=1)
     jit: crate::common::cpu::r5900::jit::Jit,
     jit_on: bool,
+    /// the IOP's JIT (off: PS2_IOP_JIT=0, PS2_NOJIT=1, and while IOP debugging is on)
+    iop_jit: crate::common::cpu::r3000::jit::IopJit,
+    iop_jit_on: bool,
+    iop_jit_last: (u64, u64),
     last_report: Option<(std::time::Instant, u64, u64, u64, u64, u64, u64, u64, u64)>,
 }
 
@@ -310,6 +314,13 @@ impl Ps2System {
             last_report: None,
             jit: Default::default(),
             jit_on: std::env::var_os("PS2_NOJIT").is_none() && !crate::common::cpu::r5900::watching(),
+            iop_jit: {
+                let mut j = crate::common::cpu::r3000::jit::IopJit::default();
+                if !cfg!(test) && crate::common::cpu::r3000::jit::bg_on() { j.use_background(); }
+                j
+            },
+            iop_jit_last: (0, 0),
+            iop_jit_on: std::env::var_os("PS2_NOJIT").is_none() && crate::common::cpu::r3000::jit::on() && !hw::iop_watch_any(),
         };
         s.reset_cpus();
         // EE blocks translated on their own thread (0471; `PS2_EE_JIT_BG=0`: here). Tests
@@ -424,6 +435,20 @@ impl Ps2System {
             } else {
                 // (instruction fetches from IOP RAM skip the bus, which reads the same)
                 self.iop.set_fetch_ram(&self.hw.iop_ram);
+                // translated blocks (none of the per-instruction debugging on)
+                let jit = self.iop_jit_on && self.iop_pcs.is_empty() && self.iop_prof.is_none() && self.iop_win.is_none()
+                    && !iop_dma::iop_wr_on();
+                if jit && self.iop_owed >= 8 {
+                    let ram = self.hw.iop_ram.as_mut_ptr();
+                    let len = self.hw.iop_ram.len();
+                    // SAFETY: the IOP RAM stays where it is while the bus (which also reaches
+                    // it) is borrowed here; the JIT reads and writes it as the bus would
+                    let ram = unsafe { std::slice::from_raw_parts_mut(ram, len) };
+                    let mut bus = IopView(&mut self.hw);
+                    let n = self.iop_jit.run(&mut self.iop, &mut bus, ram, (self.iop_owed / 8) as u32);
+                    self.iop_owed -= 8 * n as i64;
+                    iop_cycles += n;
+                }
                 let mut bus = IopView(&mut self.hw);
                 while self.iop_owed >= 8 {
                     if !self.iop_pcs.is_empty() && self.iop_pcs.contains(&self.iop.pc)
@@ -666,7 +691,7 @@ impl Ps2System {
                 let at: Vec<String> = calls.iter().enumerate().map(|(k, &n)| format!("{}-{} {:.0}%", k * 32, k * 32 + 31, 100.0 * n as f64 / total)).collect();
                 crate::dlog!("PS2:   VU1 thread waits by reason (ms / waits a frame): {} | VU1 programs queued by line: {} (vblank at {}) | its GS data fed to the GS {:.1} ms a frame | runs into the next frame: {}",
                     if why.is_empty() { "none".to_string() } else { why.join(", ") }, at.join(" "), VBLANK_LINE,
-                    (mt.feed_ns - self.mt_feed_last) as f64 / frames / 1e6, if mtvu::lag() { "yes (PS2_MTVU_LAG=0 turns it off)" } else { "no" });
+                    (mt.feed_ns - self.mt_feed_last) as f64 * hclock::ns_per_tick() / frames / 1e6, if mtvu::lag() { "yes (PS2_MTVU_LAG=0 turns it off)" } else { "no" });
                 self.mt_feed_last = mt.feed_ns;
                 self.mt_why_last = mt.why;
                 self.mt_calls_last = mt.calls_at;
@@ -682,6 +707,26 @@ impl Ps2System {
                 ms(3, self.host_ns[3]), ms(0, self.host_ns[0]), ms(1, self.host_ns[1]), ms(2, self.host_ns[2]), ms(4, vu),
                 (ipu - self.ipu_ns_last) as f64 * tk / frames / 1e6, (cur.6 - gs0) as f64 / frames / 1e6,
                 ms(3, self.host_ns[3]) - ms(0, self.host_ns[0]) - ms(1, self.host_ns[1]) - ms(2, self.host_ns[2]));
+            {
+                let j = &self.iop_jit;
+                let (r, st) = (j.runs - self.iop_jit_last.0, j.stepped - self.iop_jit_last.1);
+                let state = if !self.iop_jit_on { "off (PS2_IOP_JIT=0, PS2_NOJIT or PS2_IOP_WATCH)" }
+                    else if !self.iop_pcs.is_empty() || self.iop_prof.is_some() || self.iop_win.is_some() || iop_dma::iop_wr_on() {
+                        "off while IOP debugging is on (PS2_IOP_PCS / PS2_IOP_PROFILE / window / PS2_DMA_WATCH)" } else { "on" };
+                crate::dlog!("PS2:   IOP JIT: {} | {:.0} blocks run and {:.0} instructions stepped a frame; {} translated, {} again (code changed)",
+                    state, r as f64 / frames, st as f64 / frames, j.translated, j.stale);
+                self.iop_jit_last = (j.runs, j.stepped);
+                if st > 0 {
+                    let w = j.why.map(|x| x as f64 / frames);
+                    let top: Vec<String> = j.top_stepped(8).iter()
+                        .map(|&(k, n)| format!("{} {:.0}", crate::common::cpu::r3000::jit::op_name(k), n as f64 / frames)).collect();
+                    crate::dlog!("PS2:   IOP JIT stepped a frame: {:.0} can't enter, {:.0} no block, {:.0} too few cycles, {:.0} block stopped | most: {}",
+                        w[0], w[1], w[2], w[3], top.join(", "));
+                }
+                let j = &mut self.iop_jit;
+                j.why = [0; 4];
+                j.ops.fill(0);
+            }
             self.ipu_ns_last = ipu;
         }
         if tick_profile() {
@@ -959,7 +1004,7 @@ impl Ps2System {
                 let (a, b) = (vu.jit_cycles, vu.interp_cycles);
                 crate::dlog!("PS2:   VU{n} JIT: {:.1}% of cycles translated ({} M / {} M interpreted) | {} translated, {} again, {} block runs, {} waiting, epoch {} | status flag unread (FMACs skip it): {} | hot {:X?}",
                     100.0 * a as f64 / (a + b).max(1) as f64, a / 1_000_000, b / 1_000_000, j.translated, j.stale, j.runs, j.in_flight(), j.epoch(),
-                    if j.status_skipped() { "yes" } else { "no" }, j.hot(4));
+                    j.status_mode(), j.hot(4));
             }
         }
         crate::dlog!("PS2:   VIF I-bit interrupts: VIF0 {} VIF1 {} | stalled {} / {} | waiting words {} / {} | ERR {:X} / {:X}",

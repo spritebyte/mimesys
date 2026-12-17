@@ -72,6 +72,12 @@ pub struct Clio {
     pub irq1_clears: u32,
     #[serde(skip)]
     pub dipir_reset: bool,
+    pub dspp_sema: u32,
+    pub dspp_ei: Vec<u16>,
+    pub dspp_imem: Vec<u16>,
+    pub dspp_frame_count: u16,
+    pub dspp_eo: [u16; 16],
+    pub dspp_duck_ei: Option<usize>,
 }
 
 impl Clio {
@@ -104,6 +110,11 @@ impl Clio {
             irq_clears: 0, irq1_clears: 0,
             irq0_counts: [0; 32],
             dipir_reset: false,
+            dspp_sema: 0x0004_0000,
+            dspp_ei: vec![0; 128],
+            dspp_imem: vec![0; 1024],
+            dspp_frame_count: 0,
+            dspp_eo: [0; 16], dspp_duck_ei: None,
         };
         c.reset_clut();
         c
@@ -125,6 +136,11 @@ impl Clio {
         self.framebuffer.fill(0);
         self.audio_out.clear();
         self.dipir_reset = false;
+        self.dspp_sema = 0x0004_0000;
+        self.dspp_ei.fill(0);
+        self.dspp_imem.fill(0);
+        self.dspp_frame_count = 0;
+        self.dspp_eo = [0; 16]; self.dspp_duck_ei = None;
     }
 
     fn reset_clut(&mut self) {
@@ -154,6 +170,13 @@ impl Clio {
     #[inline]
     pub fn fiq_pending(&self) -> bool {
         (self.irq0_effective() & self.irq0_mask_effective()) != 0
+    }
+
+    pub fn raise_irq1(&mut self, bit: u32) {
+        self.irq1_bits |= 1u32 << bit;
+        if (self.irq1_bits & self.irq1_mask) != 0 {
+            self.irq0_bits |= 1u32 << 30;
+        }
     }
 
     /// Advance scanline counter and fire VINT0 / VINT1 when matched.
@@ -252,6 +275,17 @@ impl Clio {
                 }
                 v
             }
+            0x17D0 => self.dspp_sema,
+            0x3400..=0x35FF => {
+                let idx = ((off - 0x3400) >> 2) as usize;
+                self.dspp_ei.get(idx).copied().unwrap_or(0) as u32
+            }
+            0x3C00 => self.dspp_frame_count as u32, // EO[0]: 44.1 kHz DSPP frame counter
+            0x3C04 => 0x0040,                       // EO[1]: DSPP cycles used
+            0x3C08..=0x3C3F => {
+                let idx = ((off - 0x3C00) >> 2) as usize;
+                self.dspp_eo[idx] as u32
+            }
             0x1700..=0x3FFF => 0, // DSPP registers & RAM
             0xC000..=0xC0FF => 0,   // Uncle / FMV probe (not installed)
             _ => return (0, false),
@@ -290,13 +324,33 @@ impl Clio {
             0x0048 => self.irq0_mask |= val,
             0x004C => self.irq0_mask &= !val,
             0x0058 => { },
-            0x0060 => self.irq1_bits |= val,
+            0x0060 => {
+                self.irq1_bits |= val;
+                if (self.irq1_bits & self.irq1_mask) != 0 {
+                    self.irq0_bits |= 1u32 << 30;
+                }
+            },
             0x0064 => { 
                 self.irq1_bits &= !val;
                 self.irq1_clears += 1;
+                if (self.irq1_bits & self.irq1_mask) != 0 {
+                    self.irq0_bits |= 1u32 << 30;
+                } else {
+                    self.irq0_bits &= !(1u32 << 30);
+                }
+            }
+            0x0068 => {
+                self.irq1_mask |= val;
+                if (self.irq1_bits & self.irq1_mask) != 0 {
+                    self.irq0_bits |= 1u32 << 30;
+                }
             },
-            0x0068 => self.irq1_mask |= val,
-            0x006C => self.irq1_mask &= !val,
+            0x006C => {
+                self.irq1_mask &= !val;
+                if (self.irq1_bits & self.irq1_mask) == 0 {
+                    self.irq0_bits &= !(1u32 << 30);
+                }
+            }
             0x0080 => self.adbio = val,
             0x0084 => self.adbctl = val,
             0x0088 => {} // EXPCTL
@@ -319,6 +373,28 @@ impl Clio {
                 xbus.write32(addr, val);
                 if xbus.take_irq() {
                     self.irq0_bits |= IRQ0_EXP;
+                }
+            }
+            0x17D0 => {
+                // Emulate head.dsp servicing the ARM->DSPP I-Mem gateway:
+                // EI[0x0B] = IMemWriteAddr, EI[0x0A] = IMemReadAddr
+                let w_addr = (self.dspp_ei[0x0B] as usize) & 0x3FF;
+                let r_addr = (self.dspp_ei[0x0A] as usize) & 0x3FF;
+                self.dspp_imem[w_addr] = (val & 0xFFFF) as u16;
+                let readback = self.dspp_imem[r_addr] as u32;
+                self.dspp_sema = 0x0004_0000 | readback;
+            }
+            0x3400..=0x35FF => {
+                let idx = ((off - 0x3400) >> 2) as usize;
+                if let Some(slot) = self.dspp_ei.get_mut(idx) {
+                    let v = (val & 0xFFFF) as u16;
+                    *slot = v;
+                    if v == 0x8000 && idx != 0x0A && idx != 0x0B {
+                        self.dspp_duck_ei = Some(idx);
+                    }
+                    if self.dspp_duck_ei == Some(idx) {
+                        self.dspp_eo[9] = v;
+                    }
                 }
             }
             0x1700..=0x3FFF => {}   // DSPP registers & RAM
@@ -347,7 +423,7 @@ impl Clio {
         }
     }
 
-/// Walk the 3DO Video Display List starting at `vdl_addr` (from MADAM 0x0580)
+    /// Walk the 3DO Video Display List starting at `vdl_addr` (from MADAM 0x0580)
     /// and render up to 240 active lines into `self.framebuffer`.
     pub fn render_vdl(&mut self, dram: &[u8], vram: &[u8], vdl_addr: u32) {
         if vdl_addr == 0 {
@@ -369,8 +445,12 @@ impl Clio {
         let mut cur = vdl_addr;
         let mut vdl_line = 0usize;
         let mut guard = 0;
+        let mut fb_addr = 0u32;
+        let mut clut_bypass = false;
+        let stride_bytes = (FRAME_W * 4) as u32;
+        let vram_mask = vram.len() - 1;
 
-        while vdl_line < 16 + FRAME_H && cur != 0 && guard < 256 {
+        while vdl_line < 16 + FRAME_H && cur != 0 && guard < 512 {
             guard += 1;
             let dma_ctrl = read_mem32(cur);
             let cur_fb = read_mem32(cur.wrapping_add(4));
@@ -378,14 +458,29 @@ impl Clio {
             let next_raw = read_mem32(cur.wrapping_add(12));
 
             let raw_lines = (dma_ctrl & 0x1FF) as usize;
+            let cmd_words = ((dma_ctrl >> 9) & 0x3F) as usize;
+            let ld_cur = (dma_ctrl & (1 << 16)) != 0;
+            let rel_next = (dma_ctrl & (1 << 18)) != 0;
+            let dma_en = (dma_ctrl & (1 << 21)) != 0;
+
+            if ld_cur {
+                fb_addr = cur_fb;
+            }
+
+            let next_addr = if rel_next {
+                cur.wrapping_add(16 + (cmd_words as u32) * 4).wrapping_add(next_raw)
+            } else {
+                next_raw
+            };
             let lines = if raw_lines == 0 {
-                (16 + FRAME_H).saturating_sub(vdl_line)
+                if vdl_line == 0 && next_addr != 0 && next_addr != cur {
+                    0
+                } else {
+                    (16 + FRAME_H).saturating_sub(vdl_line)
+                }
             } else {
                 raw_lines
             };
-            let cmd_words = ((dma_ctrl >> 9) & 0x3F) as usize;
-            let dma_en = (dma_ctrl & (1 << 21)) != 0;
-            let rel_next = (dma_ctrl & (1 << 18)) != 0;
 
             for i in 0..cmd_words {
                 let w = read_mem32(cur.wrapping_add(16 + (i as u32) * 4));
@@ -395,6 +490,9 @@ impl Clio {
                         self.clut_r[idx] = ((w >> 16) & 0xFF) as u8;
                         self.clut_g[idx] = ((w >> 8) & 0xFF) as u8;
                         self.clut_b[idx] = (w & 0xFF) as u8;
+                    }
+                    0xC0..=0xCF => {
+                        clut_bypass = (w & 0x0200_0000) != 0;
                     }
                     0xE0 => {
                         self.bg_color = [
@@ -408,40 +506,51 @@ impl Clio {
                 }
             }
 
-            for row in 0..lines {
+            for _ in 0..lines {
                 if vdl_line >= 16 + FRAME_H {
                     break;
                 }
                 if vdl_line >= 16 {
                     let y = vdl_line - 16;
                     let dst_row = y * FRAME_W * 4;
-                    if !dma_en || cur_fb < 0x0020_0000 {
+                    if !dma_en || fb_addr < 0x0020_0000 {
                         for x in 0..FRAME_W {
                             let d = dst_row + x * 4;
                             self.framebuffer[d..d + 4].copy_from_slice(&self.bg_color);
                         }
                     } else {
-                        let pair_base = (cur_fb as usize - 0x0020_0000) + (row >> 1) * FRAME_W * 4;
-                        let odd_off = (row & 1) * 2;
+                        let base = (fb_addr - 0x0020_0000) as usize;
                         for x in 0..FRAME_W {
-                            let off = (pair_base + x * 4 + odd_off) & (vram.len() - 1);
-                            let px = u16::from_be_bytes([vram[off], vram[(off + 1) & (vram.len() - 1)]]);
-                            let r = self.clut_r[((px >> 10) & 0x1F) as usize];
-                            let g = self.clut_g[((px >> 5) & 0x1F) as usize];
-                            let b = self.clut_b[(px & 0x1F) as usize];
+                            let off = (base + x * 4) & vram_mask;
+                            let px = u16::from_be_bytes([vram[off], vram[(off + 1) & vram_mask]]);
+                            let (r, g, b) = if clut_bypass && (px & 0x8000) != 0 {
+                                let r5 = ((px >> 10) & 0x1F) as u8;
+                                let g5 = ((px >> 5) & 0x1F) as u8;
+                                let b5 = (px & 0x1F) as u8;
+                                ((r5 << 3) | (r5 >> 2), (g5 << 3) | (g5 >> 2), (b5 << 3) | (b5 >> 2))
+                            } else {
+                                (
+                                    self.clut_r[((px >> 10) & 0x1F) as usize],
+                                    self.clut_g[((px >> 5) & 0x1F) as usize],
+                                    self.clut_b[(px & 0x1F) as usize],
+                                )
+                            };
                             let d = dst_row + x * 4;
                             self.framebuffer[d..d + 4].copy_from_slice(&[r, g, b, 255]);
                         }
                     }
                 }
+                if dma_en && fb_addr >= 0x0020_0000 {
+                    if (fb_addr & 2) == 0 {
+                        fb_addr = fb_addr.wrapping_add(2);
+                    } else {
+                        fb_addr = (fb_addr - 2).wrapping_add(stride_bytes);
+                    }
+                }
                 vdl_line += 1;
             }
 
-            cur = if rel_next {
-                cur.wrapping_add(16 + (cmd_words as u32) * 4).wrapping_add(next_raw)
-            } else {
-                next_raw
-            };
+            cur = next_addr;
         }
     }
 

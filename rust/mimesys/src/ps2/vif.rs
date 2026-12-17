@@ -42,7 +42,7 @@ impl VifCtx<'_> {
         match self.q.as_deref_mut() {
             Some(q) => match q.last_mut() {
                 Some(Cmd::Gs(2, g)) => g.push(v),
-                _ => { let mut g = super::pool::qs(); g.push(v); q.push(Cmd::Gs(2, g)) }
+                _ => { let mut g = super::pool::qs(); g.reserve(256); g.push(v); q.push(Cmd::Gs(2, g)) }
             },
             None => self.gs.push(v),
         }
@@ -281,6 +281,8 @@ impl Vif {
         let w = &words[..n];
         match self.code >> 24 & 0x7F {
             0x60..=0x7F => {
+                // (room for the whole UNPACK at once, and `fast`'s two padding words)
+                self.buf.reserve(self.left as usize + 2);
                 self.buf.extend_from_slice(w);
                 self.left -= n as u32;
                 if self.left == 0 { self.unpack(cx); }

@@ -910,7 +910,8 @@ impl Compiler {
     fn module(&mut self) -> &mut JITModule {
         if self.module.is_none() {
             let (opt, ra) = jit_flags();
-            let b = JITBuilder::with_flags(&[("opt_level", opt), ("regalloc_algorithm", ra), ("enable_verifier", "false"), ("preserve_frame_pointers", "true")], cranelift_module::default_libcall_names()).expect("host ISA");
+            let mut b = JITBuilder::with_flags(&[("opt_level", opt), ("regalloc_algorithm", ra), ("enable_verifier", "false"), ("preserve_frame_pointers", "true")], cranelift_module::default_libcall_names()).expect("host ISA");
+            crate::common::jit_mem::use_packed(&mut b);
             self.module = Some(JITModule::new(b));
         }
         self.module.as_mut().unwrap()

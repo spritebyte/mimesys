@@ -19,4 +19,5 @@ pub mod debug_log;
 pub mod serde_cell;
 pub mod frame_blend;
 pub mod perf_map;
+pub mod jit_mem;
 pub mod capture;

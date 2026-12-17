@@ -1175,7 +1175,7 @@ impl Hw {
         }
         let pre = gs.events() & EV;
         let mut any = false;
-        let t = (!mt.ready.is_empty()).then(std::time::Instant::now);
+        let t = (!mt.ready.is_empty()).then(super::hclock::ticks);
         'feed: while let Some((path, q)) = mt.ready.pop_front() {
             super::gs::set_feed_path(path);
             gs.set_path(path);
@@ -1195,7 +1195,7 @@ impl Hw {
             }
             super::pool::give_qs(q);
         }
-        if let (true, Some(t)) = (any, t) { mt.feed_ns += t.elapsed().as_nanos() as u64; }
+        if let (true, Some(t)) = (any, t) { mt.feed_ns += super::hclock::ticks().wrapping_sub(t); }
         if fin && mt.ready.is_empty() {
             self.vif1.row = mt.vif.row;
             mt.idle = true;
@@ -1316,6 +1316,8 @@ fn iop_watch() -> &'static [u32] {
 }
 
 #[inline]
+/// IOP RAM watches are set (PS2_IOP_WATCH): stores must go through the bus
+pub fn iop_watch_any() -> bool { !iop_watch().is_empty() }
 fn iop_watch_hit(pa: u32) -> bool { let w = iop_watch(); !w.is_empty() && w.contains(&(pa & !3 & (IOP_RAM_SIZE as u32 - 1))) }
 
 fn iop_watch_note(pa: u32, v: u32) {
