@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use crate::threedo::xbus::Xbus;
+use crate::threedo::dspp::Dspp;
 
 pub const FRAME_W: usize = 320;
 pub const FRAME_H: usize = 240;
@@ -72,12 +73,7 @@ pub struct Clio {
     pub irq1_clears: u32,
     #[serde(skip)]
     pub dipir_reset: bool,
-    pub dspp_sema: u32,
-    pub dspp_ei: Vec<u16>,
-    pub dspp_imem: Vec<u16>,
-    pub dspp_frame_count: u16,
-    pub dspp_eo: [u16; 16],
-    pub dspp_duck_ei: Option<usize>,
+    pub dspp: Dspp,
 }
 
 impl Clio {
@@ -110,11 +106,7 @@ impl Clio {
             irq_clears: 0, irq1_clears: 0,
             irq0_counts: [0; 32],
             dipir_reset: false,
-            dspp_sema: 0x0004_0000,
-            dspp_ei: vec![0; 128],
-            dspp_imem: vec![0; 1024],
-            dspp_frame_count: 0,
-            dspp_eo: [0; 16], dspp_duck_ei: None,
+            dspp: Dspp::new(),
         };
         c.reset_clut();
         c
@@ -136,11 +128,7 @@ impl Clio {
         self.framebuffer.fill(0);
         self.audio_out.clear();
         self.dipir_reset = false;
-        self.dspp_sema = 0x0004_0000;
-        self.dspp_ei.fill(0);
-        self.dspp_imem.fill(0);
-        self.dspp_frame_count = 0;
-        self.dspp_eo = [0; 16]; self.dspp_duck_ei = None;
+        self.dspp.reset();
     }
 
     fn reset_clut(&mut self) {
@@ -237,6 +225,7 @@ impl Clio {
 
     pub fn read32(&mut self, addr: u32, xbus: &mut Xbus) -> (u32, bool) {
         let off = addr & 0xFFFF;
+
         let val = match off {
             0x0000 => 0x0202_0000, // CLIO revision ID (Green/Anvil)
             0x0004 => self.csysbits,
@@ -275,18 +264,40 @@ impl Clio {
                 }
                 v
             }
-            0x17D0 => self.dspp_sema,
+            0x17D0 => self.dspp.host_read_sema(),
+            0x17D4 => self.dspp.sema_ack_data as u32,
+            0x17FC => self.dspp.running as u32,
+            0x1800..=0x1FFF => {
+                let idx = ((off - 0x1800) >> 1) as usize;
+                let hi = self.dspp.nram.get(idx).copied().unwrap_or(0) as u32;
+                let lo = self.dspp.nram.get(idx + 1).copied().unwrap_or(0) as u32;
+                (hi << 16) | lo
+            }
+            0x2000..=0x2FFF => {
+                let idx = ((off - 0x2000) >> 2) as usize;
+                self.dspp.nram.get(idx).copied().unwrap_or(0) as u32
+            }
+            0x3000..=0x30FF => {
+                let idx = ((off - 0x3000) >> 1) as usize;
+                let hi = self.dspp.ei.get(idx).copied().unwrap_or(0) as u32;
+                let lo = self.dspp.ei.get(idx + 1).copied().unwrap_or(0) as u32;
+                (hi << 16) | lo
+            }
+            0x3800..=0x39FF => {
+                let idx = ((off - 0x3800) >> 1) as usize;
+                let hi = self.dspp.eo.get(idx).copied().unwrap_or(0) as u32;
+                let lo = self.dspp.eo.get(idx + 1).copied().unwrap_or(0) as u32;
+                (hi << 16) | lo
+            }
             0x3400..=0x35FF => {
                 let idx = ((off - 0x3400) >> 2) as usize;
-                self.dspp_ei.get(idx).copied().unwrap_or(0) as u32
+                self.dspp.ei.get(idx).copied().unwrap_or(0) as u32
             }
-            0x3C00 => self.dspp_frame_count as u32, // EO[0]: 44.1 kHz DSPP frame counter
-            0x3C04 => 0x0040,                       // EO[1]: DSPP cycles used
-            0x3C08..=0x3C3F => {
+            0x3C00..=0x3FFF => {
                 let idx = ((off - 0x3C00) >> 2) as usize;
-                self.dspp_eo[idx] as u32
+                self.dspp.eo.get(idx).copied().unwrap_or(0) as u32
             }
-            0x1700..=0x3FFF => 0, // DSPP registers & RAM
+            0x1700..=0x3FFF => 0,
             0xC000..=0xC0FF => 0,   // Uncle / FMV probe (not installed)
             _ => return (0, false),
         };
@@ -295,6 +306,7 @@ impl Clio {
 
     pub fn write32(&mut self, addr: u32, val: u32, xbus: &mut Xbus) -> bool {
         let off = addr & 0xFFFF;
+
         match off {
             0x0004 => self.csysbits = val,
             0x0008 => self.vint0 = (val & 0x3FF) as u16,
@@ -367,6 +379,7 @@ impl Clio {
             0x0208 => self.set_timer_flags(8, val, true),
             0x020C => self.set_timer_flags(8, val, false),
             0x0220 => self.timer_prescale = val & 0xFF,
+            0x0300 => self.dspp.flush_fifos(val),
             0x0304 => self.dma_enable |= val,
             0x0308 => self.dma_enable &= !val,
             0x0400..=0x05FF => {
@@ -375,29 +388,41 @@ impl Clio {
                     self.irq0_bits |= IRQ0_EXP;
                 }
             }
-            0x17D0 => {
-                // Emulate head.dsp servicing the ARM->DSPP I-Mem gateway:
-                // EI[0x0B] = IMemWriteAddr, EI[0x0A] = IMemReadAddr
-                let w_addr = (self.dspp_ei[0x0B] as usize) & 0x3FF;
-                let r_addr = (self.dspp_ei[0x0A] as usize) & 0x3FF;
-                self.dspp_imem[w_addr] = (val & 0xFFFF) as u16;
-                let readback = self.dspp_imem[r_addr] as u32;
-                self.dspp_sema = 0x0004_0000 | readback;
+            0x17D0 => self.dspp.host_write_sema(val),
+            0x17E8 => self.dspp.reset_core(),
+            0x17FC => {
+                self.dspp.running = (val & 1) != 0;
+                if !self.dspp.running {
+                    self.dspp.reset_core();
+                }
+            }
+            0x1800..=0x1FFF => {
+                let idx = ((off - 0x1800) >> 1) as usize;
+                if idx + 1 < self.dspp.nram.len() {
+                    self.dspp.nram[idx] = (val >> 16) as u16;
+                    self.dspp.nram[idx + 1] = (val & 0xFFFF) as u16;
+                }
+            }
+            0x2000..=0x2FFF => {
+                let idx = ((off - 0x2000) >> 2) as usize;
+                if idx < self.dspp.nram.len() {
+                    self.dspp.nram[idx] = (val & 0xFFFF) as u16;
+                }
+            }
+            0x3000..=0x30FF => {
+                let idx = ((off - 0x3000) >> 1) as usize;
+                if idx + 1 < self.dspp.ei.len() {
+                    self.dspp.ei[idx] = (val >> 16) as u16;
+                    self.dspp.ei[idx + 1] = (val & 0xFFFF) as u16;
+                }
             }
             0x3400..=0x35FF => {
                 let idx = ((off - 0x3400) >> 2) as usize;
-                if let Some(slot) = self.dspp_ei.get_mut(idx) {
-                    let v = (val & 0xFFFF) as u16;
-                    *slot = v;
-                    if v == 0x8000 && idx != 0x0A && idx != 0x0B {
-                        self.dspp_duck_ei = Some(idx);
-                    }
-                    if self.dspp_duck_ei == Some(idx) {
-                        self.dspp_eo[9] = v;
-                    }
+                if let Some(slot) = self.dspp.ei.get_mut(idx) {
+                    *slot = (val & 0xFFFF) as u16;
                 }
             }
-            0x1700..=0x3FFF => {}   // DSPP registers & RAM
+            0x1700..=0x3FFF => {}
             0xC000..=0xC0FF => {}   // Uncle / FMV probe
             _ => return false,
         }
@@ -554,9 +579,31 @@ impl Clio {
         }
     }
 
+    pub fn push_audio_sample(&mut self, l: i16, r: i16) {
+        self.audio_out.push(l as f32 / 32768.0);
+        self.audio_out.push(r as f32 / 32768.0);
+    }
+
     pub fn generate_audio_frame(&mut self, sample_rate: u32, rate_adjust: f32) {
-        let frames = ((sample_rate as f32 / 60.0) * rate_adjust).round() as usize;
-        self.audio_out.resize(self.audio_out.len() + frames * 2, 0.0);
+        let target = ((sample_rate as f32 / 60.0) * rate_adjust).round().max(1.0) as usize;
+        let have = self.audio_out.len() / 2;
+        if have == 0 {
+            self.audio_out.resize(target * 2, 0.0);
+        } else if have != target {
+            let mut resampled = Vec::with_capacity(target * 2);
+            let step = have as f32 / target as f32;
+            for i in 0..target {
+                let pos = (i as f32 * step).min((have - 1) as f32);
+                let idx = pos as usize;
+                let frac = pos - idx as f32;
+                let next = (idx + 1).min(have - 1);
+                let l = self.audio_out[idx * 2] * (1.0 - frac) + self.audio_out[next * 2] * frac;
+                let r = self.audio_out[idx * 2 + 1] * (1.0 - frac) + self.audio_out[next * 2 + 1] * frac;
+                resampled.push(l);
+                resampled.push(r);
+            }
+            self.audio_out = resampled;
+        }
     }
 
     pub fn drain_audio(&mut self) -> Vec<f32> {

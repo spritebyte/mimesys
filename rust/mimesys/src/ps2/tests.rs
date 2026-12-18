@@ -2920,6 +2920,84 @@ fn vu0_programs_bench() {
     }
 }
 
+/// A VU0 program's dead pushes leave out their sticky status bits until the EE reads
+/// status (CFC2 16) once; from then on they keep them, as the interpreter does
+#[test]
+fn vu0_sticky_bits_wait_for_a_status_read() {
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let up = |e: bool, funct: u32, fd: u32, fs: u32, ft: u32| (e as u32) << 30 | 0xF << 21 | ft << 16 | fs << 11 | fd << 6 | funct;
+    // SUB vf1 = vf5 − vf5 (zero: Z, sticky ZS), then four ADDs vf4 = vf5 + vf5 (positive)
+    // replacing its flags before anything reads them, then MUL vf6 = vf2 × vf3
+    // (negative: S, kept) with E
+    let mut pairs = vec![up(false, 0x2C, 1, 5, 5)];
+    for _ in 0..4 { pairs.push(up(false, 0x28, 4, 5, 5)); }
+    pairs.push(up(true, 0x2A, 6, 2, 3));
+    pairs.push(0x2FF);
+    for (k, &hi) in pairs.iter().enumerate() {
+        h.vu0_code[8 * k..8 * k + 4].copy_from_slice(&0x8000_033Cu32.to_le_bytes());
+        h.vu0_code[8 * k + 4..8 * k + 8].copy_from_slice(&hi.to_le_bytes());
+    }
+    h.vu0.vf[2] = [0xBF80_0000; 4];
+    h.vu0.vf[3] = [0x4000_0000; 4];
+    h.vu0.vf[5] = [0x3F80_0000; 4];
+    h.vu0.jit.0 = Some(Box::new(crate::ps2::vu_jit::VuJit::new_sync()));
+    const ZS: u32 = 1 << 6;
+    // (the last FMAC's S, and its sticky copy, are always there: VU0 never drops status)
+    let mut run = |h: &mut Hw| { h.vu0.status = 0; h.run_vu0(0); assert_eq!(h.vu0.status & 0x82, 0x82, "status {:X}", h.vu0.status); h.vu0.status & ZS != 0 };
+    // (the first runs are interpreted until the block is hot, then translated)
+    let first = run(&mut h);
+    assert!(first, "the interpreter keeps the SUB's sticky zero bit");
+    let jit_runs: Vec<bool> = (0..4).map(|_| run(&mut h)).collect();
+    assert!(h.vu0.jit.0.as_ref().unwrap().translated > 0);
+    let lazy = crate::ps2::vu::vu0_lazy_sticky();
+    assert_eq!(*jit_runs.last().unwrap(), !lazy, "translated: sticky zero bit {:?}", jit_runs);
+    // the EE reads status: translated programs keep sticky bits from then on
+    let _ = h.vu0.ctrl_read(16);
+    assert!(run(&mut h) && run(&mut h), "after a status read the sticky zero bit is kept");
+}
+
+/// Bench (wall time): VCALLMS of Jak's VU0 programs (`VU0_MEM`, `VU0_PCS` as
+/// vu0_programs_bench), with `VU0_POLLUTE` bytes (default 512 KB) of other memory written
+/// between calls as the EE's own work would; prints host ns per call (run_vu0 only)
+#[test]
+#[ignore]
+fn vu0_call_bench() {
+    let mem = std::fs::read(std::env::var("VU0_MEM").expect("VU0_MEM")).unwrap();
+    let n: u32 = std::env::var("MACRO_N").ok().and_then(|v| v.parse().ok()).unwrap_or(20000);
+    let pol: usize = std::env::var("VU0_POLLUTE").ok().and_then(|v| v.parse().ok()).unwrap_or(512 << 10);
+    let pcs: Vec<u32> = std::env::var("VU0_PCS").unwrap_or("0,180,9B8,9D0".into()).split(',')
+        .filter_map(|x| u32::from_str_radix(x.trim(), 16).ok()).collect();
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    h.vu0_code.copy_from_slice(&mem[..4096]);
+    h.vu0_data.copy_from_slice(&mem[4096..8192]);
+    for r in 1..32 { for f in 0..4 { h.vu0.vf[r][f] = 0x3F80_0000 + (r as u32) * 0x1_0000 + f as u32 * 0x100; } }
+    let mut junk = vec![0u64; pol / 8 + 1];
+    // (registers and data restored before each call: results fed back in grow until the
+    // FMACs overflow and take the cold path, which games rarely do)
+    let (vf0, acc0, data0) = (h.vu0.vf, h.vu0.acc, h.vu0_data.clone());
+    // (warm up: translate)
+    for &pc in &pcs { for _ in 0..200 { for r in 1..16 { h.vu0.vi[r] = 0; } h.vu0.vf = vf0; h.run_vu0(pc); } }
+    let mut best = vec![f64::MAX; pcs.len()];
+    for _round in 0..5 {
+        for (k, &pc) in pcs.iter().enumerate() {
+            let mut t = 0u64;
+            for i in 0..n {
+                for r in 1..16 { h.vu0.vi[r] = 0; }
+                h.vu0.vf = vf0;
+                h.vu0.acc = acc0;
+                if i % 64 == 0 { h.vu0_data.copy_from_slice(&data0); }
+                for w in junk.iter_mut().step_by(8) { *w = w.wrapping_add(i as u64); }
+                let t0 = super::hclock::ticks();
+                h.run_vu0(pc);
+                t += super::hclock::ticks().wrapping_sub(t0);
+            }
+            best[k] = best[k].min(t as f64 * super::hclock::ns_per_tick() / n as f64);
+        }
+    }
+    for (k, &pc) in pcs.iter().enumerate() { println!("program {pc:04X}: {:.1} ns a call (best of 5)", best[k]); }
+    std::hint::black_box(&junk);
+}
+
 /// Bench (callgrind): `Ps2System::tick` with nothing to do (no DMA, timers counting),
 /// `IDLE_TICKS` times (default 100 000)
 #[test]

@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+static MAT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static MAT_LOG_CNT: AtomicU32 = AtomicU32::new(0);
+
 // 3DO standard joypad bitmask (active-high, OR with JOYPAD_ID)
 pub const JOYPAD_ID: u16    = 0x8000;
 pub const JOYPAD_DOWN: u16  = 1 << 12;
@@ -60,6 +64,8 @@ pub struct Madam {
     pub xbus_dma_next_addr: u32,
     pub xbus_dma_next_len: u32,
     pub dspp_dma: [DmaChannel; 17],
+    pub mat_regs: Vec<u32>,
+    pub mat_pending: [u32; 4],
 }
 
 impl Madam {
@@ -85,6 +91,8 @@ impl Madam {
             xbus_dma_next_addr: 0,
             xbus_dma_next_len: 0,
             dspp_dma: [DmaChannel::stopped(); 17],
+            mat_regs: vec![0; 128],
+            mat_pending: [0; 4],
         }
     }
 
@@ -111,6 +119,8 @@ impl Madam {
         self.xbus_dma_next_addr = 0;
         self.xbus_dma_next_len = 0;
         self.dspp_dma = [DmaChannel::stopped(); 17];
+        self.mat_regs.fill(0);
+        self.mat_pending = [0; 4];
     }
 
     pub fn take_cel_kick(&mut self) -> bool {
@@ -177,6 +187,9 @@ impl Madam {
             0x0580 => self.vdl_cur,
             0x0584 => self.vdl_next,
             0x05A4 => self.cel_next_ccb,
+            0x0600..=0x07F4 => self.mat_regs[(((addr & 0xFFFF) - 0x0600) as usize) >> 2],
+            0x07F8 => 0, // Matrix Engine status (0 = idle/done)
+            0x07FC => self.mat_regs[0x7F],
             _ => return (0, false),
         };
         (val, true)
@@ -236,8 +249,64 @@ impl Madam {
             0x0584 => self.vdl_next = val,
             0x05A4 => self.cel_next_ccb = val,
             0x0588..=0x05BF => {} // Remaining VDL / XBUS DMA regs
+            0x0600..=0x07F4 => {
+                self.mat_regs[((off - 0x0600) as usize) >> 2] = val;
+            }
+            0x07F8 => {}
+            0x07FC => {
+                self.mat_regs[0x7F] = val;
+                self.run_matrix_engine(val);
+            }
             _ => return false,
         }
         true
+    }
+
+    fn run_matrix_engine(&mut self, cmd: u32) {
+        // 1-stage pipeline: commit previous operation's result to 0x0660..=0x066C
+        self.mat_regs[0x18..0x1C].copy_from_slice(&self.mat_pending);
+
+        let regs = &self.mat_regs;
+        let m = |idx: usize| regs[idx] as i32 as i64;
+        let b = |idx: usize| regs[0x10 + idx] as i32 as i64; // 0x640..0x64C
+
+        let mut out = [0u32; 4];
+        match cmd & 0x3 {
+            0 => return, // Flush / NOP: committed pending output above
+            1 => {
+                // 4x4 matrix * column vector (16.16 fixed-point): A[j] = row j dot B
+                for j in 0..4 {
+                    let row = j * 4;
+                    let sum = m(row) * b(0)
+                        + m(row + 1) * b(1)
+                        + m(row + 2) * b(2)
+                        + m(row + 3) * b(3);
+                    out[j] = (sum >> 16) as i32 as u32;
+                }
+            }
+            2 => {
+                // 3x3 matrix * column vector (16.16 fixed-point): A[j] = row j dot B
+                for j in 0..3 {
+                    let row = j * 4;
+                    let sum = m(row) * b(0) + m(row + 1) * b(1) + m(row + 2) * b(2);
+                    out[j] = (sum >> 16) as i32 as u32;
+                }
+            }
+            _ => {
+                // 3x3 matrix * column vector + perspective divide (x*N / (z+D), y*N / (z+D), z)
+                let x = (m(0) * b(0) + m(1) * b(1) + m(2) * b(2)) >> 16;
+                let y = (m(4) * b(0) + m(5) * b(1) + m(6) * b(2)) >> 16;
+                let z = (m(8) * b(0) + m(9) * b(1) + m(10) * b(2)) >> 16;
+                let n = regs[0x20] as i32 as i128; // 0x0680
+                let d = regs[0x21] as i32 as i128; // 0x0684
+                let denom = (z as i128) + d;
+                if denom != 0 {
+                    out[0] = (((x as i128) * n) / denom) as i32 as u32;
+                    out[1] = (((y as i128) * n) / denom) as i32 as u32;
+                }
+                out[2] = z as i32 as u32;
+            }
+        }
+        self.mat_pending = out;
     }
 }

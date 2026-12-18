@@ -3,6 +3,7 @@ pub mod madam;
 pub mod threedo_bus;
 pub mod threedo_system;
 pub mod xbus;
+pub mod dspp;
 
 pub use threedo_system::ThreeDoSystem;
 pub use threedo_bus::BIOS_SIZE;

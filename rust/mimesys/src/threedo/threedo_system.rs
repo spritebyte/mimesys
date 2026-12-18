@@ -219,6 +219,7 @@ impl System for ThreeDoSystem {
     fn load_sram(&mut self, data: &[u8]) {
         let n = data.len().min(self.bus.nvram.len());
         self.bus.nvram[..n].copy_from_slice(&data[..n]);
+        crate::threedo::threedo_bus::format_nvram_if_empty(&mut self.bus.nvram);
         self.bus.nvram_dirty = false;
     }
     fn get_current_frame(&self) -> i64 { self.current_frame as i64 }
@@ -273,6 +274,23 @@ mod tests {
             println!("Loaded disc '{disc_path}': tracks={} leadout={}", d.tracks.len(), d.leadout);
         }
         sys.bus.trace_mmio = true;
+
+        let read_cstr = |bus: &ThreeDoBus, mut addr: u32| -> String {
+            let mut s = String::new();
+            if addr == 0 || addr >= 0x0310_0000 {
+                return s;
+            }
+            for _ in 0..32 {
+                let w = bus.read32_peek(addr & !3);
+                let b = w.to_be_bytes()[(addr & 3) as usize];
+                if b == 0 {
+                    break;
+                }
+                s.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' });
+                addr += 1;
+            }
+            s
+        };
 
         for f in 0..frames {
 //            sys.run_frame(0);
@@ -344,23 +362,6 @@ sys.run_frame(input);
             }
         }
 
-        let read_cstr = |bus: &ThreeDoBus, mut addr: u32| -> String {
-            let mut s = String::new();
-            if addr == 0 || addr >= 0x0310_0000 {
-                return s;
-            }
-            for _ in 0..32 {
-                let w = bus.read32_peek(addr & !3);
-                let b = w.to_be_bytes()[(addr & 3) as usize];
-                if b == 0 {
-                    break;
-                }
-                s.push(if b.is_ascii_graphic() || b == b' ' { b as char } else { '.' });
-                addr += 1;
-            }
-            s
-        };
-
         let kb = if read_cstr(&sys.bus, sys.bus.read32_peek(0x0001_F140 + 0x10)) == "kernel" {
     0x0001_F140u32
 } else {
@@ -427,6 +428,38 @@ println!("--- Active DSPP DMA channels ---");
                     d.cur_addr, d.cur_len, d.next_addr, d.next_len
                 );
             }
+        }
+
+        println!(
+            "DSPP running={} eo[0..4]={:04X?} eo[EE]={:04X} dac=({}, {}) | XBUS fifo_len={}",
+            sys.bus.clio.dspp.running,
+            &sys.bus.clio.dspp.eo[..4],
+            sys.bus.clio.dspp.eo[0xEE],
+            sys.bus.clio.dspp.dac_l,
+            sys.bus.clio.dspp.dac_r,
+            sys.bus.xbus.data_fifo.len(),
+        );
+
+println!("--- Night Trap printf buffer @ 001AE5D0..001AE780 ---");
+        for a in (0x001A_E5D0u32..0x001A_E780).step_by(16) {
+            print!("  {a:08X}:");
+            for i in 0..4u32 {
+                print!(" {:08X}", sys.bus.read32_peek(a + i * 4));
+            }
+            print!("  |");
+            for i in 0..16u32 {
+                let b = sys.bus.read8_peek(a + i);
+                print!("{}", if (0x20..0x7F).contains(&b) { b as char } else { '.' });
+            }
+            println!("|");
+        }
+        println!("--- Night Trap stack @ 001B8560..001B8620 ---");
+        for a in (0x001B_8560u32..0x001B_8620).step_by(16) {
+            print!("  {a:08X}:");
+            for i in 0..4u32 {
+                print!(" {:08X}", sys.bus.read32_peek(a + i * 4));
+            }
+            println!();
         }
 
         if let Ok(out) = std::env::var("THREEDO_SHOT") {

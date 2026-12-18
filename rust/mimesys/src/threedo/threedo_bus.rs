@@ -85,11 +85,14 @@ impl ThreeDoBus {
         let n = bios_data.len().min(BIOS_SIZE);
         bios[..n].copy_from_slice(&bios_data[..n]);
 
+        let mut nvram = vec![0u8; NVRAM_SIZE];
+        format_nvram_if_empty(&mut nvram);
+
         Self {
             bios,
             dram: vec![0u8; DRAM_SIZE],
             vram: vec![0u8; VRAM_SIZE],
-            nvram: vec![0u8; NVRAM_SIZE],
+            nvram,
             nvram_dirty: false,
             rom_overlay: true,
             madam: Madam::new(),
@@ -418,21 +421,6 @@ impl ThreeDoBus {
                 } else {
                     (self.cel_read32(src_ptr), self.cel_read32(src_ptr.wrapping_add(4)), src_ptr.wrapping_add(8))
                 };
-                if self.trace_mmio && flags == 0x7FE7_C420 {
-                    static DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if !DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                        println!("--- SSF2T CCB @ {cur_ccb:08X} (src={src_ptr:08X}) ---");
-                        for off in (0..0x40u32).step_by(4) {
-                            println!("  +{off:02X}: {:08X}", self.cel_read32(cur_ccb.wrapping_add(off)));
-                        }
-                        println!("  src[0..4]: {:08X} {:08X} {:08X} {:08X}",
-                            self.cel_read32(src_ptr),
-                            self.cel_read32(src_ptr.wrapping_add(4)),
-                            self.cel_read32(src_ptr.wrapping_add(8)),
-                            self.cel_read32(src_ptr.wrapping_add(12)),
-                        );
-                    }
-                }
                 if self.trace_mmio {
                     self.cel_log.insert((flags, pixc, pre0, pre1));
                 }
@@ -610,9 +598,9 @@ impl ThreeDoBus {
                             let y_max_fp = y00.max(y10).max(y01).max(y11);
 
                             let raw_min_x = ((x_min_fp + 0x7FFF) >> 16) as i32;
-                            let raw_max_x = ((x_max_fp - 0x8001) >> 16) as i32;
+                            let raw_max_x = ((x_max_fp - 0x8000) >> 16) as i32;
                             let raw_min_y = ((y_min_fp + 0x7FFF) >> 16) as i32;
-                            let raw_max_y = ((y_max_fp - 0x8001) >> 16) as i32;
+                            let raw_max_y = ((y_max_fp - 0x8000) >> 16) as i32;
 
                             // Reject degenerate or offscreen texels before clamping
                             if raw_min_x > raw_max_x
@@ -661,8 +649,32 @@ impl ThreeDoBus {
                                 (rgb & 0x1F) as i32,
                             ];
 
+                            let axis_aligned =
+                                y00 == y10 && y01 == y11 && x00 == x01 && x10 == x11;
+                            let (ax, ay) = (x00 >> 8, y00 >> 8);
+                            let (bx, by) = (x10 >> 8, y10 >> 8);
+                            let (cx, cy) = (x11 >> 8, y11 >> 8);
+                            let (dx, dy) = (x01 >> 8, y01 >> 8);
+                            let area1 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+                            let area2 = (cx - ax) * (dy - ay) - (cy - ay) * (dx - ax);
+                            if !axis_aligned && area1 == 0 && area2 == 0 {
+                                continue;
+                            }
+
                             for sy in min_y..=max_y {
+                                let py = ((sy as i64) << 8) + 0x80;
                                 for sx in min_x..=max_x {
+                                    if !axis_aligned {
+                                        let px = ((sx as i64) << 8) + 0x80;
+                                        if !point_in_tri(px, py, ax, ay, bx, by, cx, cy, area1)
+                                            && !point_in_tri(px, py, ax, ay, cx, cy, dx, dy, area2)
+                                        {
+                                            continue;
+                                        }
+                                    }
+
+//                            for sy in min_y..=max_y {
+//                                for sx in min_x..=max_x {
                                     let voff = fb_off
                                         + ((sy as usize) >> 1) * row_bytes
                                         + (sx as usize) * 4
@@ -796,53 +808,91 @@ impl ThreeDoBus {
     }
 
     fn step_dspp_dma(&mut self, delta: u32) {
-        // Advance enabled DSPP DMA channels by 4 bytes every ~567 CPU cycles (44.1 kHz 16-bit mono)
-        const WORD_CYCLES: u32 = 567;
-        const FRAME_CYCLES: u32 = 283;
-        self.dspp_frame_accum += delta;
-        while self.dspp_frame_accum >= FRAME_CYCLES {
-            self.dspp_frame_accum -= FRAME_CYCLES;
-            self.clio.dspp_frame_count = self.clio.dspp_frame_count.wrapping_add(1);
-        }
+        // 12,500,000 Hz / 44,100 Hz ≈ 283.4467 CPU cycles per DSPP sample
+        // Use exact rational accumulator: delta * 44100 vs 12_500_000
+        self.dspp_frame_accum += delta * 441;
+        const THRESHOLD: u32 = 125_000;
 
-        self.dspp_accum += delta;
-        while self.dspp_accum >= WORD_CYCLES {
-            self.dspp_accum -= WORD_CYCLES;
-            for ch in 0..17 {
-                let en_bit = if ch < 13 { 1u32 << ch } else { 1u32 << (16 + (ch - 13)) };
-                if (self.clio.dma_enable & en_bit) == 0 {
-                    continue;
-                }
-                let d = &mut self.madam.dspp_dma[ch];
-                if d.cur_addr == 0 || (d.cur_len as i32) < 0 {
-                    continue;
-                }
-                // Skip Audio Folio's parked 32-byte silence/sink ring buffers
-                let is_dummy_loop = d.next_addr != 0
-                    && d.next_len <= 0x20
-                    && d.cur_len <= 0x20
-                    && d.cur_addr >= d.next_addr
-                    && d.cur_addr <= d.next_addr.wrapping_add(0x24);
-                if is_dummy_loop {
-                    continue;
-                }
-                d.cur_addr = d.cur_addr.wrapping_add(4);
-                d.cur_len = d.cur_len.wrapping_sub(4);
-                if (d.cur_len as i32) < 0 {
-                    if d.next_addr != 0 && (d.next_len as i32) >= 0 {
-                        d.cur_addr = d.next_addr;
-                        d.cur_len = d.next_len;
-                    } else {
-                        d.cur_len = 0xFFFF_FFFC;
-                        self.clio.dma_enable &= !en_bit;
+        while self.dspp_frame_accum >= THRESHOLD {
+            self.dspp_frame_accum -= THRESHOLD;
+
+            let dram = &mut self.dram;
+            let vram = &mut self.vram;
+            let madam = &mut self.madam;
+            let dma_en = &mut self.clio.dma_enable;
+            let irq0 = &mut self.clio.irq0_bits;
+
+            let (l, r) = self.clio.dspp.step_frame(|ch, fifo, is_out| {
+                if !is_out {
+                    let en_bit = 1u32 << ch;
+                    if (*dma_en & en_bit) == 0 {
+                        return;
                     }
-                    if ch < 13 {
-                        self.clio.irq0_bits |= 1u32 << (16 + ch);
+                    let d = &mut madam.dspp_dma[ch];
+                    if d.cur_addr == 0 || (d.cur_len as i32) < 0 {
+                        return;
+                    }
+                    let addr = d.cur_addr;
+                    let w = if addr < DRAM_SIZE as u32 {
+                        be32(dram, (addr as usize) & (DRAM_SIZE - 1))
+                    } else if (0x0020_0000..0x0030_0000).contains(&addr) {
+                        be32(vram, (addr as usize - 0x0020_0000) & (VRAM_SIZE - 1))
                     } else {
-                        self.clio.irq1_bits |= 1u32 << (ch - 13);
+                        0
+                    };
+                    fifo.push_back((w >> 16) as u16);
+                    fifo.push_back((w & 0xFFFF) as u16);
+
+                    d.cur_addr = d.cur_addr.wrapping_add(4);
+                    d.cur_len = d.cur_len.wrapping_sub(4);
+                    if (d.cur_len as i32) < 0 {
+                        if d.next_addr != 0 && (d.next_len as i32) >= 0 {
+                            d.cur_addr = d.next_addr;
+                            d.cur_len = d.next_len;
+                        } else {
+                            d.cur_len = 0xFFFF_FFFC;
+                            *dma_en &= !en_bit;
+                        }
+                        *irq0 |= 1u32 << (16 + ch);
+                    }
+                } else {
+                    let en_bit = 1u32 << (16 + ch);
+                    if (*dma_en & en_bit) == 0 {
+                        fifo.clear();
+                        return;
+                    }
+                    let hi = fifo.pop_front().unwrap_or(0) as u32;
+                    let lo = fifo.pop_front().unwrap_or(0) as u32;
+                    let w = (hi << 16) | lo;
+                    let d = &mut madam.dspp_dma[13 + ch];
+                    if d.cur_addr == 0 || (d.cur_len as i32) < 0 {
+                        return;
+                    }
+                    let addr = d.cur_addr;
+                    if addr < DRAM_SIZE as u32 {
+                        put_be32(dram, (addr as usize) & (DRAM_SIZE - 1), w);
+                    } else if (0x0020_0000..0x0030_0000).contains(&addr) {
+                        put_be32(vram, (addr as usize - 0x0020_0000) & (VRAM_SIZE - 1), w);
+                    }
+                    d.cur_addr = d.cur_addr.wrapping_add(4);
+                    d.cur_len = d.cur_len.wrapping_sub(4);
+                    if (d.cur_len as i32) < 0 {
+                        if d.next_addr != 0 && (d.next_len as i32) >= 0 {
+                            d.cur_addr = d.next_addr;
+                            d.cur_len = d.next_len;
+                        } else {
+                            d.cur_len = 0xFFFF_FFFC;
+                            *dma_en &= !en_bit;
+                        }
+                        *irq0 |= 1u32 << (12 + ch);
                     }
                 }
+            });
+
+            if self.clio.dspp.take_int() {
+                self.clio.irq0_bits |= 1u32 << 11;
             }
+            self.clio.push_audio_sample(l, r);
         }
     }
 
@@ -925,4 +975,67 @@ fn be32(m: &[u8], o: usize) -> u32 {
 #[inline]
 fn put_be32(m: &mut [u8], o: usize, v: u32) {
     m[o..o + 4].copy_from_slice(&v.to_be_bytes());
+}
+
+#[inline]
+fn point_in_tri(
+    px: i64, py: i64,
+    ax: i64, ay: i64,
+    bx: i64, by: i64,
+    cx: i64, cy: i64,
+    area: i64,
+) -> bool {
+    if area == 0 {
+        return false;
+    }
+    let e0 = (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+    let e1 = (cx - bx) * (py - by) - (cy - by) * (px - bx);
+    let e2 = (ax - cx) * (py - cy) - (ay - cy) * (px - cx);
+    if area > 0 {
+        e0 >= 0 && e1 >= 0 && e2 >= 0
+    } else {
+        e0 <= 0 && e1 <= 0 && e2 <= 0
+    }
+}
+
+    pub fn format_nvram_if_empty(nvram: &mut [u8]) {
+    if nvram.len() < NVRAM_SIZE {
+        return;
+    }
+    // 0x06 = 0x02 (VOLUME_STRUCTURE_LINKED_MEM for /nvram)
+    const MAGIC: [u8; 8] = [0x01, 0x5A, 0x5A, 0x5A, 0x5A, 0x5A, 0x02, 0x00];
+    if nvram[..8] == MAGIC
+        && &nvram[0x28..0x2D] == b"nvram"
+        && be32(nvram, 0x4C) == 1
+        && be32(nvram, 0x64) == 0x84
+    {
+        return;
+    }
+    nvram.fill(0);
+    // 132-byte DiscLabel header (0x00..=0x83)
+    nvram[0..8].copy_from_slice(&MAGIC);
+    // 0x08..=0x27: dl_VolumeCommentary[32] (zeros)
+    nvram[0x28..0x2D].copy_from_slice(b"nvram");       // dl_VolumeIdentifier[32]
+    put_be32(nvram, 0x48, 0x0000_0001);                // dl_VolumeUniqueIdentifier
+    put_be32(nvram, 0x4C, 0x0000_0001);                // dl_VolumeBlockSize = 1 byte
+    put_be32(nvram, 0x50, NVRAM_SIZE as u32);          // dl_VolumeBlockCount = 32768
+    put_be32(nvram, 0x54, 0x0000_0001);                // dl_RootUniqueIdentifier
+    put_be32(nvram, 0x58, 0x0000_0000);                // dl_RootDirectoryBlockCount
+    put_be32(nvram, 0x5C, 0x0000_0001);                // dl_RootDirectoryBlockSize = 1
+    put_be32(nvram, 0x60, 0x0000_0000);                // dl_RootDirectoryLastAvatarIndex
+    put_be32(nvram, 0x64, 0x0000_0084);                // dl_RootDirectoryAvatarList[0]
+
+    // LinkedMemBlock Anchor @ 0x84 (20 bytes)
+    put_be32(nvram, 0x84, 0x855A_02B6);                // FINGERPRINT_ANCHORBLOCK
+    put_be32(nvram, 0x88, 0x0000_0098);                // flink -> free block
+    put_be32(nvram, 0x8C, 0x0000_0098);                // blink -> free block
+    put_be32(nvram, 0x90, 0x0000_0014);                // blockCount = 20
+    put_be32(nvram, 0x94, 0x0000_0014);                // headerBlockCount = 20
+
+    // LinkedMemBlock Free @ 0x98 (32768 - 0x98 = 0x7F68 bytes)
+    put_be32(nvram, 0x98, 0x7AA5_65BD);                // FINGERPRINT_FREEBLOCK
+    put_be32(nvram, 0x9C, 0x0000_0084);                // flink -> anchor
+    put_be32(nvram, 0xA0, 0x0000_0084);                // blink -> anchor
+    put_be32(nvram, 0xA4, (NVRAM_SIZE - 0x98) as u32);
+    put_be32(nvram, 0xA8, 0x0000_0014);                // headerBlockCount = 20
 }

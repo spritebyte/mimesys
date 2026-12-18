@@ -273,6 +273,8 @@ pub struct VuJit {
     nf: u8,
     nf_gen: u64,
     pub flags_always: bool,
+    /// most this VU may leave out (VU0: never all of status, the EE can read it)
+    nf_cap: u8,
     /// VU0's micro memory (4 KB): data accesses check for VU1's registers (`Vu::peer`)
     vu0: bool,
 }
@@ -604,7 +606,7 @@ fn spawn() -> Option<(std::sync::mpsc::Sender<Msg>, std::sync::mpsc::Receiver<Do
 impl VuJit {
     pub fn new() -> Self {
         Self { table: Vec::new(), cold: Vec::new(), pending: Vec::new(), local: None, worker: None, vu0: false, epoch: 0, in_epoch: 0, sync: false, in_flight: 0, cgen: 0, quick: Vec::new(),
-               translated: 0, stale: 0, runs: 0, last: None, compile_ns: 0, nf: NF_ALL, nf_gen: u64::MAX, flags_always: false }
+               translated: 0, stale: 0, runs: 0, last: None, compile_ns: 0, nf: NF_ALL, nf_gen: u64::MAX, flags_always: false, nf_cap: NF_NONE }
     }
 
     /// One that translates on this thread
@@ -613,6 +615,16 @@ impl VuJit {
     pub fn in_flight(&self) -> usize { self.in_flight }
     /// Dead pushes skip status (no FS* reader in micro memory) at the last lookup
     pub fn status_skipped(&self) -> bool { self.nf == NF_NONE }
+    /// VU0: all flags (`all`), or every flag but dead pushes' sticky bits; a change
+    /// takes effect at the next lookup (blocks are kept per mode)
+    pub fn set_vu0_mode(&mut self, all: bool) {
+        self.nf_cap = NF_STICKY;
+        if self.flags_always != all {
+            self.flags_always = all;
+            self.nf_gen = u64::MAX;
+            for q in self.quick.iter_mut() { q.0 = u32::MAX; }
+        }
+    }
     /// What FMACs leave out of status at the last lookup (report)
     pub fn status_mode(&self) -> &'static str {
         match self.nf { NF_NONE => "yes", NF_STICKY => "sticky bits only (VU_JIT_NOSTICKY=0 keeps them)", _ => "no" }
@@ -649,7 +661,7 @@ impl VuJit {
             self.nf = if self.flags_always || !nf_on() { NF_ALL }
                 else if flags_unread(code) { NF_NONE }
                 else if nosticky_on() && status_read_mask(code) & STICKY_PUSHED == 0 { NF_STICKY }
-                else { NF_ALL };
+                else { NF_ALL }.min(self.nf_cap);
         }
         let n = code.len() / 8;
         if self.table.len() != n {

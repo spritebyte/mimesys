@@ -48,7 +48,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0482";
+const PATCH: &str = "0484";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -1004,7 +1004,7 @@ impl Ps2System {
                 let (a, b) = (vu.jit_cycles, vu.interp_cycles);
                 crate::dlog!("PS2:   VU{n} JIT: {:.1}% of cycles translated ({} M / {} M interpreted) | {} translated, {} again, {} block runs, {} waiting, epoch {} | status flag unread (FMACs skip it): {} | hot {:X?}",
                     100.0 * a as f64 / (a + b).max(1) as f64, a / 1_000_000, b / 1_000_000, j.translated, j.stale, j.runs, j.in_flight(), j.epoch(),
-                    j.status_mode(), j.hot(4));
+                    format!("{}{}", j.status_mode(), if n == 0 { if vu.status_read { " (the EE has read status)" } else { " (the EE hasn't read status)" } } else { "" }), j.hot(4));
             }
         }
         crate::dlog!("PS2:   VIF I-bit interrupts: VIF0 {} VIF1 {} | stalled {} / {} | waiting words {} / {} | ERR {:X} / {:X}",

@@ -182,6 +182,10 @@ pub struct Vu {
     up_pend: Option<(Dst, [u32; 4], bool)>,
     #[serde(skip)]
     pub jit: JitCell,
+    /// VU0: the EE has read status (CFC2 16) at least once; until then translated programs
+    /// leave out the sticky bits of pushes nothing can see (`vu0_lazy_sticky`)
+    #[serde(skip)]
+    pub status_read: bool,
 }
 
 /// The layouts recordings and states were saved with (flags as a VecDeque of
@@ -223,6 +227,17 @@ pub(crate) fn branch_vi_on() -> bool {
 /// A `vi_hist` entry: VI `r` was written (it held `old`), by a flag read or a load
 /// (`vi_late`) when `flag`
 pub(crate) fn hist(r: usize, old: u16, flag: bool) -> u32 { 1 << 31 | (flag as u32) << 24 | (r as u32) << 16 | old as u32 }
+
+/// PS2_VU0_LAZY_STICKY=0: VU0 programs always keep the sticky status bits. Otherwise they
+/// leave out those of dead pushes (pushes a later one replaces before anything can see
+/// them) while the EE has never read VU0's status (CFC2 16) and no VU0 program can see
+/// sticky bits (Jak and Daxter: ~20 K VU0 programs a frame, no CFC2 16 in its code).
+/// The first status read switches them back; only the sticky bits of that one read can
+/// miss earlier dead pushes'.
+pub fn vu0_lazy_sticky() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_VU0_LAZY_STICKY").map_or(true, |v| v != "0"))
+}
 
 /// The VU JIT's translations (not copied with the VU)
 #[derive(Default)]
@@ -321,7 +336,7 @@ impl Vu {
             vu1, vf, vi: [0; 16], acc: [0; 4], q: 0, p: 0, i: 0, r: 0, status: 0, mac: 0, clip: 0,
             pc: 0, tpc: 0, running: false, cycle: 0, vf_ready: [[0; 4]; 32], acc_ready: 0, vf_ready_old: [0; 32], acc_ready_old: 0,
             flags: FlagQ::default(), q_pend: None, p_pend: None, branch: NO_BRANCH, ending: 0,
-            snap_at: 0, peer: Peer::default(), snap: None, host_ticks: 0, reads: Vec::new(), dec: Vec::new(), vi_hist: [0; 5], br_stalled: false, start_pc: 0, kick: None, top: 0, itop: 0, programs: 0, kicks: 0, illegal: 0, total_cycles: 0, next_due: 0, qp_due: 0, code_gen: 0, jit_cycles: 0, interp_cycles: 0, kick_on: false, up_pend: None, jit: JitCell(None),
+            snap_at: 0, peer: Peer::default(), snap: None, host_ticks: 0, reads: Vec::new(), dec: Vec::new(), vi_hist: [0; 5], br_stalled: false, start_pc: 0, kick: None, top: 0, itop: 0, programs: 0, kicks: 0, illegal: 0, total_cycles: 0, next_due: 0, qp_due: 0, code_gen: 0, jit_cycles: 0, interp_cycles: 0, kick_on: false, up_pend: None, jit: JitCell(None), status_read: false,
         }
     }
 
@@ -336,10 +351,11 @@ impl Vu {
 
     /// COP2 control registers 16-31 (CFC2 / CTC2): everything pending lands first
     pub fn ctrl_read(&mut self, r: usize) -> u32 {
+        // (status read: VU0 programs keep every sticky bit from now on)
         self.settle();
         match r {
             0..=15 => self.vi[r] as u32,
-            16 => self.status,
+            16 => { self.status_read = true; self.status }
             17 => self.mac,
             18 => self.clip,
             20 => self.r,
@@ -458,8 +474,9 @@ impl Vu {
             self.kick_on = self.kick.is_some();
             self.recalc_due();
             let mut j = self.jit.0.take().unwrap_or_default();
-            // (the EE reads VU0's status / MAC with CFC2: no flag shortcuts there)
-            if !self.vu1 { j.flags_always = true; }
+            // (the EE reads VU0's status / MAC with CFC2: no flag shortcuts there, but for
+            // the sticky bits of dead pushes until the EE has read status once)
+            if !self.vu1 { j.set_vu0_mode(self.status_read || !vu0_lazy_sticky()); }
             let mut ctx = super::vu_jit::Ctx::new(self as *mut Vu, data, path1 as *mut _);
             ctx.limit = start + MAX_CYCLES;
             let mut tk = 0;
