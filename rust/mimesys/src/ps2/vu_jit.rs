@@ -1166,7 +1166,8 @@ impl Em<'_, '_> {
                 let cyc = self.cyc();
                 let mut ready = self.b.ins().iconst(types::I64, 0);
                 for k in fields {
-                    let t = self.ld(types::I64, o.vf_ready + k * 8);
+                    let t = self.ld(types::I32, o.vf_ready + k * 4);
+                    let t = self.b.ins().uextend(types::I64, t);
                     ready = self.b.ins().umax(ready, t);
                 }
                 if cond_branch {
@@ -2119,7 +2120,8 @@ impl Em<'_, '_> {
         } else if fd != 0 {
             self.vwrites.push((fd, dest));
             self.merge(o.vf + fd * 16, dest, res);
-            for k in 0..4 { if dest & (8 >> k) != 0 { self.st(at, o.vf_ready + (fd * 4 + k) * 8); } }
+            let at = self.b.ins().ireduce(types::I32, at);
+            for k in 0..4 { if dest & (8 >> k) != 0 { self.st(at, o.vf_ready + (fd * 4 + k) * 4); } }
         }
     }
     /// The `dest` fields of the vector at `off` ← `v`
@@ -2139,7 +2141,8 @@ impl Em<'_, '_> {
         self.merge(o.vf + r * 16, dest, v);
         let cyc = self.cyc();
         let at = self.b.ins().iadd_imm_s(cyc, 4);
-        for k in 0..4 { if dest & (8 >> k) != 0 { self.st(at, o.vf_ready + (r * 4 + k) * 8); } }
+        let at = self.b.ins().ireduce(types::I32, at);
+        for k in 0..4 { if dest & (8 >> k) != 0 { self.st(at, o.vf_ready + (r * 4 + k) * 4); } }
     }
 
     fn vi(&mut self, r: usize) -> Value {

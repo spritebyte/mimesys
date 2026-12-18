@@ -2972,8 +2972,56 @@ fn vu0_sticky_bits_wait_for_a_status_read() {
     let lazy = crate::ps2::vu::vu0_lazy_sticky();
     assert_eq!(*jit_runs.last().unwrap(), !lazy, "translated: sticky zero bit {:?}", jit_runs);
     // the EE reads status: translated programs keep sticky bits from then on
+    h.vu0.frame = 1000;
     let _ = h.vu0.ctrl_read(16);
     assert!(run(&mut h) && run(&mut h), "after a status read the sticky zero bit is kept");
+    // ... for a while: with no read in PS2_VU0_LAZY_AFTER frames, left out again
+    h.vu0.frame = 1000 + crate::ps2::vu::vu0_lazy_after() - 1;
+    assert!(run(&mut h), "still kept a frame before the window ends");
+    h.vu0.frame += 1;
+    assert_eq!(run(&mut h), !lazy, "after the window");
+}
+
+/// A program reading a register right away doesn't stall on the ready time of an FMAC
+/// or lower write at the end of the program before (`settle` clears them), interpreted
+/// or translated
+#[test]
+fn ready_times_clear_between_programs() {
+    let up = |e: bool, funct: u32, fd: u32, fs: u32, ft: u32| (e as u32) << 30 | 0xF << 21 | ft << 16 | fs << 11 | fd << 6 | funct;
+    let lq = |r: u32| 0x0F << 21 | r << 16;           // LQ.xyzw vf r, 0(vi0)
+    let nop_l = 0x8000_033Cu32;
+    // A at 0: NOP, ADD vf5 = vf2 + vf3 with E, NOP; A2 at 0x80: LQ vf7 + E (a lower write);
+    // B at 0x100: ADD vf6 = vf5 + vf7 (reads both at once) with E, NOP
+    let progs: [(usize, &[(u32, u32)]); 3] = [
+        (0, &[(nop_l, 0x2FF), (nop_l, up(true, 0x28, 5, 2, 3)), (nop_l, 0x2FF)]),
+        (0x80, &[(lq(7), 0x2FF | 1 << 30), (nop_l, 0x2FF)]),
+        (0x100, &[(nop_l, up(true, 0x28, 6, 5, 7)), (nop_l, 0x2FF)]),
+    ];
+    let setup = |jit: bool| {
+        let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+        for (at, pairs) in progs {
+            for (k, &(lo, hi)) in pairs.iter().enumerate() {
+                h.vu0_code[at + 8 * k..at + 8 * k + 4].copy_from_slice(&lo.to_le_bytes());
+                h.vu0_code[at + 8 * k + 4..at + 8 * k + 8].copy_from_slice(&hi.to_le_bytes());
+            }
+        }
+        h.vu0.vf[2] = [0x3F80_0000; 4];
+        h.vu0.vf[3] = [0x4000_0000; 4];
+        if jit { h.vu0.jit.0 = Some(Box::new(crate::ps2::vu_jit::VuJit::new_sync())); } else { h.vu0.snap_at = u64::MAX; }
+        h
+    };
+    let cycles = |h: &mut Hw, pc: u32| { let c = h.vu0.total_cycles; h.run_vu0(pc); h.vu0.total_cycles - c };
+    for jit in [false, true] {
+        let mut h = setup(jit);
+        let alone = cycles(&mut h, 0x100);
+        // (enough rounds for every block to be translated)
+        for round in 0..8 {
+            cycles(&mut h, 0);
+            cycles(&mut h, 0x80);
+            assert_eq!(cycles(&mut h, 0x100), alone, "jit {jit} round {round}: B stalled on an old ready time");
+        }
+        if jit { assert!(h.vu0.jit.0.as_ref().unwrap().translated >= 3); }
+    }
 }
 
 /// Bench (wall time): VCALLMS of Jak's VU0 programs (`VU0_MEM`, `VU0_PCS` as

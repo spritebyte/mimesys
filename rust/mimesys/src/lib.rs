@@ -27,4 +27,4 @@ pub mod ps1;
 pub mod ps2;
 pub mod saturn;
 pub mod threedo;
-
+pub mod n64;

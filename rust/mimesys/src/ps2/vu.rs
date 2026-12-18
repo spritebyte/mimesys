@@ -112,8 +112,9 @@ pub struct Vu {
     acc_ready_old: u64,
     /// per register and field (x y z w): the cycle an FMAC's result lands (always 0
     /// between programs)
+    /// (u32: a program runs at most MAX_CYCLES; half the cache lines to clear and read)
     #[serde(skip)]
-    vf_ready: [[u64; 4]; 32],
+    vf_ready: [[u32; 4]; 32],
     #[serde(skip)]
     acc_ready: u64,
     #[serde(with = "flagq_serde")]
@@ -186,6 +187,11 @@ pub struct Vu {
     /// leave out the sticky bits of pushes nothing can see (`vu0_lazy_sticky`)
     #[serde(skip)]
     pub status_read: bool,
+    /// VU0: frame of the last status read, and the current frame (set each line)
+    #[serde(skip)]
+    pub status_read_at: u64,
+    #[serde(skip)]
+    pub frame: u64,
 }
 
 /// The layouts recordings and states were saved with (flags as a VecDeque of
@@ -234,7 +240,39 @@ pub(crate) fn hist(r: usize, old: u16, flag: bool) -> u32 { 1 << 31 | (flag as u
 /// sticky bits (Jak and Daxter: ~20 K VU0 programs a frame, no CFC2 16 in its code).
 /// The first status read switches them back; only the sticky bits of that one read can
 /// miss earlier dead pushes'.
-/// `=force`: leave them out even after status reads (a test: whether a game needs them)
+/// `=force`: leave them out even after status reads (a test: whether a game needs them).
+/// A read keeps them only for `PS2_VU0_LAZY_AFTER` frames (default 600, 10 s): Jak reads
+/// status 1.2 M times while it boots (pc 267028, frame 52 on) and never in game
+pub fn vu0_lazy_after() -> u64 {
+    static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PS2_VU0_LAZY_AFTER").ok().and_then(|v| v.parse().ok()).unwrap_or(600))
+}
+/// The settings `Vu::run` / `settle` look at on every program, read once
+pub(crate) struct RunCfg {
+    /// VU_JITCHECK
+    pub check: bool,
+    /// PS2_VU_JIT (not 0)
+    pub jit: bool,
+    /// PS2_VU_STALLS (not old)
+    pub stalls: bool,
+    pub lazy_after: u64,
+    /// PS2_VU0_LAZY_STICKY: 0 off, 1 on, 2 force
+    pub lazy_mode: u8,
+    /// VU_CYC
+    pub cyc_log: bool,
+    /// a program with no XGKICK left skips the PATH1 pump (`PS2_VU_KICK_SKIP=0`: old)
+    pub kick_skip: bool,
+}
+pub(crate) fn run_cfg() -> &'static RunCfg {
+    static C: std::sync::OnceLock<RunCfg> = std::sync::OnceLock::new();
+    C.get_or_init(|| {
+        RunCfg {
+            check: std::env::var("VU_JITCHECK").is_ok(), jit: super::vu_jit::enabled(), stalls: pcsx2_stalls(),
+            lazy_after: vu0_lazy_after(), lazy_mode: vu0_lazy_mode(), cyc_log: std::env::var("VU_CYC").is_ok(),
+            kick_skip: std::env::var("PS2_VU_KICK_SKIP").map_or(true, |v| v != "0"),
+        }
+    })
+}
 pub fn vu0_lazy_sticky() -> bool { vu0_lazy_mode() != 0 }
 pub fn vu0_lazy_force() -> bool { vu0_lazy_mode() == 2 }
 fn vu0_lazy_mode() -> u8 {
@@ -339,7 +377,7 @@ impl Vu {
             vu1, vf, vi: [0; 16], acc: [0; 4], q: 0, p: 0, i: 0, r: 0, status: 0, mac: 0, clip: 0,
             pc: 0, tpc: 0, running: false, cycle: 0, vf_ready: [[0; 4]; 32], acc_ready: 0, vf_ready_old: [0; 32], acc_ready_old: 0,
             flags: FlagQ::default(), q_pend: None, p_pend: None, branch: NO_BRANCH, ending: 0,
-            snap_at: 0, peer: Peer::default(), snap: None, host_ticks: 0, reads: Vec::new(), dec: Vec::new(), vi_hist: [0; 5], br_stalled: false, start_pc: 0, kick: None, top: 0, itop: 0, programs: 0, kicks: 0, illegal: 0, total_cycles: 0, next_due: 0, qp_due: 0, code_gen: 0, jit_cycles: 0, interp_cycles: 0, kick_on: false, up_pend: None, jit: JitCell(None), status_read: false,
+            snap_at: 0, peer: Peer::default(), snap: None, host_ticks: 0, reads: Vec::new(), dec: Vec::new(), vi_hist: [0; 5], br_stalled: false, start_pc: 0, kick: None, top: 0, itop: 0, programs: 0, kicks: 0, illegal: 0, total_cycles: 0, next_due: 0, qp_due: 0, code_gen: 0, jit_cycles: 0, interp_cycles: 0, kick_on: false, up_pend: None, jit: JitCell(None), status_read: false, status_read_at: 0, frame: 0,
         }
     }
 
@@ -358,7 +396,7 @@ impl Vu {
         self.settle();
         match r {
             0..=15 => self.vi[r] as u32,
-            16 => { self.status_read = true; self.status }
+            16 => { self.status_read = true; self.status_read_at = self.frame; self.status }
             17 => self.mac,
             18 => self.clip,
             20 => self.r,
@@ -454,11 +492,10 @@ impl Vu {
         // emulation thread; `hclock::ns_per_tick` converts)
         let t0 = super::hclock::ticks();
         if self.dec.len() != code.len() / 8 { self.dec = vec![Dec::default(); code.len() / 8]; }
+        let cfg = run_cfg();
         // debugging: VU_JITCHECK=1 runs each program on the interpreter too and reports
         // the first one whose results differ
-        static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let check = *CHECK.get_or_init(|| std::env::var("VU_JITCHECK").is_ok());
-        let reference = if check && super::vu_jit::enabled() {
+        let reference = if cfg.check && cfg.jit {
             let mut v = self.clone();
             let mut d = data.to_vec();
             let mut p = path1.clone();
@@ -473,13 +510,16 @@ impl Vu {
             v.pump_kick(&d, &mut p, u64::MAX);
             Some((v, d, p, ti))
         } else { None };
-        if super::vu_jit::enabled() && pcsx2_stalls() && self.snap_at == 0 {
+        if cfg.jit && cfg.stalls && self.snap_at == 0 {
             self.kick_on = self.kick.is_some();
             self.recalc_due();
             let mut j = self.jit.0.take().unwrap_or_default();
             // (the EE reads VU0's status / MAC with CFC2: no flag shortcuts there, but for
             // the sticky bits of dead pushes until the EE has read status once)
-            if !self.vu1 { j.set_vu0_mode((self.status_read && !vu0_lazy_force()) || !vu0_lazy_sticky()); }
+            if !self.vu1 {
+                let recent = self.status_read && self.frame.wrapping_sub(self.status_read_at) < cfg.lazy_after;
+                j.set_vu0_mode((recent && cfg.lazy_mode != 2) || cfg.lazy_mode == 0);
+            }
             let mut ctx = super::vu_jit::Ctx::new(self as *mut Vu, data, path1 as *mut _);
             ctx.limit = start + MAX_CYCLES;
             let mut tk = 0;
@@ -520,7 +560,7 @@ impl Vu {
             self.step(code, data, path1);
             if self.cycle - start > MAX_CYCLES { self.running = false; }
         }
-        self.pump_kick(data, path1, u64::MAX);
+        if self.kick.is_some() || !cfg.kick_skip { self.pump_kick(data, path1, u64::MAX); }
         if let Some((mut v, d, p, _)) = reference {
             // (translated code lands flags / Q / P only when read: compare with all due landed)
             v.jit_land();
@@ -537,8 +577,7 @@ impl Vu {
         self.tpc = self.pc;
         self.total_cycles += self.cycle - start;
         {
-            static DBG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if *DBG.get_or_init(|| std::env::var("VU_CYC").is_ok()) {
+            if cfg.cyc_log {
                 println!("vu prog {} at {:04X}: {} cycles, pc {:04X}, out {}", self.programs, self.start_pc, self.cycle - start, self.pc, path1.len());
             }
         }
@@ -566,7 +605,7 @@ impl Vu {
         if fine {
             for &(r, m) in &d.rd[..d.n as usize] {
                 let t = &self.vf_ready[r as usize];
-                for f in 0..4 { if m & (8 >> f) != 0 { ready = ready.max(t[f]); } }
+                for f in 0..4 { if m & (8 >> f) != 0 { ready = ready.max(t[f] as u64); } }
             }
         } else {
             // patch 0270's model: whole registers (all fields share one time), vf0 included
@@ -577,7 +616,7 @@ impl Vu {
             while m != 0 {
                 let r = m.trailing_zeros() as usize;
                 m &= m - 1;
-                ready = ready.max(self.vf_ready[r][0]);
+                ready = ready.max(self.vf_ready[r][0] as u64);
             }
             if acc { ready = ready.max(self.acc_ready); }
         }
@@ -700,11 +739,11 @@ impl Vu {
                 // ABS too, though they set no flags)
                 if pcsx2_stalls() {
                     if r != 0 {
-                        for k in 0..4 { if dest & (8 >> k) != 0 { self.vf_ready[r][k] = self.cycle + MAC_LATENCY; } }
+                        for k in 0..4 { if dest & (8 >> k) != 0 { self.vf_ready[r][k] = (self.cycle + MAC_LATENCY) as u32; } }
                     }
                 } else if flags {
                     // (the model games ran with up to 0270: whole register, flag-setting ops)
-                    self.vf_ready[r] = [self.cycle + MAC_LATENCY; 4];
+                    self.vf_ready[r] = [(self.cycle + MAC_LATENCY) as u32; 4];
                 }
             }
             Dst::Acc(dest) => {
@@ -1106,7 +1145,7 @@ impl Vu {
         for k in 0..4 {
             if dest & (8 >> k) != 0 {
                 self.vf[r][k] = v[k];
-                if pcsx2_stalls() { self.vf_ready[r][k] = self.cycle + MAC_LATENCY; }
+                if pcsx2_stalls() { self.vf_ready[r][k] = (self.cycle + MAC_LATENCY) as u32; }
             }
         }
     }

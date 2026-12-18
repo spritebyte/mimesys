@@ -17,3 +17,4 @@ pub mod sh2;
 pub mod sh4;
 pub mod r3000;
 pub mod r5900;
+pub mod vr4300;
