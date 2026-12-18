@@ -2880,6 +2880,26 @@ fn ee_jit_vcallms_matches_the_interpreter() {
     assert!(jit.runs > 0);
 }
 
+/// CFC2 of VU0's status from translated EE code goes through the interpreter, which
+/// notes where it was (report line) and VU0 then keeps every sticky bit
+#[test]
+fn ee_status_reads_are_noted() {
+    use crate::common::cpu::r5900::{jit::Jit, STATUS_READS};
+    let (mut h, mut c) = vcallms_rig(5);
+    let w = 0x4840_0000u32 | 7 << 16 | 16 << 11;          // CFC2 r7, vi16 (status)
+    h.ram[0x10_0004..0x10_0008].copy_from_slice(&w.to_le_bytes());
+    let before = STATUS_READS.lock().unwrap().0;
+    let mut jit = Jit::new();
+    jit.hot = 1;
+    let mut guard = 0;
+    while c.pc != 0x8010_0014 && guard < 100_000 { c.run_jit(&mut hw::EeView(&mut h), &mut jit, 64); guard += 1; }
+    assert!(jit.runs > 0);
+    assert!(h.vu0.status_read);
+    let s = STATUS_READS.lock().unwrap();
+    assert!(s.0 >= before + 5, "{} reads noted, {} before", s.0, before);
+    assert!(s.1.iter().any(|x| x.0 == 0x8010_0004), "{:X?}", s.1);
+}
+
 /// Bench (callgrind): `vcallms_rig` with `MACRO_N` rounds (default 20 000), as Jak starts
 /// ~20 K VU0 programs a frame (`/tmp/w/cgvc.sh`)
 #[test]

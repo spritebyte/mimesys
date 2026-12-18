@@ -48,7 +48,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0484";
+const PATCH: &str = "0485";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -1005,6 +1005,13 @@ impl Ps2System {
                 crate::dlog!("PS2:   VU{n} JIT: {:.1}% of cycles translated ({} M / {} M interpreted) | {} translated, {} again, {} block runs, {} waiting, epoch {} | status flag unread (FMACs skip it): {} | hot {:X?}",
                     100.0 * a as f64 / (a + b).max(1) as f64, a / 1_000_000, b / 1_000_000, j.translated, j.stale, j.runs, j.in_flight(), j.epoch(),
                     format!("{}{}", j.status_mode(), if n == 0 { if vu.status_read { " (the EE has read status)" } else { " (the EE hasn't read status)" } } else { "" }), j.hot(4));
+                if n == 0 {
+                    if let Ok(s) = crate::common::cpu::r5900::STATUS_READS.lock() {
+                        let at: Vec<String> = s.1.iter().map(|&(pc, ra, f)| format!("pc {pc:08X} ra {ra:08X} frame {f}")).collect();
+                        crate::dlog!("PS2:   EE reads of VU0 status (CFC2 16): {} so far{}{} (PS2_VU0_LAZY_STICKY=force ignores them)",
+                            s.0, if at.is_empty() { "" } else { ", first at: " }, at.join(" | "));
+                    }
+                }
             }
         }
         crate::dlog!("PS2:   VIF I-bit interrupts: VIF0 {} VIF1 {} | stalled {} / {} | waiting words {} / {} | ERR {:X} / {:X}",

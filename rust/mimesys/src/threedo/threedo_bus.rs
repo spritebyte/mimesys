@@ -56,11 +56,13 @@ struct BitReader<'a> {
     bus: &'a ThreeDoBus,
     addr: u32,
     bit_pos: u8,
+    lrform: bool,
+    half_byte: u8,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(bus: &'a ThreeDoBus, addr: u32) -> Self {
-        Self { bus, addr, bit_pos: 0 }
+    fn new(bus: &'a ThreeDoBus, addr: u32, lrform: bool) -> Self {
+        Self { bus, addr, bit_pos: 0, lrform, half_byte: 0 }
     }
 
     fn read_bits(&mut self, n: u8) -> u32 {
@@ -73,6 +75,12 @@ impl<'a> BitReader<'a> {
             if self.bit_pos == 8 {
                 self.bit_pos = 0;
                 self.addr = self.addr.wrapping_add(1);
+                if self.lrform {
+                    self.half_byte ^= 1;
+                    if self.half_byte == 0 {
+                        self.addr = self.addr.wrapping_add(2);
+                    }
+                }
             }
         }
         out
@@ -340,13 +348,32 @@ impl ThreeDoBus {
         if !(0x0020_0000..0x0030_0000).contains(&fb_base) {
             return;
         }
-        let fb_off = (fb_base - 0x0020_0000) as usize;
+
         let row_bytes = (((self.madam.regctl0 & 0xFF) << 4) * 4) as usize;
         if row_bytes == 0 {
             return;
         }
+
         let clip_xmax = (self.madam.regctl1 & 0x3FF) as i32;
         let clip_ymax = ((self.madam.regctl1 >> 16) & 0x3FF) as i32;
+
+        let fb_read_base = if self.madam.regctl2 != 0 && self.madam.regctl2 < 0x0030_0000 {
+            self.madam.regctl2
+        } else {
+            fb_base
+        };
+
+        let fb_even = ((fb_base & !2) - 0x0020_0000) as usize;
+        let fb_y_par = ((fb_base >> 1) & 1) as usize;
+        let fb_read_even = fb_read_base & !2;
+        let fb_read_y_par = ((fb_read_base >> 1) & 1) as usize;
+        
+        let rmod = (self.madam.regctl0 >> 8) & 0xFF;
+        let read_row_bytes = if fb_read_base != fb_base && rmod != 0 {
+            ((rmod << 4) * 4) as usize
+        } else {
+            row_bytes
+        };
 
         // Persistent Cel Engine state across chained CCBs
         let mut xpos: i64 = 0;
@@ -425,6 +452,32 @@ impl ThreeDoBus {
                     self.cel_log.insert((flags, pixc, pre0, pre1));
                 }
 
+                if fb_read_base != fb_base {
+                    static FB_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if FB_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                        println!(
+                            "CEL_FBREAD spr={:08X} ctl0={:08X} ctl1={:08X} r={:08X} w={:08X} flags={flags:08X} pixc={pixc:08X} pre=({pre0:08X},{pre1:08X})",
+                            self.madam.sprcntl, self.madam.regctl0, self.madam.regctl1, fb_read_base, fb_base
+                        );
+                        println!(
+                            "  pos=({:.1},{:.1}) hd=({:.2},{:.2}) vd=({:.2},{:.2}) plut=[{:04X},{:04X}] data={data_ptr:08X}",
+                            xpos as f64 / 65536.0, ypos as f64 / 65536.0,
+                            hdx as f64 / 1048576.0, hdy as f64 / 1048576.0,
+                            vdx as f64 / 65536.0, vdy as f64 / 65536.0,
+                            plut[0], plut[1],
+                        );
+                        for row in 0..8u32 {
+                            let a = data_ptr.wrapping_add(row * 12);
+                            println!(
+                                "  @{a:08X}: {:08X} {:08X} {:08X}",
+                                self.cel_read32(a),
+                                self.cel_read32(a + 4),
+                                self.cel_read32(a + 8),
+                            );
+                        }
+                    }
+                }
+
                 let bpp: u8 = match pre0 & 0x7 {
                     0 | 1 => 1,
                     2 => 2,
@@ -443,7 +496,7 @@ impl ThreeDoBus {
                     let skipx = ((pre0 >> 24) & 0xF) as usize;
                     let vcnt = (((pre0 >> 6) & 0x3FF) as usize) + 1;
                     let pover = (flags >> 7) & 0x3;
-                    let lrform = !packed && bpp == 16 && (pre1 & (1 << 11)) != 0;
+                    let lrform = !packed && (pre1 & (1 << 11)) != 0;
 
                     let mut decode_texel = |raw: u32| -> Option<(u16, u8, u8)> {
                         if uncoded {
@@ -512,33 +565,35 @@ impl ThreeDoBus {
 
                     for ty in 0..total_rows {
                         let mut row_pixels: Vec<Option<(u16, u8, u8)>> = Vec::with_capacity(unpacked_width.min(512));
-                        if lrform {
-                            // Even row = upper 16 bits of each 32-bit word; odd row = lower 16 bits
-                            let odd = (ty & 1) as u32;
-                            for tx in 0..unpacked_width {
-                                let paddr = line_ptr.wrapping_add((tx as u32) * 4 + odd * 2);
-                                row_pixels.push(decode_texel(self.cel_read16(paddr) as u32));
-                            }
-                            if odd == 1 {
-                                line_ptr = line_ptr.wrapping_add(unpacked_stride);
-                            }
-                        } else if !packed {
-                            let mut br = BitReader::new(self, line_ptr);
-                            for _ in 0..skipx {
-                                br.read_bits(bpp);
-                            }
-                            for _ in 0..unpacked_width {
-                                row_pixels.push(decode_texel(br.read_bits(bpp)));
-                            }
-                            line_ptr = line_ptr.wrapping_add(unpacked_stride);
-                        } else {
-                            let (word_off, bits_start) = if bpp < 8 {
-                                (self.cel_read8(line_ptr) as u32 + 2, line_ptr.wrapping_add(1))
-                            } else {
-                                (((self.cel_read16(line_ptr) as u32) & 0x3FF) + 2, line_ptr.wrapping_add(2))
-                            };
-                            let next_line = line_ptr.wrapping_add(word_off * 4);
-                            let mut br = BitReader::new(self, bits_start);
+ if lrform && bpp == 16 && skipx == 0 {
+                       let odd = (ty & 1) as u32;
+                       for tx in 0..unpacked_width {
+                           let paddr = line_ptr.wrapping_add((tx as u32) * 4 + odd * 2);
+                           row_pixels.push(decode_texel(self.cel_read16(paddr) as u32));
+                       }
+                       if odd == 1 {
+                           line_ptr = line_ptr.wrapping_add(unpacked_stride);
+                       }
+                   } else if !packed {
+                       let odd = if lrform { (ty & 1) as u32 } else { 0 };
+                       let mut br = BitReader::new(self, line_ptr.wrapping_add(odd * 2), lrform);
+                       for _ in 0..skipx {
+                           br.read_bits(bpp);
+                       }
+                       for _ in 0..unpacked_width {
+                           row_pixels.push(decode_texel(br.read_bits(bpp)));
+                       }
+                       if !lrform || odd == 1 {
+                           line_ptr = line_ptr.wrapping_add(unpacked_stride);
+                       }
+                   } else {
+                       let (word_off, bits_start) = if bpp < 8 {
+                           (self.cel_read8(line_ptr) as u32 + 2, line_ptr.wrapping_add(1))
+                       } else {
+                           (((self.cel_read16(line_ptr) as u32) & 0x3FF) + 2, line_ptr.wrapping_add(2))
+                       };
+                       let next_line = line_ptr.wrapping_add(word_off * 4);
+                       let mut br = BitReader::new(self, bits_start, false);
                             let mut skipped = 0usize;
                             while br.addr < next_line {
                                 let pkt = br.read_bits(2);
@@ -675,15 +730,27 @@ impl ThreeDoBus {
 
 //                            for sy in min_y..=max_y {
 //                                for sx in min_x..=max_x {
-                                    let voff = fb_off
-                                        + ((sy as usize) >> 1) * row_bytes
+                                    let wy = (sy as usize) + fb_y_par;
+                                    let voff = fb_even
+                                        + (wy >> 1) * row_bytes
                                         + (sx as usize) * 4
-                                        + ((sy as usize) & 1) * 2;
+                                        + (wy & 1) * 2;
                                     if voff + 2 <= self.vram.len() {
                                         let mut out_px = if !pxor && (cfg == 0x1F00 || (cfg == 0x1F40 && !use_av)) {
                                             rgb
                                         } else {
-                                            let dst = u16::from_be_bytes([self.vram[voff], self.vram[voff + 1]]);
+                                           let dst = if fb_read_base == fb_base {
+                                                u16::from_be_bytes([self.vram[voff], self.vram[voff + 1]])
+                                            } else {
+                                                let ry = (sy as usize) + fb_read_y_par;
+                                                let raddr = fb_read_even.wrapping_add(
+                                                    ((ry >> 1) * read_row_bytes
+                                                        + (sx as usize) * 4
+                                                        + (ry & 1) * 2)
+                                                        as u32,
+                                                );
+                                                self.cel_read16(raddr)
+                                            };
                                             let dst_c = [
                                                 ((dst >> 10) & 0x1F) as i32,
                                                 ((dst >> 5) & 0x1F) as i32,

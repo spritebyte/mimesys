@@ -234,9 +234,12 @@ pub(crate) fn hist(r: usize, old: u16, flag: bool) -> u32 { 1 << 31 | (flag as u
 /// sticky bits (Jak and Daxter: ~20 K VU0 programs a frame, no CFC2 16 in its code).
 /// The first status read switches them back; only the sticky bits of that one read can
 /// miss earlier dead pushes'.
-pub fn vu0_lazy_sticky() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("PS2_VU0_LAZY_STICKY").map_or(true, |v| v != "0"))
+/// `=force`: leave them out even after status reads (a test: whether a game needs them)
+pub fn vu0_lazy_sticky() -> bool { vu0_lazy_mode() != 0 }
+pub fn vu0_lazy_force() -> bool { vu0_lazy_mode() == 2 }
+fn vu0_lazy_mode() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("PS2_VU0_LAZY_STICKY").as_deref() { Ok("0") => 0, Ok("force") => 2, _ => 1 })
 }
 
 /// The VU JIT's translations (not copied with the VU)
@@ -476,7 +479,7 @@ impl Vu {
             let mut j = self.jit.0.take().unwrap_or_default();
             // (the EE reads VU0's status / MAC with CFC2: no flag shortcuts there, but for
             // the sticky bits of dead pushes until the EE has read status once)
-            if !self.vu1 { j.set_vu0_mode(self.status_read || !vu0_lazy_sticky()); }
+            if !self.vu1 { j.set_vu0_mode((self.status_read && !vu0_lazy_force()) || !vu0_lazy_sticky()); }
             let mut ctx = super::vu_jit::Ctx::new(self as *mut Vu, data, path1 as *mut _);
             ctx.limit = start + MAX_CYCLES;
             let mut tk = 0;

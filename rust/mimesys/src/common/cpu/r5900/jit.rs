@@ -1791,7 +1791,9 @@ impl Em<'_, '_> {
     /// COP2 moves, VU0 macro ops and VCALLMS / VCALLMSR (`vcallms_on`) through `h_cop2`
     fn cop2(&mut self, pc: u32, i: u32, expect: Value, slot: bool) {
         let rs = i >> 21 & 31;
-        let handled = matches!(rs, 1 | 2 | 5 | 6) || (rs >= 0x10 && (vcallms_on() || !matches!(i & 0x3F, 0x38 | 0x39)));
+        // (CFC2 of VU0's status through the interpreter: rare, and it notes where it was)
+        let status = rs == 2 && i >> 11 & 31 == 16;
+        let handled = !status && (matches!(rs, 1 | 2 | 5 | 6) || (rs >= 0x10 && (vcallms_on() || !matches!(i & 0x3F, 0x38 | 0x39))));
         if !handled { self.exec(pc, i, expect, slot); return; }
         if !self.cu2 {
             let st = self.b.ins().load(types::I32, self.fl, self.cpu, off_status());

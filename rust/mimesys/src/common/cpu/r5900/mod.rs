@@ -301,6 +301,16 @@ pub fn watch_note() -> bool { true }
 /// instruction so the DMA runs within a few cycles, as on hardware. The PS2 BIOS copies a
 /// font CLUT into a shared buffer, starts a VIF1 DMA from it and overwrites the buffer
 /// ~40 cycles later: a DMA that waited for the slice's end read the next upload's data
+/// Debugging: EE reads of VU0's status (CFC2 16): how many, and the first 8 places
+/// (pc, ra, frame line count `VT_FRAME`) — they turn off VU0's lazy sticky bits
+pub static STATUS_READS: std::sync::Mutex<(u64, Vec<(u32, u32, u64)>)> = std::sync::Mutex::new((0, Vec::new()));
+pub fn status_read_note(pc: u32, ra: u32) {
+    if let Ok(mut s) = STATUS_READS.lock() {
+        s.0 += 1;
+        if s.1.len() < 8 && !s.1.iter().any(|x| x.0 == pc) { s.1.push((pc, ra, VT_FRAME.load(std::sync::atomic::Ordering::Relaxed))); }
+    }
+}
+
 pub static SLICE_BREAK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn request_slice_break() { SLICE_BREAK.store(true, std::sync::atomic::Ordering::Relaxed); }
@@ -1444,6 +1454,7 @@ impl R5900 {
             }
             return Ok(1);
         }
+        if rs == 2 && i >> 11 & 31 == 16 && i >> 16 & 31 != 0 { status_read_note(self.cur_pc, self.gpr[31] as u32); }
         Ok(1 + bus.cop2_op(i, &mut self.gpr))
     }
 }
