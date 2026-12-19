@@ -927,6 +927,30 @@ fn snap_all() -> bool {
     *S.get_or_init(|| std::env::var("PS2_GS_SNAP_ALL").is_ok_and(|v| v.trim() == "1"))
 }
 
+/// (tests: draw without the cache, to compare)
+#[cfg(test)]
+pub static TEX_CACHE_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `PS2_GS_TEX_CACHE=0`: a bilinear triangle fetches every pixel's texels (before 0496)
+fn tex_cache_on() -> bool {
+    #[cfg(test)]
+    if TEX_CACHE_OFF.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_TEX_CACHE").map_or(true, |v| v.trim() != "0"))
+}
+
+/// A 2 x 2 square of texels (RGBA8) at texel (u, v) (before wrapping) and the next ones
+#[derive(Clone, Copy)]
+struct TexSquare { k: (i32, i32), t: [u32; 4] }
+
+/// The squares a primitive fetched, by the low bits of their coordinates (for one
+/// primitive only: its texture, CLUT and wrapping can't change while it draws)
+struct TexCache { e: [TexSquare; 64] }
+
+impl TexCache {
+    fn new() -> Self { TexCache { e: [TexSquare { k: (i32::MIN, i32::MIN), t: [0; 4] }; 64] } }
+}
+
 /// `PS2_GS_SNAP_NARROW=0`: a sprite's snapshot copies its texel rows' whole width (before 0495)
 fn snap_narrow_on() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1560,6 +1584,9 @@ impl Raster<'_> {
         let span = if seq { 1 } else { SPAN };
         let mut sp = self.sp.take().unwrap_or_else(|| Box::new(Span::new()));
         let mut ls = [[0f64; 2]; SPAN];
+        // (a bilinear triangle keeps the texel squares it fetched: neighbours often share one)
+        let cached = T != T_NONE && c.linear && tex_cache_on();
+        let mut tc = TexCache::new();
         for y in miny..=maxy {
             let fr = c.fsw.row(y as u32);
             let zr = c.zsw.row(y as u32);
@@ -1606,7 +1633,7 @@ impl Raster<'_> {
                     // (only the coordinates the texture uses: UV or STQ)
                     if T != T_NONE {
                         let (u, t) = if c.fst { (mix(&fu) as u32 as i32, mix(&fv) as u32 as i32) } else { stq.at(l1, l2, mix(&fq) as f32) };
-                        sp.tx[k] = self.sample32::<T>(&c, u, t);
+                        sp.tx[k] = if cached { self.sample32_cached::<T>(&c, u, t, &mut tc) } else { self.sample32::<T>(&c, u, t) };
                     }
                     sp.fog[k] = if c.fge { mix(&ff) as i32 } else { 0 };
                 }
@@ -1674,6 +1701,24 @@ impl Raster<'_> {
             (d, if fu != 0 { at(r1, k1) } else { d })
         } else { (a, b) };
         bilerp(a, b, d, e, fu, fv)
+    }
+
+    /// `sample32` (bilinear) through a primitive's cache of texel squares: a square is
+    /// fetched whole, its four texels whatever the weights (one with weight 0 changes nothing)
+    #[inline(always)]
+    fn sample32_cached<const T: u8>(&self, c: &Ctx, u: i32, v: i32, tc: &mut TexCache) -> u32 {
+        let psm = tpsm_of::<T>(c);
+        let (u, v) = (u - 8, v - 8);
+        let (iu, iv, fu, fv) = (u >> 4, v >> 4, u & 15, v & 15);
+        let e = &mut tc.e[((iu & 7) | (iv & 7) << 3) as usize];
+        if e.k != (iu, iv) {
+            let (row, col) = (|v: u32| c.tsw.row_as(psm, v), |u: u32| c.tsw.col_as(psm, u));
+            let at = |r: (usize, u32), k: (usize, u32)| self.fetch_at::<T>(c, c.tsw.at_as(psm, r, k));
+            let (k0, k1) = (col(c.wu.at(iu)), col(c.wu.at(iu + 1)));
+            let (r0, r1) = (row(c.wv.at(iv)), row(c.wv.at(iv + 1)));
+            *e = TexSquare { k: (iu, iv), t: [at(r0, k0), at(r0, k1), at(r1, k0), at(r1, k1)] };
+        }
+        bilerp(e.t[0], e.t[1], e.t[2], e.t[3], fu, fv)
     }
 
     /// `sample` with the row and column parts worked out ahead (sprites)

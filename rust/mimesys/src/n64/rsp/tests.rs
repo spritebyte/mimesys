@@ -93,20 +93,21 @@ fn rsp_ltv_stv_8x8_matrix_transpose() {
     let mut rdp = Rdp::new();
     let mut mi = Mi::new();
 
-    // Write 8x8 matrix of u16 values M[r][c] = (r << 4) | c at DMEM 0x000..0x080
+    // Load 8x8 matrix M[r][c] = (r << 4) | c into v0..v7
     for r in 0..8usize {
         for c in 0..8usize {
-            let val = ((r << 4) | c) as u16;
-            rsp.write_dmem16((r * 16 + c * 2) as u32, val);
+            rsp.vu.vpr[r][c] = ((r << 4) | c) as u16;
         }
     }
 
+    // Store 8 diagonals via STV, then reload transposed diagonals via LTV
     let mut prog = Vec::new();
-    for r in 0..8 {
-        prog.push(vec_mem(0x32, 0, 0, 0x0B, (r * 2) as u32, r as i32)); // LTV v0[2*r], r*16(r0)
+    for d in 0..8 {
+        prog.push(vec_mem(0x3A, 0, 0, 0x0B, (d * 2) as u32, d as i32));
     }
-    for c in 0..8 {
-        prog.push(vec_mem(0x3A, 0, 0, 0x0B, (c * 2) as u32, (8 + c) as i32)); // STV v0[2*c], (8+c)*16(r0)
+    for d in 0..8 {
+        let k = (8 - d) & 7;
+        prog.push(vec_mem(0x32, 0, 0, 0x0B, (k * 2) as u32, d as i32));
     }
     prog.push(0x0000_000D); // BREAK
     load_imem(&mut rsp, &prog);
@@ -114,12 +115,10 @@ fn rsp_ltv_stv_8x8_matrix_transpose() {
     rsp.status = 0;
     rsp.step_cycles(64, &mut rdram, &mut rdp, &mut mi);
 
-    // DMEM 0x080..0x100 must hold M^T[r][c] = M[c][r] = (c << 4) | r
+    // v0..v7 must now hold M^T[r][c] = M[c][r] = (c << 4) | r
     for r in 0..8usize {
         for c in 0..8usize {
-            let got = rsp.read_dmem16((0x80 + r * 16 + c * 2) as u32);
-            let want = ((c << 4) | r) as u16;
-            assert_eq!(got, want, "transpose mismatch at ({r}, {c})");
+            assert_eq!(rsp.vu.vpr[r][c], ((c << 4) | r) as u16, "transpose mismatch at ({r}, {c})");
         }
     }
 }

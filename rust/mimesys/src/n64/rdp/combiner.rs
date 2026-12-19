@@ -199,25 +199,21 @@ fn eval_blend_cycle(
         2 => shade_a as i32,
         _ => 0,
     };
-    let b = match m2b {
-        0 => 255 - a,
-        1 => mem.a as i32,
-        2 => 255,
+    let b1 = match m2b {
+        0 => 256 - a,
+        1 => (mem.a as i32) + 1,
+        2 => 256,
         _ => 0,
     };
-    let denom = a + b;
-    if denom == 0 {
-        return inp;
-    }
     Rgba::new(
-        ((pr * a + mr * b) / denom).clamp(0, 255) as u8,
-        ((pg * a + mg * b) / denom).clamp(0, 255) as u8,
-        ((pb * a + mb * b) / denom).clamp(0, 255) as u8,
+        ((pr * a + mr * b1) >> 8).clamp(0, 255) as u8,
+        ((pg * a + mg * b1) >> 8).clamp(0, 255) as u8,
+        ((pb * a + mb * b1) >> 8).clamp(0, 255) as u8,
         inp.a,
     )
 }
 
-/// Evaluate the RDP Blender (handles 2-cycle fog/pass-through and `force_blend` translucency).
+/// Evaluate the RDP Blender (2-cycle fog/pass-through + `force_blend` translucency).
 #[inline]
 pub fn blend_pixel(
     other_modes: u64,
@@ -240,8 +236,9 @@ pub fn blend_pixel(
 
     let mut cur = comb;
     if two_cycle {
-        // Cycle 0 (commonly fog or pass-through)
-        if !(m1a_0 == 0 && m1b_0 == 3) {
+        let is_pass = (m1a_0 == 0 && m1b_0 == 3 && m2a_0 == 0 && (m2b_0 == 2 || m2b_0 == 3));
+        let uses_mem = m1a_0 == 1 || m2a_0 == 1;
+        if !is_pass && (!uses_mem || force_blend) {
             cur = eval_blend_cycle(m1a_0, m1b_0, m2a_0, m2b_0, cur, mem, blend_c, fog_c, shade_a, comb.a);
         }
         if force_blend {
@@ -252,6 +249,7 @@ pub fn blend_pixel(
     }
     cur
 }
+
 
 /// Encode an 18-bit unsigned Z value (`0..=0x3_FFFF`) into N64's 14-bit floating-point Z
 /// stored in bits 15..2 of the 16-bit RDRAM depth buffer.
@@ -276,4 +274,19 @@ pub fn encode_z16(z18: u32) -> u16 {
         (7 << 11) | (z - 0x3_F800)
     };
     ((enc & 0x3FFF) as u16) << 2
+}
+
+/// Decode N64's 14-bit floating-point Z (bits 15..2) back to linear 18-bit Z and its quantization step.
+#[inline]
+pub fn decode_z16(raw: u16) -> (u32, u32) {
+    let enc = (raw >> 2) as u32;
+    let exp = ((enc >> 11) & 7) as usize;
+    let mant = enc & 0x7FF;
+    const BASE: [u32; 8] = [
+        0x0_0000, 0x2_0000, 0x3_0000, 0x3_8000,
+        0x3_C000, 0x3_E000, 0x3_F000, 0x3_F800,
+    ];
+    const SHIFT: [u32; 8] = [6, 5, 4, 3, 2, 1, 0, 0];
+    let sh = SHIFT[exp];
+    (BASE[exp] + (mant << sh), 1u32 << sh)
 }

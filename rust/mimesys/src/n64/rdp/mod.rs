@@ -6,7 +6,7 @@ pub mod tmem;
 
 use serde::{Deserialize, Serialize};
 use crate::n64::mi::{Mi, MI_INTR_DP};
-use combiner::{blend_pixel, combine_color, encode_z16, CombineInputs};
+use combiner::{blend_pixel, combine_color, decode_z16, encode_z16, CombineInputs};
 use tmem::{decode_rgba16, encode_rgba16, Rgba, Tmem};
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -239,8 +239,8 @@ impl Rdp {
             0x2F => self.other_modes = w,
             0x30 => self.tmem.load_tlut(w, self.ti_addr, self.ti_width, rdram),
             0x32 => self.tmem.set_tile_size(w),
-            0x33 => self.tmem.load_block(w, self.ti_addr, self.ti_size, self.ti_width, rdram),
-            0x34 => self.tmem.load_tile(w, self.ti_addr, self.ti_size, self.ti_width, rdram),
+            0x33 => self.tmem.load_block(w, self.ti_addr, self.ti_format, self.ti_size, self.ti_width, rdram),
+            0x34 => self.tmem.load_tile(w, self.ti_addr, self.ti_format, self.ti_size, self.ti_width, rdram),
             0x35 => self.tmem.set_tile(w),
             0x36 => self.draw_fill_rect(w, rdram),
             0x37 => self.fill_color = w as u32,
@@ -368,37 +368,45 @@ impl Rdp {
         }
     }
 
-    #[inline]
-    fn z_test_and_write(&self, x: i32, y: i32, z18: u32, rdram: &mut [u8]) -> bool {
-        let z_cmp = (self.other_modes & (1 << 4)) != 0;
-        let z_upd = (self.other_modes & (1 << 5)) != 0;
-        if !z_cmp && !z_upd {
-            return true;
-        }
-        let z_use_prim = (self.other_modes & (1 << 2)) != 0;
-        let z_enc = if z_use_prim {
-            self.prim_z & 0xFFFC
-        } else {
-            encode_z16(z18)
-        };
-        let idx = (y as usize) * (self.ci_width as usize) + (x as usize);
-        let mask = rdram.len() - 1;
-        let o = (self.zi_addr as usize + idx * 2) & mask;
-        if z_cmp {
-            let old = u16::from_be_bytes([rdram[o], rdram[(o + 1) & mask]]) & 0xFFFC;
-            let z_mode = ((self.other_modes >> 10) & 3) as u8;
-            let pass = if z_mode == 3 { z_enc <= old.saturating_add(4) } else { z_enc < old };
-            if !pass {
-                return false;
-            }
-        }
-        if z_upd {
-            let b = z_enc.to_be_bytes();
-            rdram[o] = b[0];
-            rdram[(o + 1) & mask] = b[1];
-        }
-        true
-    }
+     #[inline]
+    fn z_test_and_write(&self, x: i32, y: i32, z18: u32, dz: u32, rdram: &mut [u8]) -> bool {
+     let z_cmp = (self.other_modes & (1 << 4)) != 0;
+     let z_upd = (self.other_modes & (1 << 5)) != 0;
+     if !z_cmp && !z_upd {
+         return true;
+     }
+     let z_use_prim = (self.other_modes & (1 << 2)) != 0;
+     let (z_val, dz_val) = if z_use_prim {
+         (((self.prim_z as i16).clamp(0, 0x7FFF) as u32) << 3, (self.prim_dz as u32).max(16))
+     } else {
+         (z18, dz)
+     };
+     let z_enc = encode_z16(z_val);
+     let idx = (y as usize) * (self.ci_width as usize) + (x as usize);
+     let mask = rdram.len() - 1;
+     let o = (self.zi_addr as usize + idx * 2) & mask;
+     if z_cmp {
+         let old_raw = u16::from_be_bytes([rdram[o], rdram[(o + 1) & mask]]);
+         let z_mode = ((self.other_modes >> 10) & 3) as u8;
+         let pass = if z_mode == 3 {
+             let (old_z18, step) = decode_z16(old_raw);
+             let tol = dz_val.saturating_mul(2).saturating_add(step).max(32);
+             z_val <= old_z18.saturating_add(tol)
+         } else {
+             z_enc < (old_raw & 0xFFFC)
+         };
+         if !pass {
+             return false;
+         }
+     }
+     if z_upd {
+         let b = z_enc.to_be_bytes();
+         rdram[o] = b[0];
+         rdram[(o + 1) & mask] = b[1];
+     }
+     true
+ }
+
 
     #[inline]
     fn shade_and_write_pixel(
@@ -409,6 +417,7 @@ impl Rdp {
         tex1: Rgba,
         shade: Rgba,
         z18: u32,
+        dz: u32,
         rdram: &mut [u8],
     ) {
         let ctype = self.cycle_type();
@@ -427,41 +436,56 @@ impl Rdp {
             return;
         }
 
-        let two_cycle = ctype == 1;
-        let noise = self.next_noise();
-        let inp = CombineInputs {
-            tex0,
-            tex1,
-            prim: Self::u32_to_rgba(self.prim_color),
-            shade,
-            env: Self::u32_to_rgba(self.env_color),
-            prim_lod_frac: self.prim_lod_frac,
-            lod_frac: 0,
-            noise,
-        };
-        let comb = combine_color(self.combine_mode, two_cycle, &inp);
+             let two_cycle = ctype == 1;
+     let alpha_cmp = (self.other_modes & 1) != 0;
+     let dither_alpha = (self.other_modes & 2) != 0;
+     let noise = if dither_alpha { self.next_noise() } else { 0 };
+     let inp = CombineInputs {
+         tex0,
+         tex1,
+         prim: Self::u32_to_rgba(self.prim_color),
+         shade,
+         env: Self::u32_to_rgba(self.env_color),
+         prim_lod_frac: self.prim_lod_frac,
+         lod_frac: 0,
+         noise,
+     };
+     let comb = combine_color(self.combine_mode, two_cycle, &inp);
 
-        // Alpha compare & cutout test
-        let alpha_cmp = (self.other_modes & 1) != 0;
-        let blend_c = Self::u32_to_rgba(self.blend_color);
-        if alpha_cmp && comb.a < blend_c.a {
-            return;
-        }
-        let cvg_x_alpha = (self.other_modes & (1 << 12)) != 0;
-        let alpha_cvg_sel = (self.other_modes & (1 << 13)) != 0;
-        if cvg_x_alpha && !alpha_cvg_sel && comb.a == 0 {
-            return;
-        }
+     let blend_c = Self::u32_to_rgba(self.blend_color);
+     if alpha_cmp {
+         let thresh = if dither_alpha { noise } else { blend_c.a };
+         if comb.a < thresh {
+             return;
+         }
+     }
+     let cvg_x_alpha = (self.other_modes & (1 << 12)) != 0;
+     let force_blend = (self.other_modes & (1 << 14)) != 0;
+     if cvg_x_alpha {
+         let cut = if force_blend { 1 } else { 64 };
+         if comb.a < cut {
+             return;
+         }
+     }
 
-        if !self.z_test_and_write(x, y, z18, rdram) {
-            return;
-        }
+     if !self.z_test_and_write(x, y, z18, dz, rdram) {
+         return;
+     }
 
-        let mem = self.read_fb_pixel(x, y, rdram);
-        let fog_c = Self::u32_to_rgba(self.fog_color);
-        let out = blend_pixel(self.other_modes, two_cycle, comb, mem, blend_c, fog_c, shade.a);
-        self.write_fb_pixel(x, y, out, rdram);
+     if !force_blend && !two_cycle {
+         self.write_fb_pixel(x, y, comb, rdram);
+         return;
+     }
+     let mem = if force_blend {
+         self.read_fb_pixel(x, y, rdram)
+     } else {
+         Rgba::ZERO
+     };
+     let fog_c = Self::u32_to_rgba(self.fog_color);
+     let out = blend_pixel(self.other_modes, two_cycle, comb, mem, blend_c, fog_c, shade.a);
+     self.write_fb_pixel(x, y, out, rdram);
     }
+
 
     fn draw_fill_rect(&mut self, w: u64, rdram: &mut [u8]) {
         self.rect_count += 1;
@@ -475,8 +499,8 @@ impl Rdp {
 
         let sx0 = (xh >> 2).max(self.sc_xh >> 2).max(0);
         let sy0 = (yh >> 2).max(self.sc_yh >> 2).max(0);
-        let sx1 = ((xl >> 2) + if inclusive { 1 } else { 0 }).min(self.sc_xl >> 2);
-        let sy1 = ((yl >> 2) + if inclusive { 1 } else { 0 }).min(self.sc_yl >> 2);
+        let sx1 = if inclusive { (xl >> 2) + 1 } else { (xl + 3) >> 2 }.min((self.sc_xl + 3) >> 2);
+        let sy1 = if inclusive { (yl >> 2) + 1 } else { (yl + 3) >> 2 }.min((self.sc_yl + 3) >> 2);
 
         if sx0 >= sx1 || sy0 >= sy1 || self.ci_width == 0 {
             return;
@@ -491,7 +515,7 @@ impl Rdp {
         } else {
             for y in sy0..sy1 {
                 for x in sx0..sx1 {
-                    self.shade_and_write_pixel(x, y, Rgba::ZERO, Rgba::ZERO, Rgba::ZERO, 0, rdram);
+                    self.shade_and_write_pixel(x, y, Rgba::ZERO, Rgba::ZERO, Rgba::ZERO, 0, 0, rdram);
                 }
             }
         }
@@ -520,8 +544,8 @@ impl Rdp {
         let y_start = yh >> 2;
         let sx0 = x_start.max(self.sc_xh >> 2).max(0);
         let sy0 = y_start.max(self.sc_yh >> 2).max(0);
-        let sx1 = ((xl >> 2) + if inclusive { 1 } else { 0 }).min(self.sc_xl >> 2);
-        let sy1 = ((yl >> 2) + if inclusive { 1 } else { 0 }).min(self.sc_yl >> 2);
+        let sx1 = if inclusive { (xl >> 2) + 1 } else { (xl + 3) >> 2 }.min((self.sc_xl + 3) >> 2);
+        let sy1 = if inclusive { (yl >> 2) + 1 } else { (yl + 3) >> 2 }.min((self.sc_yl + 3) >> 2);
 
         if sx0 >= sx1 || sy0 >= sy1 || self.ci_width == 0 {
             return;
@@ -548,7 +572,7 @@ impl Rdp {
                 } else {
                     Rgba::ZERO
                 };
-                self.shade_and_write_pixel(x, y, tex0, tex1, Rgba::ZERO, 0, rdram);
+                self.shade_and_write_pixel(x, y, tex0, tex1, Rgba::ZERO, 0, 0, rdram);
             }
         }
     }
@@ -571,11 +595,11 @@ impl Rdp {
         let ym = (((w0 >> 16) & 0x3FFF) as i32) << 18 >> 18;
         let yh = ((w0 & 0x3FFF) as i32) << 18 >> 18;
 
-        let mut xl = (cmd[1] >> 32) as i32;
+        let xl = (cmd[1] >> 32) as i32;
         let dxldy = cmd[1] as i32;
-        let mut xh = (cmd[2] >> 32) as i32;
+        let xh = (cmd[2] >> 32) as i32;
         let dxhdy = cmd[2] as i32;
-        let mut xm = (cmd[3] >> 32) as i32;
+        let xm = (cmd[3] >> 32) as i32;
         let dxmdy = cmd[3] as i32;
 
         let mut idx = 4usize;
@@ -630,12 +654,18 @@ impl Rdp {
         }
 
         // Z coefficients (s15.16)
-        let (mut z_e, mut dzdx, mut dzde) = (0i32, 0i32, 0i32);
+        let (mut z_e, mut dzdx, mut dzde, mut dzdy) = (0i32, 0i32, 0i32, 0i32);
         if has_z {
             z_e = (cmd[idx] >> 32) as i32;
             dzdx = cmd[idx] as i32;
             dzde = (cmd[idx + 1] >> 32) as i32;
+            dzdy = cmd[idx + 1] as i32;
         }
+        let tri_dz = if has_z {
+            (((dzdx as i64).abs() >> 13) + ((dzdy as i64).abs() >> 13)).clamp(1, 0x8000) as u32
+        } else {
+            0
+        };
 
         let sc_x0 = (self.sc_xh >> 2).max(0);
         let sc_y0 = (self.sc_yh >> 2).max(0);
@@ -650,91 +680,124 @@ impl Rdp {
         let tlut_en = (self.other_modes & (1 << 47)) != 0;
         let tlut_ia16 = (self.other_modes & (1 << 46)) != 0;
         let two_cycle = self.cycle_type() == 1;
+        let need_tex1 = has_tex && two_cycle && {
+            let m = self.combine_mode;
+            ((m >> 52) & 0xF) == 2 || ((m >> 28) & 0xF) == 2 || ((m >> 47) & 0x1F) == 2
+                || ((m >> 47) & 0x1F) == 9 || ((m >> 15) & 7) == 2
+                || ((m >> 44) & 7) == 2 || ((m >> 12) & 7) == 2 || ((m >> 41) & 7) == 2
+                || ((m >> 9) & 7) == 2
+                || ((m >> 37) & 0xF) == 1 || ((m >> 24) & 0xF) == 1 || ((m >> 32) & 0x1F) == 1
+                || ((m >> 32) & 0x1F) == 8 || ((m >> 6) & 7) == 1
+                || ((m >> 21) & 7) == 1 || ((m >> 3) & 7) == 1 || ((m >> 18) & 7) == 1
+                || (m & 7) == 1
+        };
 
         let y_start = yh >> 2;
         let y_end = (yl - 1) >> 2;
         let mut xh_sub = xh;
         let mut xm_sub = xm;
         let mut xl_sub = xl;
-
-        // Pre-align top edge from yh & !3 if yh wasn't on an integer boundary
         let mut y_sub = y_start << 2;
 
+        let dxh_q = dxhdy >> 2;
+        let dxm_q = dxmdy >> 2;
+        let dxl_q = dxldy >> 2;
+
         for y in y_start..=y_end {
-            let mut min_x = i32::MAX;
-            let mut max_x = i32::MIN;
-            let xh_row = xh_sub;
+       let mut span_lx = i32::MAX;
+       let mut span_rx = i32::MIN;
+       let mut sample_xh = xh_sub;
 
-            for _ in 0..4 {
-                if y_sub >= yh && y_sub < yl {
-                    let minor = if y_sub < ym { xm_sub } else { xl_sub };
-                    let (lx, rx) = if lft { (xh_sub, minor) } else { (minor, xh_sub) };
-                    let lx_i = lx >> 16;
-                    let rx_i = rx >> 16;
-                    if lx_i < min_x { min_x = lx_i; }
-                    if rx_i > max_x { max_x = rx_i; }
-                }
-                if y_sub >= yh {
-                    xh_sub = xh_sub.wrapping_add(dxhdy >> 2);
-                    if y_sub < ym {
-                        xm_sub = xm_sub.wrapping_add(dxmdy >> 2);
-                    }
-                }
-                if y_sub >= ym {
-                    xl_sub = xl_sub.wrapping_add(dxldy >> 2);
-                }
-                y_sub += 1;
-            }
+       for sub in 0..4 {
+           if sub == 2 && y_sub >= yh && y_sub < yl {
+               let minor = if y_sub < ym { xm_sub } else { xl_sub };
+               let (lx, rx) = if lft { (xh_sub, minor) } else { (minor, xh_sub) };
+               if lx < rx {
+                   span_lx = (lx + 0x7FFF) >> 16;
+                   span_rx = (rx - 0x8001) >> 16;
+                   sample_xh = xh_sub;
+               }
+           }
+           xh_sub = xh_sub.wrapping_add(dxh_q);
+           xm_sub = xm_sub.wrapping_add(dxm_q);
+           if y_sub >= ym {
+               xl_sub = xl_sub.wrapping_add(dxl_q);
+           }
+           y_sub += 1;
+       }
 
-            if y >= sc_y0 && y < sc_y1 && min_x <= max_x {
-                let x0 = min_x.max(sc_x0);
-                let x1 = max_x.min(sc_x1 - 1);
-                let xh_int = xh_row >> 16;
+       if y >= sc_y0 && y < sc_y1 && span_lx <= span_rx {
+           let x0 = span_lx.max(sc_x0);
+           let x1 = span_rx.min(sc_x1 - 1);
+           if x0 <= x1 {
+               let dx0_fp = (((x0 as i64) << 16) + 0x8000) - (sample_xh as i64);
+               let mut r = (r_e as i64) + ((drde as i64) >> 1) + ((drdx as i64 * dx0_fp) >> 16);
+               let mut g = (g_e as i64) + ((dgde as i64) >> 1) + ((dgdx as i64 * dx0_fp) >> 16);
+               let mut b = (b_e as i64) + ((dbde as i64) >> 1) + ((dbdx as i64 * dx0_fp) >> 16);
+               let mut a = (a_e as i64) + ((dade as i64) >> 1) + ((dadx as i64 * dx0_fp) >> 16);
+               let mut s = (s_e as i64) + ((dsde as i64) >> 1) + ((dsdx as i64 * dx0_fp) >> 16);
+               let mut t = (t_e as i64) + ((dtde as i64) >> 1) + ((dtdx as i64 * dx0_fp) >> 16);
+               let mut w = (w_e as i64) + ((dwde as i64) >> 1) + ((dwdx as i64 * dx0_fp) >> 16);
+               let mut z = (z_e as i64) + ((dzde as i64) >> 1) + ((dzdx as i64 * dx0_fp) >> 16);
 
-                for x in x0..=x1 {
-                    let dx = (x - xh_int) as i64;
-                    let shade = if has_shade {
-                        Rgba::new(
-                            (((r_e as i64 + drdx as i64 * dx) >> 16).clamp(0, 255)) as u8,
-                            (((g_e as i64 + dgdx as i64 * dx) >> 16).clamp(0, 255)) as u8,
-                            (((b_e as i64 + dbdx as i64 * dx) >> 16).clamp(0, 255)) as u8,
-                            (((a_e as i64 + dadx as i64 * dx) >> 16).clamp(0, 255)) as u8,
-                        )
-                    } else {
-                        Rgba::ZERO
-                    };
 
-                    let (tex0, tex1) = if has_tex {
-                        let s_cur = s_e as i64 + dsdx as i64 * dx;
-                        let t_cur = t_e as i64 + dtdx as i64 * dx;
-                        let (sc, tc) = if persp {
-                            let w_cur = w_e as i64 + dwdx as i64 * dx;
-                            if w_cur > 0x100 {
-                                (((s_cur << 15) / w_cur) as i32, ((t_cur << 15) / w_cur) as i32)
-                            } else {
-                                ((s_cur >> 16) as i32, (t_cur >> 16) as i32)
-                            }
-                        } else {
-                            ((s_cur >> 16) as i32, (t_cur >> 16) as i32)
-                        };
-                        let t0 = self.tmem.sample(tile, sc, tc, bilinear, tlut_en, tlut_ia16);
-                        let t1 = if two_cycle {
-                            self.tmem.sample(tile1, sc, tc, bilinear, tlut_en, tlut_ia16)
+
+                    for x in x0..=x1 {
+                        let shade = if has_shade {
+                            Rgba::new(
+                                ((r >> 16).clamp(0, 255)) as u8,
+                                ((g >> 16).clamp(0, 255)) as u8,
+                                ((b >> 16).clamp(0, 255)) as u8,
+                                ((a >> 16).clamp(0, 255)) as u8,
+                            )
                         } else {
                             Rgba::ZERO
                         };
-                        (t0, t1)
-                    } else {
-                        (Rgba::ZERO, Rgba::ZERO)
-                    };
 
-                    let z18 = if has_z {
-                        (((z_e as i64 + dzdx as i64 * dx) >> 14).clamp(0, 0x3_FFFF)) as u32
-                    } else {
-                        0
-                    };
+                        let (tex0, tex1) = if has_tex {
+                            let (sc, tc) = if persp {
+                                if w > 0x100 {
+                                    (((s << 15) / w) as i32, ((t << 15) / w) as i32)
+                                } else {
+                                    ((s >> 16) as i32, (t >> 16) as i32)
+                                }
+                            } else {
+                                ((s >> 16) as i32, (t >> 16) as i32)
+                            };
+                            let t0 = self.tmem.sample(tile, sc, tc, bilinear, tlut_en, tlut_ia16);
+                            let t1 = if need_tex1 {
+                                self.tmem.sample(tile1, sc, tc, bilinear, tlut_en, tlut_ia16)
+                            } else {
+                                Rgba::ZERO
+                            };
+                            (t0, t1)
+                        } else {
+                            (Rgba::ZERO, Rgba::ZERO)
+                        };
 
-                    self.shade_and_write_pixel(x, y, tex0, tex1, shade, z18, rdram);
+                        let z18 = if has_z {
+                            ((z >> 13).clamp(0, 0x3_FFFF)) as u32
+                        } else {
+                            0
+                        };
+
+                        self.shade_and_write_pixel(x, y, tex0, tex1, shade, z18, tri_dz, rdram);
+
+                        if has_shade {
+                            r += drdx as i64;
+                            g += dgdx as i64;
+                            b += dbdx as i64;
+                            a += dadx as i64;
+                        }
+                        if has_tex {
+                            s += dsdx as i64;
+                            t += dtdx as i64;
+                            w += dwdx as i64;
+                        }
+                        if has_z {
+                            z += dzdx as i64;
+                        }
+                    }
                 }
             }
 

@@ -100,6 +100,8 @@ pub struct ControllerPort {
 
 impl ControllerPort {
     pub fn new(connected: bool, pak: PakType) -> Self {
+        let mut mempak = if connected { vec![0; MEMPAK_SIZE] } else { Vec::new() };
+        format_mempak_if_empty(&mut mempak);
         Self {
             connected,
             buttons: 0,
@@ -107,7 +109,7 @@ impl ControllerPort {
             stick_y: 0,
             pak,
             rumble: false,
-            mempak: if connected { vec![0; MEMPAK_SIZE] } else { Vec::new() },
+            mempak,
             mempak_dirty: false,
         }
     }
@@ -455,3 +457,42 @@ impl Pif {
         }
     }
 }
+
+/// Format an all-zero 32 KB N64 Controller Pak with a valid libultra PFS
+    /// ID area (pages 0x20/0x60/0x80/0xC0) and dual inode tables (pages 1 & 2).
+    pub fn format_mempak_if_empty(pak: &mut [u8]) {
+        if pak.len() < MEMPAK_SIZE || pak.iter().any(|&b| b != 0) {
+            return;
+        }
+
+        // 32-byte __OSPackId block
+        let mut id = [0u8; 32];
+        id[0x00..0x04].copy_from_slice(&[0x81, 0x01, 0x02, 0x03]);
+        id[0x04..0x18].copy_from_slice(b"MIMESYS_N64_MEMPAK01");
+        id[0x18] = 0x00;
+        id[0x19] = 0x01; // deviceid = 1 (Controller Pak)
+        id[0x1A] = 0x01; // banks = 1 (32 KB)
+        id[0x1B] = 0x00; // version = 0
+
+        let mut sum = 0u16;
+        for i in (0..0x1C).step_by(2) {
+            sum = sum.wrapping_add(u16::from_be_bytes([id[i], id[i + 1]]));
+        }
+        let sum_inv = 0xFFF2u16.wrapping_sub(sum);
+        id[0x1C..0x1E].copy_from_slice(&sum.to_be_bytes());
+        id[0x1E..0x20].copy_from_slice(&sum_inv.to_be_bytes());
+
+        for off in [0x0020usize, 0x0060, 0x0080, 0x00C0] {
+            pak[off..off + 32].copy_from_slice(&id);
+        }
+
+        // Page 1 (0x0100) + Page 2 backup (0x0200): Inode table
+        // Entries 5..=127 = 0x0003 (free); checksum byte @ +1 = (123 * 3) & 0xFF = 0x71
+        for base in [0x0100usize, 0x0200] {
+            pak[base + 1] = 0x71;
+            for entry in 5..128usize {
+                pak[base + entry * 2] = 0x00;
+                pak[base + entry * 2 + 1] = 0x03;
+            }
+        }
+    }

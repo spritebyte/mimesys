@@ -127,7 +127,7 @@ impl Tmem {
     }
 
     /// `Load_Block` (`0x33`): linear RDRAM -> TMEM transfer with hardware DXT odd-row swapping.
-    pub fn load_block(&mut self, w: u64, tex_addr: u32, tex_size: u8, tex_width: u32, rdram: &[u8]) {
+    pub fn load_block(&mut self, w: u64, tex_addr: u32, tex_format: u8, tex_size: u8, tex_width: u32, rdram: &[u8]) {
         let sl = ((w >> 44) & 0xFFF) as u32;
         let tl = ((w >> 32) & 0xFFF) as u32;
         let idx = ((w >> 24) & 7) as usize;
@@ -183,6 +183,23 @@ impl Tmem {
                 self.data[hi_off + 3] = rdram[(s + 7) & rmask];
                 t_acc = t_acc.wrapping_add(dxt);
             }
+        } else if tex_format == 1 && tex_size == 2 {
+            // YUV16 splits U/V into low 2 KB bank and Y0/Y1 into high 2 KB bank
+            for q in 0..words8 {
+                let odd_xor = if (t_acc & 0x800) != 0 { 4 } else { 0 };
+                let s = src_base + q * 8;
+                let lo_off = ((tmem_base + q * 4) & 0x7FF) ^ odd_xor;
+                let hi_off = 0x800 | (((tmem_base + q * 4) & 0x7FF) ^ odd_xor);
+                self.data[lo_off] = rdram[s & rmask];
+                self.data[hi_off] = rdram[(s + 1) & rmask];
+                self.data[lo_off + 1] = rdram[(s + 2) & rmask];
+                self.data[hi_off + 1] = rdram[(s + 3) & rmask];
+                self.data[lo_off + 2] = rdram[(s + 4) & rmask];
+                self.data[hi_off + 2] = rdram[(s + 5) & rmask];
+                self.data[lo_off + 3] = rdram[(s + 6) & rmask];
+                self.data[hi_off + 3] = rdram[(s + 7) & rmask];
+                t_acc = t_acc.wrapping_add(dxt);
+            }
         } else {
             for q in 0..words8 {
                 let odd_xor = if (t_acc & 0x800) != 0 { 4 } else { 0 };
@@ -198,7 +215,7 @@ impl Tmem {
     }
 
     /// `Load_Tile` (`0x34`): 2D sub-rectangle RDRAM -> TMEM transfer with odd-row word swap.
-    pub fn load_tile(&mut self, w: u64, tex_addr: u32, tex_size: u8, tex_width: u32, rdram: &[u8]) {
+    pub fn load_tile(&mut self, w: u64, tex_addr: u32, tex_format: u8, tex_size: u8, tex_width: u32, rdram: &[u8]) {
         let sl = ((w >> 44) & 0xFFF) as u32;
         let tl = ((w >> 32) & 0xFFF) as u32;
         let idx = ((w >> 24) & 7) as usize;
@@ -237,6 +254,19 @@ impl Tmem {
                     self.data[(off + 1) & 0x7FF] = rdram[(s + 1) & rmask];
                     self.data[0x800 | off] = rdram[(s + 2) & rmask];
                     self.data[0x800 | ((off + 1) & 0x7FF)] = rdram[(s + 3) & rmask];
+                }
+            } else if tex_format == 1 && tex_size == 2 {
+                let row_dst = tmem_base + row * line_bytes;
+                let src_row = tex_addr as usize + (sy * tex_width as usize + x0) * 2;
+                let mut x = 0usize;
+                while x + 1 < w_px {
+                    let s = src_row + x * 2;
+                    let off = ((row_dst + x) & 0x7FF) ^ odd_xor;
+                    self.data[off] = rdram[s & rmask];
+                    self.data[0x800 | off] = rdram[(s + 1) & rmask];
+                    self.data[(off + 1) & 0x7FF] = rdram[(s + 2) & rmask];
+                    self.data[0x800 | ((off + 1) & 0x7FF)] = rdram[(s + 3) & rmask];
+                    x += 2;
                 }
             } else {
                 let copy_bytes = match tex_size {
@@ -333,6 +363,19 @@ impl Tmem {
                 let b = self.data[0x800 | o];
                 let a = self.data[0x800 | ((o + 1) & 0x7FF)];
                 Rgba::new(r, g, b, a)
+            }
+            // YUV16 (U/V in low 2 KB bank, Y in high 2 KB bank)
+            (1, _) => {
+                let pair = su & !1;
+                let uv_off = ((row_base + pair) & 0x7FF) ^ odd_xor;
+                let y_off = 0x800 | (((row_base + su) & 0x7FF) ^ odd_xor);
+                let u = self.data[uv_off] as i8 as i32;
+                let v = self.data[(uv_off + 1) & 0x7FF] as i8 as i32;
+                let y = self.data[y_off] as i32;
+                let r = (y + ((359 * v) >> 8)).clamp(0, 255) as u8;
+                let g = (y - ((88 * u + 183 * v) >> 8)).clamp(0, 255) as u8;
+                let b = (y + ((454 * u) >> 8)).clamp(0, 255) as u8;
+                Rgba::new(r, g, b, 255)
             }
             // IA4 (3-bit intensity + 1-bit alpha)
             (3, 0) => {

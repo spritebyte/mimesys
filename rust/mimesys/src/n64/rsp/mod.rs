@@ -352,9 +352,7 @@ impl Rsp {
                         0x04 => { // MTC2
                             let b = (self.gpr[rt] as u16).to_be_bytes();
                             self.vu.write_vbyte(rd, e, b[0]);
-                            if e < 15 {
-                                self.vu.write_vbyte(rd, e + 1, b[1]);
-                            }
+                            self.vu.write_vbyte(rd, e + 1, b[1]);
                         }
                         0x06 => { // CTC2
                             let v = self.gpr[rt];
@@ -508,12 +506,14 @@ impl Rsp {
                 let a = base_addr.wrapping_add((off7 << 4) as u32);
                 let line = a & !7;
                 let base_reg = vt & 0x18;
-                let lane = e >> 1;
-                let off = ((a & 7) as usize).wrapping_sub(e & 0xE);
+                let start_reg = e >> 1;
+                let mut off = ((a & 7) as usize) + (e & 0xE);
                 for i in 0..8 {
-                    let b0 = self.read_dmem8(line + ((off.wrapping_add(i * 2)) & 0xF) as u32);
-                    let b1 = self.read_dmem8(line + ((off.wrapping_add(i * 2 + 1)) & 0xF) as u32);
-                    self.vu.vpr[base_reg | i][lane] = u16::from_be_bytes([b0, b1]);
+                    let reg = base_reg | ((start_reg + i) & 7);
+                    let b0 = self.read_dmem8(line + (off & 0xF) as u32);
+                    let b1 = self.read_dmem8(line + ((off + 1) & 0xF) as u32);
+                    self.vu.vpr[reg][i] = u16::from_be_bytes([b0, b1]);
+                    off += 2;
                 }
             }
             _ => {}

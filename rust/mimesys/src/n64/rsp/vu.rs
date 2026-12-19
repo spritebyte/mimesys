@@ -598,9 +598,8 @@ impl Vu {
 
             // --- Single-lane Reciprocal / RSQ / Move ---
             0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 | 0x36 => {
-                let se = e & 7;
                 let de = vs_idx & 7;
-                let src_val = self.vpr[vt_idx][se];
+                let src_val = vt[de];
                 self.acc_lo = vt;
                 match funct {
                     0x30 => { // VRCP
@@ -624,7 +623,7 @@ impl Vu {
                         self.vpr[vd_idx][de] = (self.div_out >> 16) as u16;
                     }
                     0x33 => { // VMOV
-                        self.vpr[vd_idx][de] = src_val;
+                        self.vpr[vd_idx][de] = vt[de];
                     }
                     0x34 => { // VRSQ
                         self.div_in_loaded = false;

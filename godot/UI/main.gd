@@ -526,7 +526,7 @@ func _apply_display_options() -> void:
 	emu_system.set_debug_log(ProjectSettings.globalize_path("user://debug_%s.log" % sys) if dbg_on or speed_log else "")
 	emu_system.set_data_dir(ProjectSettings.globalize_path("user://"))
 	emu_system.set_option("debug_report", 1 if dbg_on else 0)
-	_analog_on = sys == "ps1" or sys == "ps2" or sys == "dc"
+	_analog_on = sys == "ps1" or sys == "ps2" or sys == "dc" or sys == "n64"
 	if sys == "ps1":
 		emu_system.set_option("ps1_pad", ["dualshock", "analog", "digital"].find(str(AppSettings.get_option(sys, "ps1_pad"))))
 		emu_system.set_option("ps1_rumble", 1 if AppSettings.get_option(sys, "ps1_rumble") else 0)

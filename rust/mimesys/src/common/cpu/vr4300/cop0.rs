@@ -125,33 +125,27 @@ impl Cop0 {
         (self.regs[ENTRYHI] & 0xFF) as u8
     }
 
-    /// Advance `Count` (at CPU/2 rate) and `Random` by `cpu_cycles`.
-    #[inline]
+     #[inline]
     pub fn tick(&mut self, cpu_cycles: u32) {
-        let total_half = (self.count_half as u32) + cpu_cycles;
+         let total_half = (self.count_half as u32) + cpu_cycles;
         self.count_half = (total_half & 1) != 0;
         let inc = total_half >> 1;
         if inc > 0 {
-            let old = self.regs[COUNT] as u32;
+             let old = self.regs[COUNT] as u32;
             let cmp = self.regs[COMPARE] as u32;
             let new = old.wrapping_add(inc);
             self.regs[COUNT] = new as i32 as i64 as u64;
-            // Check if Count crossed or hit Compare in (old, new]
             let dist = cmp.wrapping_sub(old);
             if dist > 0 && dist <= inc {
-                self.regs[CAUSE] = ((self.cause() | CAUSE_IP7) as i32 as i64) as u64;
+                 self.regs[CAUSE] = ((self.cause() | CAUSE_IP7) as i32 as i64) as u64;
             }
         }
 
-        // Decrement Random in [Wired, 31]
         let wired = (self.regs[WIRED] as u32) & 0x1F;
-        let span = 32 - wired;
-        if span > 0 {
-            let off = self.random_val.saturating_sub(wired);
-            let next = (off + span - (cpu_cycles % span)) % span;
-            self.random_val = wired + next;
+        if self.random_val <= wired {
+             self.random_val = 31;
         } else {
-            self.random_val = 31;
+             self.random_val -= 1;
         }
     }
 

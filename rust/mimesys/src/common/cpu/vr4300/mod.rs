@@ -149,7 +149,7 @@ impl Vr4300 {
 
     /// Execute one instruction (or take a pending interrupt) and return cycles consumed.
     pub fn step<B: Vr4300Bus>(&mut self, bus: &mut B) -> u32 {
-        let cycles = 1u32;
+        const CYCLES_PER_INSTR: u32 = 2;
         self.cop0.set_external_irqs(bus.irq_lines());
 
         let cur_pc = self.pc;
@@ -157,9 +157,17 @@ impl Vr4300 {
 
         if self.cop0.irq_pending() {
             self.raise_exception(EXC_INT, cur_pc, in_delay, 0, false);
-        } else if self.check_align(cur_pc, 3, false, cur_pc, in_delay) {
-            if let Some(pc_pa) = self.translate(cur_pc, false, cur_pc, in_delay) {
-                let instr = bus.read32(pc_pa);
+        } else {
+            let v32 = cur_pc as u32;
+            let pc_pa = if (v32 & 3) == 0 && (0x8000_0000..=0xBFFF_FFFF).contains(&v32) {
+                Some(v32 & 0x1FFF_FFFF)
+            } else if self.check_align(cur_pc, 3, false, cur_pc, in_delay) {
+                self.translate(cur_pc, false, cur_pc, in_delay)
+            } else {
+                None
+            };
+            if let Some(pa) = pc_pa {
+                let instr = bus.read32(pa);
                 self.pc = self.next_pc;
                 self.next_pc = self.pc.wrapping_add(4);
                 self.branch_pending = false;
@@ -168,11 +176,10 @@ impl Vr4300 {
             }
         }
 
-        self.cycles += cycles as u64;
-        self.cop0.tick(cycles);
-        cycles
-    }
-
+        self.cycles += CYCLES_PER_INSTR as u64;
+        self.cop0.tick(CYCLES_PER_INSTR);
+         CYCLES_PER_INSTR
+     }
 
     fn exec<B: Vr4300Bus>(&mut self, bus: &mut B, instr: u32, cur_pc: u64, in_delay: bool) {
         let op = instr >> 26;

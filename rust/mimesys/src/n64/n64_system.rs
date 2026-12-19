@@ -34,6 +34,8 @@ pub struct N64System {
     extra_input: u32,
     #[serde(skip)]
     c_stick_btns: [u16; 4],
+    #[serde(skip)]
+    phys_stick: [(i8, i8); 4],
 }
 
 impl N64System {
@@ -59,6 +61,7 @@ impl N64System {
             rate_adjust: 1.0,
             extra_input: 0,
             c_stick_btns: [0; 4],
+            phys_stick: [(0, 0); 4],
         };
         sys.reset();
         Ok(sys)
@@ -102,13 +105,13 @@ impl System for N64System {
             let line_start = self.cpu.cycles;
             let target = line_start + cycles_per_line;
             while self.cpu.cycles < target {
-                let chunk_end = (self.cpu.cycles + 64).min(target);
+                let chunk_end = (self.cpu.cycles + 256).min(target);
                 while self.cpu.cycles < chunk_end {
-                     self.cpu.step(&mut self.bus);
+                    self.cpu.step(&mut self.bus);
                 }
                 if !self.bus.rsp.is_halted() {
-                     self.bus.step_rsp(42);
-                 }
+                    self.bus.step_rsp(170);
+                }
             }
             self.bus.step_ai(self.cpu.cycles - line_start);
         }
@@ -128,15 +131,30 @@ impl System for N64System {
         if (m & pad::RS_LEFT) != 0  { p1_c |= 1 << 1; }
         if (m & pad::RS_RIGHT) != 0 { p1_c |= 1 << 0; }
 
-        self.bus.pif.ports[0].buttons = Self::pack_pad(pads[0], p1_z, p1_c);
-        for i in 1..4 {
-            let z_ex = if i == 1 { p2_z } else { false };
-            let btn = Self::pack_pad(pads[i], z_ex, self.c_stick_btns[i]);
-            if btn != 0 {
-                 self.bus.pif.ports[i].connected = true;
-            }
-             self.bus.pif.ports[i].buttons = btn;
-        }
+         for i in 0..4 {
+     let z_ex = match i { 0 => p1_z, 1 => p2_z, _ => false };
+     let c_ex = if i == 0 { p1_c } else { self.c_stick_btns[i] };
+     let mut btn = Self::pack_pad(pads[i], z_ex, c_ex);
+
+     let (px, py) = self.phys_stick[i];
+     if px != 0 || py != 0 {
+         self.bus.pif.ports[i].stick_x = px;
+         self.bus.pif.ports[i].stick_y = py;
+     } else {
+         let dx = (pads[i].right as i8) - (pads[i].left as i8);
+         let dy = (pads[i].up as i8) - (pads[i].down as i8);
+         let mag = if dx != 0 && dy != 0 { 57 } else { 80 };
+         self.bus.pif.ports[i].stick_x = dx * mag;
+         self.bus.pif.ports[i].stick_y = dy * mag;
+         btn &= !0x0F00;
+     }
+
+     if i > 0 && (btn != 0 || self.bus.pif.ports[i].stick_x != 0 || self.bus.pif.ports[i].stick_y != 0) {
+         self.bus.pif.ports[i].connected = true;
+     }
+     self.bus.pif.ports[i].buttons = btn;
+ }
+
     }
 
     fn set_extra_input(&mut self, ext: u32) {
@@ -151,6 +169,7 @@ impl System for N64System {
         let mut sy = ((128 - sticks[1] as i32) * 80 / 128).clamp(-80, 80) as i8; // N64 +Y is up
         if sx.abs() < 6 { sx = 0; }
         if sy.abs() < 6 { sy = 0; }
+        self.phys_stick[port] = (sx, sy);
         if port > 0 && (sx != 0 || sy != 0) {
             self.bus.pif.ports[port].connected = true;
         }
@@ -197,6 +216,7 @@ impl System for N64System {
             let n = data.len().min(p.mempak.len());
              p.mempak[..n].copy_from_slice(&data[..n]);
         }
+        crate::n64::pif::format_mempak_if_empty(&mut p.mempak);
         p.pak = crate::n64::pif::PakType::MemPak;
         p.mempak_dirty = false;
          true

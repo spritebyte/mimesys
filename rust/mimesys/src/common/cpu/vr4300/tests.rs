@@ -216,7 +216,7 @@ fn cop0_timer_interrupt_and_delay_slot_eret() {
     let mut cpu = Vr4300::new();
     cpu.cop0.write(STATUS, (SR_IE | CAUSE_IP7) as u64); // BEV=0, IE=1, IM7=1
     cpu.cop0.write(COUNT, 0);
-    cpu.cop0.write(COMPARE, 2); // Fires after 4 CPU cycles (Count increments every 2 cycles)
+    cpu.cop0.write(COMPARE, 4);
     cpu.set_pc(0xFFFF_FFFF_8000_1000);
 
     bus.load_program(0x1000, &[

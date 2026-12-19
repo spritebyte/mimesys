@@ -888,6 +888,66 @@ fn a_narrow_snapshot_reads_every_texel_it_needs() {
     assert!(copy == in_place, "in place (narrow snapshot) = from an untouched copy");
 }
 
+/// 0496: bilinear triangles through the cache of texel squares draw exactly what fetching
+/// every pixel's texels draws: 8-bit CLUT textures magnified and minified, UV and STQ, all
+/// four wrap modes, with GoW's glow state (additive, alpha test, Z test)
+#[test]
+fn cached_texel_squares_draw_what_fetching_draws() {
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    let mut vram = vec![0u8; mem::VRAM_SIZE];
+    for b in vram.iter_mut() { *b = rnd() as u8; }
+    let mut prims = Vec::new();
+    for n in 0..400u64 {
+        let wrap = n % 4;
+        let clamp = wrap | wrap << 2 | (rnd() % 20) << 4 | (20 + rnd() % 40) << 14 | (rnd() % 20) << 24 | (20 + rnd() % 40) << 34;
+        let fst = n % 3 != 0;
+        let mut v = Vec::new();
+        for _ in 0..3 {
+            let (x, y) = (rnd() % (256 * 16), rnd() % (128 * 16));
+            let (u, t) = (rnd() % (80 * 16), rnd() % (80 * 16));
+            let (q, z) = (0.5 + (rnd() % 100) as f32 / 50.0, rnd() & 0xFFFF_FFFF);
+            v.push((x, y, z, u, t, q, rnd() as u32));
+        }
+        // (every few: a big one, so texels cover several pixels)
+        if n % 5 == 0 { v[1].0 = (v[0].0 + 2000).min(4095); v[2].1 = (v[0].1 + 1500).min(2047); }
+        prims.push((clamp, fst, v));
+    }
+    let draw = |off: bool| {
+        super::draw::TEX_CACHE_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+        let mut gs = Gs::new();
+        gs.vram.copy_from_slice(&vram);
+        gs.write_reg(FRAME_1, 4 << 16);                                       // FBP 0, 256 wide, CT32
+        gs.write_reg(ZBUF_1, 64);                                             // page 64, Z32
+        gs.write_reg(SCISSOR_1, 255 << 16 | 127 << 48);
+        gs.write_reg(ALPHA_1, 0x48);                                          // Cs * As + Cd
+        gs.write_reg(TEST_1, 1 | 5 << 1 | 0x60 << 4 | 3 << 12 | 1 << 16 | 2 << 17);
+        // TBP 4096, TBW 2, PSMT8, 64 x 64, TCC, MODULATE, CBP 8000, CLD 1
+        gs.write_reg(TEX0_1, 4096 | 2 << 14 | (PSMT8 as u64) << 20 | 6 << 26 | 6 << 30 | 1 << 34 | 8000 << 37 | 1 << 61);
+        gs.write_reg(TEX1_1, 1 << 5 | 1 << 6);                                // bilinear
+        for (clamp, fst, v) in &prims {
+            gs.write_reg(CLAMP_1, *clamp);
+            gs.write_reg(PRIM, 3 | 1 << 3 | 1 << 4 | 1 << 6 | (*fst as u64) << 8);
+            for &(x, y, z, u, t, q, rgba) in v {
+                gs.write_reg(RGBAQ, rgba as u64 | (q.to_bits() as u64) << 32);
+                if *fst { gs.write_reg(UV, u | t << 16); } else {
+                    let (s, tt) = (u as f32 / 16.0 / 64.0 * q, t as f32 / 16.0 / 64.0 * q);
+                    gs.write_reg(ST, s.to_bits() as u64 | (tt.to_bits() as u64) << 32);
+                }
+                gs.write_reg(XYZ2, x | y << 16 | z << 32);
+            }
+        }
+        gs.flush();
+        super::draw::TEX_CACHE_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        gs.vram.to_vec()
+    };
+    let (on, off) = (draw(false), draw(true));
+    let changed = on.iter().zip(&vram).filter(|(a, b)| a != b).count();
+    assert!(changed > 50_000, "the triangles drew ({changed} bytes)");
+    let diff = on.iter().zip(&off).position(|(a, b)| a != b);
+    assert!(diff.is_none(), "cached = fetched (first difference at byte {diff:?})");
+}
+
 /// 0489: circuit 1 shown alone with PMODE MMOD = 1 blends over BGCOLOR by ALP (Jak hides
 /// its loading screens with ALP 0: black, as on PCSX2); MMOD = 0 shows the pixels as is
 #[test]
