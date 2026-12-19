@@ -225,8 +225,8 @@ impl GsDraw {
             // 512x512 texture in 16-pixel columns; rows 448+ are the frame's first pages, so
             // with the texture's whole height every column was drawn alone); else all
             let (r0, r1) = match &k {
-                Kind::Sprite(a, b) if exact_bounds() && tex_rows_on() => sprite_tex_rows(&c, a, b, y0, y1).unwrap_or((0, c.th as i32 - 1)),
-                _ => (0, c.th as i32 - 1),
+                Kind::Sprite(a, b) if exact_bounds() && tex_rows_on() => sprite_tex_rows(&c, a, b, y0, y1).unwrap_or_else(|| tex_rows_all(&c)),
+                _ => tex_rows_all(&c),
             };
             let tex = pages_of(c.tbp, c.tbw, ph(c.tpsm), r0, r1);
             if rowlocal {
@@ -240,11 +240,30 @@ impl GsDraw {
                 seq |= talone;
                 let p = self.batch.rl.map_or(Pages::default(), |r| r.3) | tex;
                 self.batch.rl = Some((c.fbp, c.fbw, c.fpsm, p));
-            } else if talone && !zalone && area >= SNAP_AREA && snap_on() {
+            } else if talone && !zalone && area >= snap_area() && snap_on() {
                 // reading pages it draws to, but big: drawn by all threads in a batch of its
-                // own, every texel read from a copy of the texture taken at its turn
+                // own, every texel read from a copy of the texture taken at its turn (a
+                // sprite's copy only the pages its texel rows and columns are on: GoW's
+                // 8-32 pixel columns took the buffer's whole width each)
                 self.flush_with(0);
-                snap = Some(tex);
+                // (undefined formats (Iron Man's 3F) don't follow a page layout, so even whole
+                // rows miss pages: all of VRAM)
+                let laid_out = matches!(c.tpsm, PSMCT32 | PSMCT24 | PSMCT16 | PSMCT16S | PSMT8 | PSMT4 | PSMT8H | PSMT4HL | PSMT4HH | PSMZ32 | PSMZ24 | PSMZ16 | PSMZ16S);
+                snap = Some(match &k {
+                    Kind::Sprite(a, b) if laid_out && snap_narrow_on() && exact_bounds() && tex_rows_on() => {
+                        match (sprite_tex_rows_m(&c, a, b, y0, y1, 1), sprite_tex_cols(&c, a, b, x0, x1, 1)) {
+                            (Some((r0, r1)), Some((u0, u1))) => pages_rect(c.tbp, c.tbw, pw(c.tpsm), ph(c.tpsm), u0, u1, r0, r1),
+                            _ => tex,
+                        }
+                    }
+                    // (GoW's post passes also draw 32-pixel columns as triangle pairs)
+                    Kind::Tri(a, b, d) if laid_out && snap_narrow_on() => match tri_tex_range(&c, [a, b, d]) {
+                        Some(((u0, u1), (r0, r1))) => pages_rect(c.tbp, c.tbw, pw(c.tpsm), ph(c.tpsm), u0, u1, r0, r1),
+                        None => tex,
+                    },
+                    _ if !laid_out && snap_narrow_on() => Pages([!0; 8]),
+                    _ => tex,
+                });
             } else {
                 alone |= talone;
                 seq |= talone;
@@ -407,8 +426,14 @@ fn cache_on() -> bool {
 const PAGE: usize = mem::VRAM_SIZE / 512;
 
 /// A primitive at least this big (bounding box) that reads pages it draws to is drawn by
-/// all threads from a texture snapshot instead of alone on one
-const SNAP_AREA: u64 = 16_384;
+/// all threads from a texture snapshot instead of alone on one (`PS2_GS_SNAP_AREA=n`;
+/// 16 384 until 0494: GoW's 32x416 and 8x832 post-process columns, DQ8's blur passes were
+/// drawn alone, and in order, so GoW's in-place blur smeared its own output)
+const SNAP_AREA: u64 = 2_048;
+fn snap_area() -> u64 {
+    static V: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PS2_GS_SNAP_AREA").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(SNAP_AREA))
+}
 
 /// PS2_GS_SNAP=0: such primitives drawn alone on one thread (texels read in drawing
 /// order, as before 0342)
@@ -486,13 +511,19 @@ fn dispatcher() -> &'static std::sync::mpsc::Sender<Op> {
                             let _ = job.clut.set(v);
                         }
                         if let Some(p) = &job.snap {
+                            // (debug, PS2_GS_SNAP_ALL=1: copy all of VRAM, the reference)
+                            let all = Pages([!0; 8]);
+                            let p = if snap_all() { &all } else { p };
                             // SAFETY: earlier work is done and this batch hasn't started
                             let (from, to) = (job.vram.ptr() as *const u8, snap_buf().ptr());
+                            let mut copied = 0;
                             for n in 0..512 {
                                 if p.0[n >> 6] >> (n & 63) & 1 != 0 {
                                     unsafe { std::ptr::copy_nonoverlapping(from.add(n * PAGE), to.add(n * PAGE), PAGE) };
+                                    copied += 1;
                                 }
                             }
+                            SNAP_PAGES.fetch_add(copied, std::sync::atomic::Ordering::Relaxed);
                         }
                         let t1 = std::time::Instant::now();
                         let _ = job.t_sub.set(t1);
@@ -886,6 +917,53 @@ impl Pages {
 }
 
 /// Page height of a format (pages are 64 or 128 pixels wide; `bw` is in 64s)
+/// Pages copied for texture snapshots so far (tests, debugging)
+pub(super) static SNAP_PAGES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Debug, `PS2_GS_SNAP_ALL=1`: every snapshot copies all of VRAM (what the page sets must
+/// give the same pictures as)
+fn snap_all() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_SNAP_ALL").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `PS2_GS_SNAP_NARROW=0`: a sprite's snapshot copies its texel rows' whole width (before 0495)
+fn snap_narrow_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_SNAP_NARROW").map_or(true, |v| v.trim() != "0"))
+}
+
+/// Page width in pixels of a format (64 x 32 CT32 / 24, 64 x 64 16-bit, 128 x 64 8-bit,
+/// 128 x 128 4-bit)
+fn pw(psm: u32) -> i32 {
+    match mem::bpp(psm) { 32 | 24 | 16 => 64, _ => 128 }
+}
+
+/// The pages of columns x0..=x1, rows y0..=y1 of a buffer (a page at (y / ph) * bw + x / pw
+/// from the base; columns past the width land in the next page row, as the GS addresses them;
+/// a base inside a page (bg6's T8 texture at block 3993) spills each page into the next)
+fn pages_rect(bp: u32, bw: u32, pw: i32, ph: i32, x0: i32, x1: i32, y0: i32, y1: i32) -> Pages {
+    // (pages a page row: BW counts 64 pixels, 8 / 4-bit pages are 128 wide)
+    let w = (bw.max(1) * 64).div_ceil(pw as u32).max(1);
+    let (r0, r1) = ((y0.max(0) / ph) as u32, (y1.max(0) / ph) as u32);
+    let (k0, k1) = ((x0.max(0) / pw) as u32, (x1.max(0) / pw) as u32);
+    let mut p = Pages::default();
+    for r in r0..=r1.min(r0 + 64) {
+        for k in k0..=k1.min(k0 + 64) {
+            let n = ((bp / 32 + r * w + k) & 511) as usize;
+            p.0[n >> 6] |= 1 << (n & 63);
+            if bp % 32 != 0 && misaligned_on() { let n = (n + 1) & 511; p.0[n >> 6] |= 1 << (n & 63); }
+        }
+    }
+    p
+}
+
+/// `PS2_GS_PAGE_SPILL=0`: page sets ignore a base inside a page (before 0495)
+fn misaligned_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_PAGE_SPILL").map_or(true, |v| v.trim() != "0"))
+}
+
 fn ph(psm: u32) -> i32 {
     match mem::bpp(psm) { 32 | 24 => 32, 16 => 64, 8 => 64, _ => 128 }
 }
@@ -904,11 +982,13 @@ fn pages_of(bp: u32, bw: u32, ph: i32, y0: i32, y1: i32) -> Pages {
                 p.0[n >> 6] |= 1 << (n & 63);
             }
         }
+        if bp % 32 != 0 && misaligned_on() { let n = ((bp / 32 + (r1 + 1) * w) & 511) as usize; p.0[n >> 6] |= 1 << (n & 63); }
         return p;
     }
-    // rows r0..=r1, all w pages each: one run of page numbers (mod 512)
+    // rows r0..=r1, all w pages each: one run of page numbers (mod 512); a base inside a
+    // page reaches one page further
     let first = bp / 32 + r0 * w;
-    let count = (r1 - r0 + 1) * w;
+    let count = (r1 - r0 + 1) * w + (bp % 32 != 0 && misaligned_on()) as u32;
     Pages::run(first & 511, count)
 }
 
@@ -1124,10 +1204,41 @@ impl Wrap {
     }
 }
 
+/// The texel rows any texel of a texture can be on: up to TH - 1, or further with a region
+/// clamp / repeat (Iron Man: TH 16, rows clamped to 56); a page row more when columns can
+/// pass the buffer's width (they land in the next page row). `PS2_GS_TEX_REACH=0`: rows
+/// 0..TH - 1 (before 0495)
+fn tex_rows_all(c: &Ctx) -> (i32, i32) {
+    if !tex_reach_on() { return (0, c.th as i32 - 1); }
+    tex_rows_reach(c.tw, c.th, c.tbw, c.tpsm, &c.wu, &c.wv)
+}
+
+fn tex_rows_reach(tw: u32, th: u32, tbw: u32, tpsm: u32, wu: &Wrap, wv: &Wrap) -> (i32, i32) {
+    // (the largest index a wrap mode gives: clamps their top, repeats AND | OR)
+    let reach = |w: &Wrap| if w.and == !0 { w.hi.max(0) as u32 } else { w.and | w.or };
+    let vmax = reach(wv).max(th.saturating_sub(1)).min(2047) as i32;
+    let umax = reach(wu).max(tw.saturating_sub(1)).min(2047);
+    // (page rows the columns run on past the width: TBW 0 with TW 1024 reaches 15 on)
+    let w = (tbw.max(1) * 64).div_ceil(pw(tpsm) as u32).max(1);
+    let extra = (umax / pw(tpsm) as u32 / w) as i32 * ph(tpsm);
+    (0, vmax + extra)
+}
+
+fn tex_reach_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_TEX_REACH").map_or(true, |v| v.trim() != "0"))
+}
+
 /// The texel rows (wrapped) a sprite's pixel rows y0..=y1 read, as `draw_sprite` works
 /// them out: V is linear in the row, so the ends bound it. None when the wrap mode can
 /// scatter them (region repeat, or repeat beyond the texture)
 fn sprite_tex_rows(c: &Ctx, a: &Vertex, b: &Vertex, y0: i32, y1: i32) -> Option<(i32, i32)> {
+    sprite_tex_rows_m(c, a, b, y0, y1, 0)
+}
+
+/// `sprite_tex_rows` widened by `m` texel rows each way before the wrap (snapshot copies:
+/// a rounding difference from `draw_sprite`'s own arithmetic can't read past the copy)
+fn sprite_tex_rows_m(c: &Ctx, a: &Vertex, b: &Vertex, y0: i32, y1: i32, m: i32) -> Option<(i32, i32)> {
     let (mut p, mut q) = (*a, *b);
     if p.y > q.y { std::mem::swap(&mut p.y, &mut q.y); std::mem::swap(&mut p.v, &mut q.v); std::mem::swap(&mut p.t, &mut q.t); }
     let h = ((q.y - p.y) as f32).max(1.0);
@@ -1140,7 +1251,7 @@ fn sprite_tex_rows(c: &Ctx, a: &Vertex, b: &Vertex, y0: i32, y1: i32) -> Option<
     // rows read at one end: point: v >> 4; bilinear: (v - 8) >> 4, and the next if weighted
     let rows = |v: i32| if c.linear { let v = v - 8; (v >> 4, (v >> 4) + (v & 15 != 0) as i32) } else { (v >> 4, v >> 4) };
     let (e0, e1) = (rows(v_at(y0)), rows(v_at(y1)));
-    let (lo, hi) = (e0.0.min(e1.0), e0.1.max(e1.1));
+    let (lo, hi) = (e0.0.min(e1.0) - m, e0.1.max(e1.1) + m);
     c.wv.range(lo, hi, c.th).map(|(a, b)| (a as i32, b as i32))
 }
 
@@ -1188,6 +1299,47 @@ fn sprite_cols_inside(c: &Ctx, a: &Vertex, b: &Vertex, x0: i32, x1: i32) -> bool
     let cols = |u: i32| if c.linear { let u = u - 8; (u >> 4, (u >> 4) + (u & 15 != 0) as i32) } else { (u >> 4, u >> 4) };
     let (e0, e1) = (cols(u_at(x0)), cols(u_at(x1)));
     c.wu.range(e0.0.min(e1.0), e0.1.max(e1.1), c.tw).is_some_and(|(lo, hi)| lo < (c.fbw.max(1) * 64) && hi < c.fbw.max(1) * 64)
+}
+
+/// The texel columns (wrapped) a sprite's pixel columns x0..=x1 read, as `draw_sprite` works
+/// them out (`sprite_tex_rows` for columns), widened by `m` each way. None when the wrap
+/// mode can scatter them
+fn sprite_tex_cols(c: &Ctx, a: &Vertex, b: &Vertex, x0: i32, x1: i32, m: i32) -> Option<(i32, i32)> {
+    let (mut p, mut q) = (*a, *b);
+    if p.x > q.x { std::mem::swap(&mut p.x, &mut q.x); std::mem::swap(&mut p.u, &mut q.u); std::mem::swap(&mut p.s, &mut q.s); }
+    let w = ((q.x - p.x) as f32).max(1.0);
+    let u_at = |x: i32| {
+        let kx = ((x * 16 - p.x) as f32 / w).clamp(0.0, 1.0);
+        let (s, uu) = (p.s + (q.s - p.s) * kx, p.u as f32 + (q.u as f32 - p.u as f32) * kx);
+        tex_coord1(c, s, b.q, uu as u32, c.tw)
+    };
+    let cols = |u: i32| if c.linear { let u = u - 8; (u >> 4, (u >> 4) + (u & 15 != 0) as i32) } else { (u >> 4, u >> 4) };
+    let (e0, e1) = (cols(u_at(x0)), cols(u_at(x1)));
+    c.wu.range(e0.0.min(e1.0) - m, e0.1.max(e1.1) + m, c.tw).map(|(a, b)| (a as i32, b as i32))
+}
+
+/// The texel columns and rows (wrapped) a triangle can read: inside it, a texture
+/// coordinate is a weighted mean of the vertices' (U / V, or S/Q and T/Q with the Q all
+/// one sign), so their extremes bound it; a texel more each way for rounding, and the
+/// bilinear neighbour. None when the Q change sign or the wrap mode can scatter them
+fn tri_tex_range(c: &Ctx, vs: [&Vertex; 3]) -> Option<((i32, i32), (i32, i32))> {
+    let mut lo = [f64::MAX; 2];
+    let mut hi = [f64::MIN; 2];
+    if !c.fst && !(vs.iter().all(|v| v.q > 0.0) || vs.iter().all(|v| v.q < 0.0)) { return None; }
+    for v in vs {
+        let uv = if c.fst { [v.u as f64, v.v as f64] } else {
+            [v.s as f64 / v.q as f64 * (c.tw * 16) as f64, v.t as f64 / v.q as f64 * (c.th * 16) as f64]
+        };
+        for k in 0..2 { lo[k] = lo[k].min(uv[k]); hi[k] = hi[k].max(uv[k]); }
+    }
+    if !(lo.iter().chain(hi.iter()).all(|x| x.is_finite() && x.abs() < 1e8)) { return None; }
+    // (16ths of a texel; bilinear reads (u - 8) >> 4 and the next)
+    let span = |lo: f64, hi: f64| ((lo.floor() as i64 - 16 - 8) >> 4, ((hi.ceil() as i64 + 16 - 8) >> 4) + 1);
+    let (u, v) = (span(lo[0], hi[0]), span(lo[1], hi[1]));
+    if [u.0, u.1, v.0, v.1].iter().any(|x| x.unsigned_abs() > 1 << 20) { return None; }
+    let cols = c.wu.range(u.0 as i32, u.1 as i32, c.tw)?;
+    let rows = c.wv.range(v.0 as i32, v.1 as i32, c.th)?;
+    Some(((cols.0 as i32, cols.1 as i32), (rows.0 as i32, rows.1 as i32)))
 }
 
 /// PS2_GS_ROW_LOCAL=0: row-local self-reading sprites drawn alone (before 0414)
@@ -1966,3 +2118,37 @@ fn exact_bounds() -> bool {
     *ON.get_or_init(|| std::env::var("PS2_GS_EXACT_BOUNDS").map_or(true, |v| v != "0"))
 }
 
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    fn set(p: &Pages) -> Vec<usize> { (0..512).filter(|&n| p.0[n >> 6] >> (n & 63) & 1 != 0).collect() }
+
+    /// 0495: a rectangle's pages: 8-bit pages are 128 wide (BW 8 = 4 pages a row), columns
+    /// past the width go on in the next page row, a base inside a page reaches the next
+    #[test]
+    fn rectangle_pages_follow_the_gs_page_grid() {
+        // CT32 (64 x 32 pages), BW 4: columns 48..80 of rows 0..63 = page columns 0-1, rows 0-1
+        assert_eq!(set(&pages_rect(0, 4, 64, 32, 48, 80, 0, 63)), vec![0, 1, 4, 5]);
+        // T8 (128 x 64), BW 8 = 4 pages a row: column 300 is page column 2, row 70 page row 1
+        assert_eq!(set(&pages_rect(32 * 10, 8, 128, 64, 300, 300, 70, 70)), vec![10 + 4 + 2]);
+        // past the width (BW 1, CT32): column 64 is the next page row's first page
+        assert_eq!(set(&pages_rect(0, 1, 64, 32, 64, 64, 0, 0)), vec![1]);
+        // a base 19 blocks into page 460 (bg6's T8 texture at 3993) also reaches page 461
+        assert_eq!(set(&pages_rect(0x3993, 8, 128, 64, 0, 0, 0, 0)), vec![460, 461]);
+    }
+
+    /// 0495: the rows any texel can be on reach past TH with a region clamp, and on by
+    /// whole page rows when columns pass the buffer's width
+    #[test]
+    fn texture_reach_covers_regions_and_wide_columns() {
+        let plain = |size: u32| Wrap::new(0, size, 0, 0);
+        // TH 16, rows clamped to the region 0..56 (Iron Man)
+        assert_eq!(tex_rows_reach(64, 16, 1, PSMCT32, &plain(64), &Wrap::new(2, 16, 0, 56)), (0, 56));
+        // TBW 0 (one 64-wide page), TW 1024, Z16 (64 x 64 pages): columns up to 1023 = 15 page rows on
+        assert_eq!(tex_rows_reach(1024, 16, 0, PSMZ16, &plain(1024), &plain(16)), (0, 15 + 15 * 64));
+        // inside the width: TH - 1
+        assert_eq!(tex_rows_reach(256, 128, 4, PSMCT32, &plain(256), &plain(128)), (0, 127));
+    }
+}

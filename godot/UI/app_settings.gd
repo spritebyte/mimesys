@@ -210,6 +210,11 @@ func _init() -> void:
 			["c1_select", "Select"], ["c1_start", "Start"]] + dpad2 + [
 			["c2_a", "P2 A"], ["c2_b", "P2 B"], ["c2_x", "P2 X"], ["c2_y", "P2 Y"], ["c2_l1", "P2 L"], ["c2_r1", "P2 R"],
 			["c2_select", "P2 Select"], ["c2_start", "P2 Start"]]},
+		"n64": {"name": "Nintendo 64", "actions": dpad + [
+			["c1_a", "A"], ["c1_b", "B"], ["c1_x", "X"], ["c1_y", "Y"], ["c1_l1", "L"], ["c1_r1", "R"],
+			["c1_select", "Select"], ["c1_start", "Start"]] + dpad2 + [
+			["c2_a", "P2 A"], ["c2_b", "P2 B"], ["c2_x", "P2 X"], ["c2_y", "P2 Y"], ["c2_l1", "P2 L"], ["c2_r1", "P2 R"],
+			["c2_select", "P2 Select"], ["c2_start", "P2 Start"]]},
 		"lynx": {"name": "Atari Lynx", "actions": dpad + [
 			["c1_a", "A (outer) [A]"], ["c1_b", "B (inner) [B]"], ["c1_l1", "Option 1 [L]"],
 			["c1_r1", "Option 2 [R]"], ["c1_start", "Pause [Start]"]]},

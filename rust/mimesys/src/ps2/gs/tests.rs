@@ -381,6 +381,7 @@ fn gs_frame_replay() {
     // (the counters come with the recorded state: the frame's own are the difference)
     println!("replayed in {:?} ({} batches, {} waits, {} prims, {} pixels, {} snapshot prims)", t.elapsed(),
         gs.flushes - c0.0, gs.syncs - c0.1, gs.prims - c0.2, gs.pixels - c0.3, gs.snaps - c0.4);
+    println!("snapshot pages copied so far: {}", super::draw::SNAP_PAGES.load(std::sync::atomic::Ordering::Relaxed));
     {
         use std::sync::atomic::Ordering::Relaxed;
         let d = &super::draw::DSTAT;
@@ -812,6 +813,79 @@ fn the_gs_thread_draws_what_the_emulation_thread_draws() {
     let (b, fb) = run(true);
     assert_eq!(fa, fb);
     assert!(a == b, "same VRAM");
+}
+
+/// 0494: a mid-size sprite blurring its own frame buffer in place (UV = XY at texel
+/// corners, bilinear: each pixel blends its left / upper neighbours) reads a snapshot of
+/// the buffer taken before it, as the same sprite reading an untouched copy and drawing
+/// elsewhere does (GoW's / DQ8's post passes; drawn in order, alone on one thread, it
+/// smeared its own output)
+#[test]
+fn a_mid_size_sprite_blurring_its_own_buffer_reads_a_snapshot() {
+    let pattern = |x: u32, y: u32| (x * 37 + y * 91) & 0xFF | ((x ^ y) * 13 & 0xFF) << 8 | ((x + 3 * y) * 7 & 0xFF) << 16 | 0x80 << 24;
+    // the pattern on pages 0-1 (64x64 CT32); the sprite reads them and draws from page `fbp`
+    let draw = |fbp: u64| {
+        let mut gs = Gs::new();
+        for y in 0..64 { for x in 0..64 { mem::write(&mut gs.vram, PSMCT32, x, y, 0, 1, pattern(x, y)); } }
+        let snaps = gs.snaps;
+        gs.feed(gif_tag(12, true, None, 0, &[0xE]));
+        gs.feed(ad(FRAME_1, fbp | 1 << 16));
+        gs.feed(ad(ZBUF_1, 10 | 1 << 32));                                     // page 10, masked
+        gs.feed(ad(SCISSOR_1, 63 << 16 | 63 << 48));
+        gs.feed(ad(TEST_1, 0));
+        gs.feed(ad(TEX0_1, 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35)); // TBP 0, TBW 1, CT32, 64x64, RGBA, DECAL
+        gs.feed(ad(TEX1_1, 1 << 5 | 1 << 6));                                  // bilinear
+        gs.feed(ad(PRIM, 6 | 1 << 4 | 1 << 8));                                // sprite, textured, UV
+        gs.feed(ad(UV, 0));
+        gs.feed(ad(XYZ2, 0));
+        gs.feed(ad(UV, 64 * 16 | (64 * 16) << 16));
+        gs.feed(ad(XYZ2, 64 * 16 | (64 * 16) << 16));
+        gs.feed(ad(TEST_1, 0));
+        gs.flush();
+        let out: Vec<u32> = (0..64 * 64).map(|i| mem::read(&gs.vram, PSMCT32, i % 64, i / 64, fbp as u32 * 32, 1)).collect();
+        (out, gs.snaps - snaps)
+    };
+    let (copy, s0) = draw(2);
+    let (in_place, s1) = draw(0);
+    assert_eq!(s0, 0, "reading another page: no snapshot needed");
+    assert_eq!(s1, 1, "reading its own page: one snapshot");
+    assert!(copy.iter().enumerate().any(|(i, &v)| v != pattern(i as u32 % 64, i as u32 / 64)), "the blur changes the picture");
+    assert!(copy == in_place, "in place = from an untouched copy");
+}
+
+/// 0495: a snapshot copies only the pages a sprite's texels are on, and still gives what
+/// reading an untouched copy gives: a 48 x 48 square of a 256-wide buffer across a page
+/// boundary (its texels well inside the texture, so the copy is the narrow one), blurring in
+/// place (bilinear, left / upper neighbours). The snapshot buffer is first filled with
+/// another picture, so a page the copy missed would show
+#[test]
+fn a_narrow_snapshot_reads_every_texel_it_needs() {
+    let pattern = |x: u32, y: u32, k: u32| (x * 37 + y * 91 + k) & 0xFF | ((x ^ y) * 13 & 0xFF) << 8 | ((x + 3 * y + k) * 7 & 0xFF) << 16 | 0x80 << 24;
+    // the pattern on a 256 x 64 CT32 buffer (BW 4: pages 0-7); the square x 40..88, y 8..56
+    // reads it (away from row 0: bilinear's row above would wrap to row 63)
+    // and draws from page `fbp` (same width)
+    let draw = |fbp: u64, k: u32| {
+        let mut gs = Gs::new();
+        for y in 0..64 { for x in 0..256 { mem::write(&mut gs.vram, PSMCT32, x, y, 0, 4, pattern(x, y, k)); } }
+        gs.feed(gif_tag(11, true, None, 0, &[0xE]));
+        gs.feed(ad(FRAME_1, fbp | 4 << 16));
+        gs.feed(ad(ZBUF_1, 20 | 1 << 32));
+        gs.feed(ad(SCISSOR_1, 255 << 16 | 63 << 48));
+        gs.feed(ad(TEST_1, 0));
+        gs.feed(ad(TEX0_1, 4 << 14 | 8 << 26 | 6 << 30 | 1 << 34 | 1 << 35)); // TBP 0, TBW 4, CT32, 256x64
+        gs.feed(ad(TEX1_1, 1 << 5 | 1 << 6));
+        gs.feed(ad(PRIM, 6 | 1 << 4 | 1 << 8));
+        gs.feed(ad(UV, 40 * 16 | (8 * 16) << 16));
+        gs.feed(ad(XYZ2, 40 * 16 | (8 * 16) << 16));
+        gs.feed(ad(UV, 88 * 16 | (56 * 16) << 16));
+        gs.feed(ad(XYZ2, 88 * 16 | (56 * 16) << 16));
+        gs.flush();
+        (0..48 * 48).map(|i| mem::read(&gs.vram, PSMCT32, 40 + i % 48, 8 + i / 48, fbp as u32 * 32, 4)).collect::<Vec<u32>>()
+    };
+    draw(0, 99);
+    let in_place = draw(0, 0);
+    let copy = draw(8, 0);
+    assert!(copy == in_place, "in place (narrow snapshot) = from an untouched copy");
 }
 
 /// 0489: circuit 1 shown alone with PMODE MMOD = 1 blends over BGCOLOR by ALP (Jak hides

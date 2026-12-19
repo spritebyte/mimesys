@@ -456,15 +456,16 @@ unsafe extern "C" fn h_vu0_ready<B: EeBus>(c: *mut Ctx) -> usize {
 #[derive(Clone, Copy, Debug)]
 pub struct Vu0Layout { pub vf: usize, pub acc: usize, pub q: usize, pub i: usize, pub mac: usize, pub status: usize }
 
-/// Cranelift settings for EE blocks: PS2_EE_JIT_OPT (none / speed), PS2_EE_JIT_RA
-/// (backtracking / single_pass). Default none + backtracking (0469): real Jak blocks
-/// compile in 0.63 ms instead of 0.93 (speed) for ~5% more JIT code instructions; in-game
-/// code streaming made compiling ~24% of Jak's emulation thread. (single_pass compiles
-/// faster still but its code is ~50% longer.)
+/// Cranelift settings for EE blocks: PS2_EE_JIT_OPT (speed / none), PS2_EE_JIT_RA
+/// (backtracking / single_pass). Default speed + backtracking (0493): blocks compile on
+/// the `ee-jit` thread since 0471, so the slower compile (real Jak blocks 0.93 ms vs 0.63
+/// with none) no longer stalls the emulation thread; Greg's Jak A/B: EE ~0.4 ms a frame
+/// less. (0469-0492 default was none. single_pass compiles faster still but its code is
+/// ~50% longer.)
 fn jit_flags() -> (&'static str, &'static str) {
     static F: std::sync::OnceLock<(&'static str, &'static str)> = std::sync::OnceLock::new();
     *F.get_or_init(|| {
-        let opt = match std::env::var("PS2_EE_JIT_OPT").as_deref() { Ok("speed") => "speed", _ => "none" };
+        let opt = match std::env::var("PS2_EE_JIT_OPT").as_deref() { Ok("none") => "none", _ => "speed" };
         let ra = match std::env::var("PS2_EE_JIT_RA").as_deref() { Ok("single_pass") => "single_pass", _ => "backtracking" };
         (opt, ra)
     })

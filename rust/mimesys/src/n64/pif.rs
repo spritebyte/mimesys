@@ -126,6 +126,7 @@ pub struct Pif {
     pub ports: [ControllerPort; 4],
     #[serde(skip)]
     pub si_dma_count: u32,
+    pub joybus_ready: bool,
 }
 
 impl Default for Pif {
@@ -146,6 +147,7 @@ impl Pif {
                 ControllerPort::new(false, PakType::None),
             ],
             si_dma_count: 0,
+            joybus_ready: false,
         }
     }
 
@@ -159,6 +161,7 @@ impl Pif {
             p.stick_y = 0;
             p.rumble = false;
         }
+        self.joybus_ready = false;
     }
 
     pub fn init_boot_ram(&mut self, cic: CicChip) {
@@ -189,8 +192,11 @@ impl Pif {
         match off & 0x1F {
             0x00 => self.si_dram_addr = val & 0x00FF_FFF8,
             0x04 => {
+                if self.joybus_ready {
+                    self.exec_joybus(save);
+                }
                 // SI_PIF_ADDR_RD64B: PIF RAM -> RDRAM (64 bytes)
-                self.process_commands(save);
+                //self.process_commands(save);
                 let base = (self.si_dram_addr as usize) & (rdram.len() - 1);
                 let end = (base + 64).min(rdram.len());
                 let n = end - base;
@@ -220,6 +226,7 @@ impl Pif {
         if (ctrl & 0x02) != 0 {
             self.run_cic6105_challenge();
             self.ram[63] &= !0x02;
+            self.joybus_ready = false;
             return;
         }
         if (ctrl & 0x08) != 0 {
@@ -228,11 +235,14 @@ impl Pif {
         if (ctrl & 0x20) != 0 {
             self.ram[63] = (self.ram[63] & !0x20) | 0x80;
         }
-        if (ctrl & 0x01) == 0 {
-            return;
+        if (ctrl & 0x01) != 0 {
+            self.ram[63] &= !0x01;
+            self.joybus_ready = true;
+            self.exec_joybus(save);
         }
-        self.ram[63] &= !0x01;
+    }
 
+    fn exec_joybus(&mut self, save: &mut N64Save) {
         let mut i = 0usize;
         let mut ch = 0usize;
         while i < 63 {
@@ -250,6 +260,8 @@ impl Pif {
             if rx == 0xFE {
                 break;
             }
+            // Clear stale error flags from previous RD64B polls
+            self.ram[i + 1] = rx & 0x3F;
             let tx_len = (tx & 0x3F) as usize;
             let rx_len = (rx & 0x3F) as usize;
             let cmd_start = i + 2;
