@@ -340,6 +340,34 @@ fn sio2_dualshock2_digital_then_pressure() {
     assert_eq!(r[9], 0);
 }
 
+/// Writers of IOP RAM count their writes on its page (`IopDma::pages`) so the IOP JIT
+/// sees code changes: IOP stores of each size through the bus, EE stores through
+/// 1C00_0000, CDVD DMA (SIF1 / SIO2 / SPU2 DMA count in `IopDma` the same way)
+#[test]
+fn iop_ram_writers_count_their_pages() {
+    use crate::common::cpu::r3000::R3000Bus;
+    use crate::common::cpu::r5900::EeBus;
+    let mut h = Hw::new(vec![0; hw::BIOS_SIZE]);
+    let n = |h: &Hw, pa: u32| h.iop_dma.pages.count(pa);
+    let mut v = hw::IopView(&mut h);
+    v.write8(0x1_0005, 1);
+    v.write16(0x1_0106, 2);
+    v.write32(0x1_0208, 3);
+    // (a mirror of IOP RAM counts on the same page)
+    v.write32(0x41_0308, 4);
+    assert_eq!([n(&h, 0x1_0000), n(&h, 0x1_0100), n(&h, 0x1_0200), n(&h, 0x1_0300)], [1, 1, 1, 1]);
+    assert_eq!(h.iop_ram[0x1_0308], 4);
+    let mut e = hw::EeView(&mut h);
+    e.write32(0x1C01_0410, 5);
+    assert_eq!(n(&h, 0x1_0400), 1, "EE store through 1C00_0000");
+    assert_eq!(h.iop_ram[0x1_0410], 5);
+    let ram = &mut h.iop_ram;
+    h.iop_dma.ch[3].madr = 0x1_0500;
+    h.iop_dma.cdvd_put(ram, &[7; 0x200], false);
+    assert_eq!([n(&h, 0x1_0500), n(&h, 0x1_0600)], [0x100, 0x100], "CDVD DMA");
+    assert_eq!(n(&h, 0x1_0700), 0);
+}
+
 /// libsd polls each core's STATX for bit 7 after an SPU2 DMA; ours finishes at once
 #[test]
 fn spu2_statx_reports_dma_ready() {
@@ -2645,6 +2673,7 @@ fn vif1_bulk_dma_keeps_the_order() {
 #[ignore]
 fn tick_bench() {
     use super::hw::VifEvent;
+    super::cstat::init();
     let path = std::env::var("PS2_VIF_FRAME").expect("PS2_VIF_FRAME");
     let file = std::fs::read(path).unwrap();
     assert_eq!(&file[..4], b"VIF1");
@@ -2712,6 +2741,11 @@ fn tick_bench() {
     }
     let cpu_ms = cpu() - c0;
     s.hw.vu1_sync_all(super::mtvu::W_OTHER);
+    // PS2_COPY_STATS=1: bytes copied in the whole run (the recording is 2 frames)
+    let c = super::cstat::report(1.0);
+    if !c.is_empty() { println!("tick_bench (whole run) {c}"); }
+    // TICK_VRAM_OUT=file: VRAM at the end (drawn on the GS thread: to compare hand-off changes)
+    if let Ok(p) = std::env::var("TICK_VRAM_OUT") { s.hw.gs.flush(); std::fs::write(p, &s.hw.gs.vram).unwrap(); }
     let tk = hclock::ns_per_tick();
     let qws = qws * reps as usize;
     println!("{qws} qw in {ticks} ticks: {:.1} ms in tick ({:.0} ns a tick, {:.1} ns a qw), this thread's CPU {:.1} ms ({:.1} ns a qw), {:.1} ms in all; VU1 {} cycles, {} programs",

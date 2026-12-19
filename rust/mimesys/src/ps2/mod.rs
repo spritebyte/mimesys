@@ -28,6 +28,7 @@ pub mod vu;
 pub mod deint;
 pub mod cheats;
 pub mod pool;
+pub mod cstat;
 mod vu_simd;
 mod vu_jit;
 #[cfg(test)]
@@ -48,7 +49,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0487";
+const PATCH: &str = "0492";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -253,6 +254,7 @@ fn idle_loop(read: impl Fn(u32) -> Option<u32>, pc: u32) -> bool {
 
 impl Ps2System {
     pub fn from_rom(rom: &[u8], filename: &str, bios: &[u8]) -> Result<Self, String> {
+        cstat::init();
         let name = filename.rsplit(['/', '\\']).next().unwrap_or(filename);
         // a BIOS opened directly wins over the BIOS folder's (so either can be picked)
         let bios = if is_bios(rom, name) {
@@ -445,6 +447,8 @@ impl Ps2System {
                     // SAFETY: the IOP RAM stays where it is while the bus (which also reaches
                     // it) is borrowed here; the JIT reads and writes it as the bus would
                     let ram = unsafe { std::slice::from_raw_parts_mut(ram, len) };
+                    // (IOP RAM's page write counters: the bus stores and DMA count there too)
+                    self.iop_jit.set_pages(Some(self.hw.iop_dma.pages.view()));
                     let mut bus = IopView(&mut self.hw);
                     let n = self.iop_jit.run(&mut self.iop, &mut bus, ram, (self.iop_owed / 8) as u32);
                     self.iop_owed -= 8 * n as i64;
@@ -714,8 +718,8 @@ impl Ps2System {
                 let state = if !self.iop_jit_on { "off (PS2_IOP_JIT=0, PS2_NOJIT or PS2_IOP_WATCH)" }
                     else if !self.iop_pcs.is_empty() || self.iop_prof.is_some() || self.iop_win.is_some() || iop_dma::iop_wr_on() {
                         "off while IOP debugging is on (PS2_IOP_PCS / PS2_IOP_PROFILE / window / PS2_DMA_WATCH)" } else { "on" };
-                crate::dlog!("PS2:   IOP JIT: {} | {:.0} blocks run and {:.0} instructions stepped a frame; {} translated, {} again (code changed)",
-                    state, r as f64 / frames, st as f64 / frames, j.translated, j.stale);
+                crate::dlog!("PS2:   IOP JIT: {} | {:.0} blocks run and {:.0} instructions stepped a frame; code compared with RAM {:.0} times a frame (pages written: PS2_IOP_JIT_PAGES=0 every run); {} translated, {} again (code changed)",
+                    state, r as f64 / frames, st as f64 / frames, j.compared as f64 / frames, j.translated, j.stale);
                 self.iop_jit_last = (j.runs, j.stepped);
                 if st > 0 {
                     let w = j.why.map(|x| x as f64 / frames);
@@ -726,9 +730,12 @@ impl Ps2System {
                 }
                 let j = &mut self.iop_jit;
                 j.why = [0; 4];
+                j.compared = 0;
                 j.ops.fill(0);
             }
             self.ipu_ns_last = ipu;
+            let c = cstat::report(frames);
+            if !c.is_empty() { crate::dlog!("PS2:   {c}"); }
         }
         if tick_profile() {
             if let Some((_, f0, ..)) = self.last_report {

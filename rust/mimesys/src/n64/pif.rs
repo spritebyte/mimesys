@@ -95,6 +95,7 @@ pub struct ControllerPort {
     pub rumble: bool,
     #[serde(with = "serde_bytes")]
     pub mempak: Vec<u8>,
+    pub mempak_dirty: bool,
 }
 
 impl ControllerPort {
@@ -107,6 +108,7 @@ impl ControllerPort {
             pak,
             rumble: false,
             mempak: if connected { vec![0; MEMPAK_SIZE] } else { Vec::new() },
+            mempak_dirty: false,
         }
     }
 
@@ -340,6 +342,7 @@ impl Pif {
                         }
                         if addr + 32 <= pak.len() {
                             pak[addr..addr + 32].copy_from_slice(&buf);
+                            self.ports[port_idx].mempak_dirty = true;
                         }
                     }
                     PakType::RumblePak => {

@@ -540,6 +540,7 @@ impl Dmac {
                     if k > 0 {
                         let out = if n == VIF1 { &mut self.vif1_out } else { &mut self.vif0_out };
                         extend_words(out, &ram[o..o + 16 * k]);
+                        super::cstat::note(super::cstat::DMA_VIF, 16 * k);
                         if room != u32::MAX { if n == VIF1 { self.vif1_room -= k as u32 } else { self.vif0_room -= k as u32 } }
                         if n == VIF1 && self.vif1_credit != u32::MAX { self.vif1_credit -= k as u32; }
                         let c = &mut self.ch[n];
@@ -562,6 +563,7 @@ impl Dmac {
                     if k == 0 { break; }
                     let s0 = c.sadr as usize;
                     spr[s0..s0 + 16 * k].copy_from_slice(&ram[o..o + 16 * k]);
+                    super::cstat::note(super::cstat::SPR_TO, 16 * k);
                     c.sadr = (c.sadr + 16 * k as u32) & 0x3FF0;
                     c.madr = c.madr.wrapping_add(16 * k as u32);
                     c.qwc -= k as u32;
@@ -827,6 +829,7 @@ impl Dmac {
                     if k == 0 { break; }
                     let s0 = c.sadr as usize;
                     ram[o..o + 16 * k].copy_from_slice(&spr[s0..s0 + 16 * k]);
+                    super::cstat::note(super::cstat::SPR_FROM, 16 * k);
                     let mut p = o & !0xFFF;
                     while p < o + 16 * k { crate::common::cpu::r5900::jit::note_write(p as u32); p += 0x1000; }
                     c.sadr = (c.sadr + 16 * k as u32) & 0x3FF0;

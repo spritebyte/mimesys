@@ -51,6 +51,7 @@ impl VifCtx<'_> {
     /// Queued: micro code words from byte address `addr`
     fn code_push(&mut self, addr: u32, w: &[u32]) {
         let Some(q) = self.q.as_deref_mut() else { return };
+        super::cstat::note(super::cstat::MPG, 4 * w.len());
         if let Some(Cmd::Code { addr: a, words }) = q.last_mut() {
             if *a + 4 * words.len() as u32 == addr { words.extend_from_slice(w); return; }
         }
@@ -284,6 +285,7 @@ impl Vif {
                 // (room for the whole UNPACK at once, and `fast`'s two padding words)
                 self.buf.reserve(self.left as usize + 2);
                 self.buf.extend_from_slice(w);
+                super::cstat::note(super::cstat::UNPACK, 4 * n);
                 self.left -= n as u32;
                 if self.left == 0 { self.unpack(cx); }
             }

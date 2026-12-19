@@ -788,7 +788,7 @@ impl EeView<'_> {
                     h.gs_write(base, new);
                 }
             }
-            0x1C00_0000..=0x1C1F_FFFF => wr32m(&mut h.iop_ram, (pa & 0x1F_FFFF) as usize, v, mask),
+            0x1C00_0000..=0x1C1F_FFFF => { h.iop_dma.pages.touch(pa & 0x1F_FFFF); wr32m(&mut h.iop_ram, (pa & 0x1F_FFFF) as usize, v, mask) }
             0x1A00_0000..=0x1A00_FFFF => {}
             _ => h.note("EE bus", pa, Some(v)),
         }
@@ -1181,6 +1181,7 @@ impl Hw {
             gs.set_path(path);
             // (`feed_slice` stops right after a write the EE sees: CSR may have changed)
             let mut at = 0;
+            super::cstat::note(super::cstat::VU1_OUT, 16 * q.len());
             while at < q.len() {
                 at += gs.feed_slice(&q[at..]);
                 any = true;
@@ -1294,6 +1295,7 @@ impl IopView<'_> {
             0x0000_0000..=0x007F_FFFF => {
                 if iop_watch_hit(pa) { iop_watch_note(pa, v & mask); }
                 if super::iop_dma::iop_wr_on() { super::iop_dma::iop_wr_note(pa & 0x1F_FFFF, 4, 2, crate::common::cpu::r3000::IOP_PC.load(std::sync::atomic::Ordering::Relaxed)); }
+                h.iop_dma.pages.touch(pa);
                 wr32m(&mut h.iop_ram, pa as usize & (IOP_RAM_SIZE - 1), v, mask)
             }
             0x1D00_0000..=0x1D00_00FF => h.sif_iop_write(pa, v),
@@ -1349,6 +1351,7 @@ impl R3000Bus for IopView<'_> {
         if pa < 0x80_0000 {
             if iop_watch_hit(pa) { iop_watch_note(pa, v as u32); }
             if super::iop_dma::iop_wr_on() { super::iop_dma::iop_wr_note(pa & 0x1F_FFFF, 1, 2, crate::common::cpu::r3000::IOP_PC.load(std::sync::atomic::Ordering::Relaxed)); }
+            self.0.iop_dma.pages.touch(pa);
             self.0.iop_ram[pa as usize & (IOP_RAM_SIZE - 1)] = v; return;
         }
         let sh = 8 * (pa & 3);
@@ -1358,6 +1361,7 @@ impl R3000Bus for IopView<'_> {
         if pa < 0x80_0000 {
             if iop_watch_hit(pa) { iop_watch_note(pa, v as u32); }
             if super::iop_dma::iop_wr_on() { super::iop_dma::iop_wr_note(pa & 0x1F_FFFF, 2, 2, crate::common::cpu::r3000::IOP_PC.load(std::sync::atomic::Ordering::Relaxed)); }
+            self.0.iop_dma.pages.touch(pa);
             let o = pa as usize & (IOP_RAM_SIZE - 1); self.0.iop_ram[o..o + 2].copy_from_slice(&v.to_le_bytes()); return;
         }
         let sh = 8 * (pa & 2);

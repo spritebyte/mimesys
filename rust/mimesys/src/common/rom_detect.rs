@@ -29,7 +29,7 @@ pub struct Guess {
 
 const GB_LOGO: [u8; 16] = [0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D];
 
-pub const SYSTEMS: [&str; 19] = ["nes", "gb", "gbc", "gba", "nds", "sms", "gg", "md", "coleco", "pce", "a2600", "a7800", "a5200", "lynx", "snes", "mcd", "32x", "dc", "3do",];
+pub const SYSTEMS: [&str; 20] = ["nes", "gb", "gbc", "gba", "nds", "sms", "gg", "md", "coleco", "pce", "a2600", "a7800", "a5200", "lynx", "snes", "mcd", "32x", "dc", "3do", "n64",];
 
 fn count(data: &[u8], pattern: &[u8]) -> usize {
     data.windows(pattern.len()).filter(|w| *w == pattern).count()
@@ -127,6 +127,9 @@ pub fn detect(data: &[u8], path: &str) -> Vec<Guess> {
     }
     if data.starts_with(b"NES\x1A") {
         return vec![Guess { system: "nes", score: 100, why: "iNES header".into() }];
+    }
+    if crate::n64::is_n64_rom(data) {
+        return vec![Guess { system: "n64", score: 100, why: "Nintendo 64 ROM header".into() }];
     }
     if data.len() > 128 && &data[1..10] == b"ATARI7800" {
         return vec![Guess { system: "a7800", score: 100, why: "A78 header".into() }];

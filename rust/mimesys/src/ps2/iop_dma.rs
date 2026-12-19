@@ -84,6 +84,10 @@ pub struct IopDma {
     /// auto-DMA words still to send (channels 4 / 7)
     #[serde(default)]
     pub adma_left: [u32; 2],
+    /// IOP RAM writes counted per page for the IOP JIT's code checks: every writer of IOP
+    /// RAM calls `touch` (DMA here, bus stores in hw.rs)
+    #[serde(skip)]
+    pub pages: crate::common::cpu::r3000::jit::PageGens,
 }
 
 /// IOP cycles per word of auto-DMA audio (36 864 000 / 48 000)
@@ -92,7 +96,7 @@ const ADMA_CYCLES_PER_WORD: i64 = 768;
 impl Default for IopDma {
     fn default() -> Self {
         Self { ch: Default::default(), dpcr: 0x0777_7777, dpcr2: 0, dicr: 0, dicr2: 0, dmacen: 0, dmacinten: 0,
-            irq_was: false, done: [0; 13], spu_timer: [0; 2], sif1_timer: 0, adma_left: [0; 2] }
+            irq_was: false, done: [0; 13], spu_timer: [0; 2], sif1_timer: 0, adma_left: [0; 2], pages: Default::default() }
     }
 }
 
@@ -224,6 +228,7 @@ impl IopDma {
                             for (i, w) in data.iter().enumerate() {
                                 let a = ((c.madr as usize + 2 * i) & 0x1F_FFFE) as usize;
                                 ram[a..a + 2].copy_from_slice(&w.to_le_bytes());
+                                self.pages.touch(a as u32);
                             }
                         }
                         c.madr = (c.madr + 4 * words as u32) & 0xFF_FFFF;
@@ -312,6 +317,7 @@ impl IopDma {
         iop_wr_note(c.madr & 0x1F_FFFF, data.len() as u32, 1, CDVD_LBA.load(std::sync::atomic::Ordering::Relaxed));
         for &b in data {
             ram[(c.madr & 0x1F_FFFF) as usize] = b;
+            self.pages.touch(c.madr & 0x1F_FFFF);
             c.madr = (c.madr + 1) & 0xFF_FFFF;
         }
         let bs = (c.bcr & 0xFFFF).max(1) * 4;
@@ -346,6 +352,7 @@ impl IopDma {
         let c = &mut self.ch[SIO2_OUT];
         for _ in 0..words * 4 {
             ram[(c.madr & 0x1F_FFFF) as usize] = sio2.fifo_out.pop_front().unwrap_or(0xFF);
+            self.pages.touch(c.madr & 0x1F_FFFF);
             c.madr = (c.madr + 1) & 0xFF_FFFF;
         }
         self.finish(SIO2_OUT);
@@ -395,6 +402,7 @@ impl IopDma {
                 let Some(v) = sif.fifo1.pop_front() else { return };
                 let o = (c.madr & 0x1F_FFFC) as usize;
                 ram[o..o + 4].copy_from_slice(&v.to_le_bytes());
+                self.pages.touch(o as u32);
                 iop_wr_note(o as u32, 4, 3, 0);
                 c.madr = (c.madr + 4) & 0xFF_FFFF;
                 c.words -= 1;

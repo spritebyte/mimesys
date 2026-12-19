@@ -50,7 +50,6 @@ layout_mode = 2
 expand_mode = 1
 
 [node name="FrameControl" parent="MainVerticalStack" unique_id=1514795349 instance=ExtResource("2_emhnf")]
-visible = false
 layout_mode = 2
 
 [node name="RomDialog" type="FileDialog" parent="." unique_id=828783176]
@@ -60,7 +59,7 @@ size = Vector2i(896, 360)
 dialog_hide_on_ok = true
 file_mode = 0
 access = 2
-filters = PackedStringArray("*.col, *.rom", "*.nes", "*.fds", "*.gb,*gbc", "*.md, *.gen, *.smd, *.bin", "*.cue, *.iso", "*.32x", "*.nds", "*.a52", "*.lnx, *.lyx, *.o", "*.sfc, *.smc", "*.zip", "*.chd")
+filters = PackedStringArray("*.col, *.rom", "*.nes", "*.fds", "*.gb,*gbc", "*.md, *.gen, *.smd, *.bin", "*.cue, *.iso", "*.32x", "*.nds", "*.a52", "*.lnx, *.lyx, *.o", "*.sfc, *.smc", "*.zip", "*.chd", "*.z64,*.n64,*.v64")
 use_native_dialog = true
 hidden_files_toggle_enabled = false
 

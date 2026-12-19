@@ -5,6 +5,9 @@ pub mod pi;
 pub mod pif;
 pub mod vi;
 pub mod save;
+pub mod rsp;
+pub mod rdp;
+pub mod ai;
 
 pub use n64_system::N64System;
 

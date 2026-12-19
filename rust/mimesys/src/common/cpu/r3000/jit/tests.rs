@@ -5,10 +5,12 @@ use super::*;
 struct Bus {
     ram: Vec<u8>,
     io: Vec<(u32, u32, u32)>,
+    /// RAM writes counted per page (as the PS2's bus does for `IopJit::set_pages`)
+    pg: PageGens,
 }
 
 impl Bus {
-    fn new() -> Self { Self { ram: vec![0; 0x20_0000], io: Vec::new() } }
+    fn new() -> Self { Self { ram: vec![0; 0x20_0000], io: Vec::new(), pg: PageGens::default() } }
     fn o(pa: u32) -> usize { (pa & 0x1F_FFFF) as usize }
 }
 
@@ -18,9 +20,9 @@ impl R3000Bus for Bus {
         if pa < 0x80_0000 { let o = Self::o(pa); u16::from_le_bytes([self.ram[o], self.ram[o + 1]]) } else { (pa ^ pa >> 12) as u16 }
     }
     fn read32(&mut self, pa: u32) -> u32 { if pa < 0x80_0000 { let o = Self::o(pa); u32::from_le_bytes(self.ram[o..o + 4].try_into().unwrap()) } else { pa.rotate_left(7) ^ 0x5A5A } }
-    fn write8(&mut self, pa: u32, v: u8) { if pa < 0x80_0000 { self.ram[Self::o(pa)] = v } else { self.io.push((pa, v as u32, 1)) } }
-    fn write16(&mut self, pa: u32, v: u16) { if pa < 0x80_0000 { let o = Self::o(pa); self.ram[o..o + 2].copy_from_slice(&v.to_le_bytes()) } else { self.io.push((pa, v as u32, 2)) } }
-    fn write32(&mut self, pa: u32, v: u32) { if pa < 0x80_0000 { let o = Self::o(pa); self.ram[o..o + 4].copy_from_slice(&v.to_le_bytes()) } else { self.io.push((pa, v, 4)) } }
+    fn write8(&mut self, pa: u32, v: u8) { if pa < 0x80_0000 { self.pg.touch(pa); self.ram[Self::o(pa)] = v } else { self.io.push((pa, v as u32, 1)) } }
+    fn write16(&mut self, pa: u32, v: u16) { if pa < 0x80_0000 { self.pg.touch(pa); let o = Self::o(pa); self.ram[o..o + 2].copy_from_slice(&v.to_le_bytes()) } else { self.io.push((pa, v as u32, 2)) } }
+    fn write32(&mut self, pa: u32, v: u32) { if pa < 0x80_0000 { self.pg.touch(pa); let o = Self::o(pa); self.ram[o..o + 4].copy_from_slice(&v.to_le_bytes()) } else { self.io.push((pa, v, 4)) } }
 }
 
 struct Rng(u64);
@@ -102,7 +104,7 @@ fn jit_matches_the_interpreter() {
         // the exception handler: stays at 80 (`J 80`)
         a_bus.write32(0x80, 0x0800_0020);
         for k in 0..0x400 { a_bus.ram[0x8000 + k] = g.next() as u8; }
-        let mut b_bus = Bus { ram: a_bus.ram.clone(), io: Vec::new() };
+        let mut b_bus = Bus { ram: a_bus.ram.clone(), io: Vec::new(), pg: PageGens::default() };
         let mut a = R3000::new();
         a.cop0[SR] = 0;
         a.jump(0x8000_0000 | BASE);
@@ -117,6 +119,8 @@ fn jit_matches_the_interpreter() {
         let mut b = a.clone();
         let mut j = IopJit::new();
         j.hot = 1 + g.below(3);
+        // (page write counters for three programs in four: the bus counts its writes)
+        if seed % 4 != 0 { j.set_pages(Some(b_bus.pg.view())); }
         // (every third program translated on the background thread)
         if seed % 3 == 0 { j.use_background(); }
         // (every other program lets blocks run past a run's end: then the interpreter runs
@@ -192,7 +196,7 @@ fn blocks_start_with_a_load_in_flight() {
         c.cop0[SR] = 0;
         c.jump(0x8000_0000 | BASE);
         let mut i = c.clone();
-        let mut ibus = Bus { ram: bus.ram.clone(), io: Vec::new() };
+        let mut ibus = Bus { ram: bus.ram.clone(), io: Vec::new(), pg: PageGens::default() };
         let mut j = IopJit::new();
         j.hot = 1;
         let ram = unsafe { std::slice::from_raw_parts_mut(bus.ram.as_mut_ptr(), bus.ram.len()) };
@@ -223,7 +227,7 @@ fn short_runs_end_at_block_ends() {
         c.cop0[SR] = 0;
         c.jump(0x8000_0000 | BASE);
         let mut i = c.clone();
-        let mut ibus = Bus { ram: bus.ram.clone(), io: Vec::new() };
+        let mut ibus = Bus { ram: bus.ram.clone(), io: Vec::new(), pg: PageGens::default() };
         let mut j = IopJit::new();
         j.hot = 1;
         let mut total = 0;
@@ -256,7 +260,7 @@ fn mirrors_get_their_own_blocks() {
         c.cop0[SR] = 0;
         c.jump(start);
         let mut i = c.clone();
-        let mut ibus = Bus { ram: bus.ram.clone(), io: Vec::new() };
+        let mut ibus = Bus { ram: bus.ram.clone(), io: Vec::new(), pg: PageGens::default() };
         let mut j = IopJit::new();
         j.hot = 1;
         for _ in 0..3 {
@@ -275,7 +279,7 @@ fn mirrors_get_their_own_blocks() {
     for start in [BASE, 0x8000_0000 | BASE, BASE, 0x8000_0000 | BASE] {
         c.jump(start);
         let mut i = c.clone();
-        let mut ibus = Bus { ram: bus.ram.clone(), io: Vec::new() };
+        let mut ibus = Bus { ram: bus.ram.clone(), io: Vec::new(), pg: PageGens::default() };
         let ram = unsafe { std::slice::from_raw_parts_mut(bus.ram.as_mut_ptr(), bus.ram.len()) };
         let n = j.run(&mut c, &mut bus, ram, 9);
         let mut m = 0;
@@ -335,6 +339,8 @@ fn bench_iop_jit_many_blocks() {
     c.cop0[SR] = 0;
     c.jump(0x8000_0000 | at(0));
     let mut j = IopJit::new();
+    // (IOP_BENCH_PAGES=1: with page write counters, as the PS2 runs it)
+    if std::env::var("IOP_BENCH_PAGES").is_ok_and(|v| v == "1") { j.set_pages(Some(bus.pg.view())); }
     // warm: translate everything
     for _ in 0..(n * 6 * 5 / 32 + 1000) {
         let ram = unsafe { std::slice::from_raw_parts_mut(bus.ram.as_mut_ptr(), bus.ram.len()) };
@@ -351,4 +357,69 @@ fn bench_iop_jit_many_blocks() {
     let runs = j.runs - r0;
     println!("bench_iop_jit_many_blocks: {cyc} cycles, {runs} blocks ({} stepped) in {el:?} = {:.1} ns a block, {} translated",
         j.stepped - s0, el.as_nanos() as f64 / runs.max(1) as f64, j.translated);
+}
+
+/// With page write counters (`set_pages`) a block compares its code with RAM only after
+/// its page was written, and still sees every change: a translated store (SW) or an
+/// interpreted one through the bus (SWR) rewriting another block, and RAM changed behind
+/// the counters' back with a new table (a loaded state). Same results with the counters
+/// off (`PS2_IOP_JIT_PAGES=0`)
+#[test]
+fn page_counts_catch_code_changes() {
+    OVERRUN_TEST.with(|c| c.set(Some(false)));
+    const A: u32 = BASE + 0x200;
+    for pages in [true, false] {
+        PAGES_TEST.with(|c| c.set(Some(pages)));
+        // B (1000): ADDIU r2, r2, 1; J A; NOP. A (1200): SW / SWR r3, 0(r8) (B's first
+        // word becomes ADDIU r2, r2, 100); J B; NOP. B runs once as it was, then rewritten.
+        for store in [0xAD03_0000u32, 0xB903_0000] {
+            let mut bus = Bus::new();
+            for (a, w) in [(BASE, 0x2442_0001), (BASE + 4, 0x0800_0000 | A >> 2), (BASE + 8, 0),
+                           (A, store), (A + 4, 0x0800_0000 | BASE >> 2), (A + 8, 0)] { bus.write32(a, w); }
+            let mut c = R3000::new();
+            c.cop0[SR] = 0;
+            c.regs[8] = 0x8000_0000 | BASE;
+            c.regs[3] = 0x2442_0100;
+            c.jump(0x8000_0000 | BASE);
+            let mut j = IopJit::new();
+            j.hot = 1;
+            j.set_pages(Some(bus.pg.view()));
+            let ram = unsafe { std::slice::from_raw_parts_mut(bus.ram.as_mut_ptr(), bus.ram.len()) };
+            // (10 rounds of 6 instructions)
+            j.run(&mut c, &mut bus, ram, 60);
+            assert_eq!(c.regs[2], 1 + 9 * 0x100, "pages {pages} store {store:08X}");
+            assert!(j.stale >= 1);
+        }
+        // a loop nobody writes: compared once at most with the counters (its code put in
+        // RAM uncounted, so its page's count is 0 as in the new table below)
+        let mut bus = Bus::new();
+        for (a, w) in [(BASE, 0x2442_0001u32), (BASE + 4, 0x0800_0000 | BASE >> 2), (BASE + 8, 0)] {
+            bus.ram[a as usize..a as usize + 4].copy_from_slice(&w.to_le_bytes());
+        }
+        let mut c = R3000::new();
+        c.cop0[SR] = 0;
+        c.jump(0x8000_0000 | BASE);
+        let mut j = IopJit::new();
+        j.hot = 1;
+        j.set_pages(Some(bus.pg.view()));
+        let ram = unsafe { std::slice::from_raw_parts_mut(bus.ram.as_mut_ptr(), bus.ram.len()) };
+        j.run(&mut c, &mut bus, ram, 300);
+        assert_eq!(c.regs[2], 100);
+        if pages { assert!(j.compared <= 1, "compared {}", j.compared); } else { assert!(j.compared >= 99); }
+        // data written on the loop's page: one compare (unchanged), then quiet again
+        bus.write32(BASE + 0x80, 0x1234);
+        let before = j.compared;
+        let ram = unsafe { std::slice::from_raw_parts_mut(bus.ram.as_mut_ptr(), bus.ram.len()) };
+        j.run(&mut c, &mut bus, ram, 300);
+        assert_eq!(c.regs[2], 200);
+        if pages { assert_eq!(j.compared - before, 1, "after a data write"); }
+        // RAM rewritten without counting (a state loaded) and a new table: seen
+        bus.ram[BASE as usize..BASE as usize + 4].copy_from_slice(&0x2442_0100u32.to_le_bytes());
+        let mut fresh = PageGens::default();
+        j.set_pages(Some(fresh.view()));
+        let ram = unsafe { std::slice::from_raw_parts_mut(bus.ram.as_mut_ptr(), bus.ram.len()) };
+        j.run(&mut c, &mut bus, ram, 30);
+        assert_eq!(c.regs[2], 200 + 10 * 0x100, "pages {pages}: new table");
+    }
+    PAGES_TEST.with(|c| c.set(None));
 }

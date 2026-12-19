@@ -31,7 +31,9 @@ pub struct N64System {
     save_state_path: String,
     rate_adjust: f32,
     #[serde(skip)]
-    audio_out: Vec<f32>,
+    extra_input: u32,
+    #[serde(skip)]
+    c_stick_btns: [u16; 4],
 }
 
 impl N64System {
@@ -55,28 +57,30 @@ impl N64System {
             save_battery_path: "user://GD_EMU/N64/Save".to_string(),
             save_state_path: "user://GD_EMU/N64/State".to_string(),
             rate_adjust: 1.0,
-            audio_out: Vec::with_capacity(2048),
+            extra_input: 0,
+            c_stick_btns: [0; 4],
         };
         sys.reset();
         Ok(sys)
     }
 
-    fn map_buttons(m: u32) -> u16 {
-        let mut btn: u16 = 0;
-        if m & pad::A != 0      { btn |= 1 << 15; }
-        if m & pad::B != 0      { btn |= 1 << 14; }
-        if m & pad::SELECT != 0 { btn |= 1 << 13; } // Z
-        if m & pad::START != 0  { btn |= 1 << 12; }
-        if m & pad::UP != 0     { btn |= 1 << 11; }
-        if m & pad::DOWN != 0   { btn |= 1 << 10; }
-        if m & pad::LEFT != 0   { btn |= 1 << 9;  }
-        if m & pad::RIGHT != 0  { btn |= 1 << 8;  }
-        if m & pad::L != 0      { btn |= 1 << 5;  }
-        if m & pad::R != 0      { btn |= 1 << 4;  }
-        if m & pad::Y != 0      { btn |= 1 << 3;  } // C-Up
-        if m & pad::X != 0      { btn |= 1 << 2;  } // C-Down
+    fn pack_pad(p: pad::Pad, z_extra: bool, c_extra: u16) -> u16 {
+        let mut btn: u16 = c_extra;
+        if p.a                  { btn |= 1 << 15; }
+        if p.b                  { btn |= 1 << 14; }
+        if p.z || p.coin || z_extra { btn |= 1 << 13; } // Z trigger
+        if p.start              { btn |= 1 << 12; }
+        if p.up                 { btn |= 1 << 11; }
+        if p.down               { btn |= 1 << 10; }
+        if p.left               { btn |= 1 << 9;  }
+        if p.right              { btn |= 1 << 8;  }
+        if p.l                  { btn |= 1 << 5;  }
+        if p.r                  { btn |= 1 << 4;  }
+        if p.y                  { btn |= 1 << 3;  } // C-Up
+        if p.x                  { btn |= 1 << 2;  } // C-Down
         btn
     }
+
 
     pub fn set_stick(&mut self, port: usize, x: i8, y: i8) {
         if let Some(p) = self.bus.pif.ports.get_mut(port) {
@@ -95,28 +99,107 @@ impl System for N64System {
 
         for line in 0..total_lines {
             self.bus.vi.start_line(line, &mut self.bus.mi);
-            let target = self.cpu.cycles + cycles_per_line;
+            let line_start = self.cpu.cycles;
+            let target = line_start + cycles_per_line;
             while self.cpu.cycles < target {
-                self.cpu.step(&mut self.bus);
+                let chunk_end = (self.cpu.cycles + 64).min(target);
+                while self.cpu.cycles < chunk_end {
+                     self.cpu.step(&mut self.bus);
+                }
+                if !self.bus.rsp.is_halted() {
+                     self.bus.step_rsp(42);
+                 }
             }
+            self.bus.step_ai(self.cpu.cycles - line_start);
         }
 
         self.bus.vi.render_frame(&self.bus.rdram);
-
-        // Silence stub until Stage 6 AI audio
-        let samples = ((SAMPLE_RATE as f32 / 60.0) * self.rate_adjust).round().max(1.0) as usize;
-        self.audio_out.clear();
-        self.audio_out.resize(samples * 2, 0.0);
+        self.bus.ai.finish_frame(SAMPLE_RATE, self.rate_adjust);
         self.current_frame += 1;
     }
 
     fn set_input(&mut self, m: u32) {
-        self.bus.pif.ports[0].buttons = Self::map_buttons(m);
-        let p2 = pad::player2(m);
-        if p2 != 0 {
-            self.bus.pif.ports[1].connected = true;
+        let pads = pad::pads(m, self.extra_input);
+        let p1_z = (self.extra_input & pad::EXT_P1_R2) != 0;
+        let p2_z = (self.extra_input & pad::EXT_P2_R2) != 0;
+        let mut p1_c = self.c_stick_btns[0];
+        if (m & pad::RS_UP) != 0    { p1_c |= 1 << 3; }
+        if (m & pad::RS_DOWN) != 0  { p1_c |= 1 << 2; }
+        if (m & pad::RS_LEFT) != 0  { p1_c |= 1 << 1; }
+        if (m & pad::RS_RIGHT) != 0 { p1_c |= 1 << 0; }
+
+        self.bus.pif.ports[0].buttons = Self::pack_pad(pads[0], p1_z, p1_c);
+        for i in 1..4 {
+            let z_ex = if i == 1 { p2_z } else { false };
+            let btn = Self::pack_pad(pads[i], z_ex, self.c_stick_btns[i]);
+            if btn != 0 {
+                 self.bus.pif.ports[i].connected = true;
+            }
+             self.bus.pif.ports[i].buttons = btn;
         }
-        self.bus.pif.ports[1].buttons = Self::map_buttons(p2);
+    }
+
+    fn set_extra_input(&mut self, ext: u32) {
+        self.extra_input = ext;
+    }
+
+    fn set_analog(&mut self, port: usize, sticks: [u8; 4]) {
+        if port >= 4 {
+            return;
+        }
+        let mut sx = ((sticks[0] as i32 - 128) * 80 / 128).clamp(-80, 80) as i8;
+        let mut sy = ((128 - sticks[1] as i32) * 80 / 128).clamp(-80, 80) as i8; // N64 +Y is up
+        if sx.abs() < 6 { sx = 0; }
+        if sy.abs() < 6 { sy = 0; }
+        if port > 0 && (sx != 0 || sy != 0) {
+            self.bus.pif.ports[port].connected = true;
+        }
+        self.bus.pif.ports[port].stick_x = sx;
+        self.bus.pif.ports[port].stick_y = sy;
+
+        // Right analog stick -> N64 C-buttons
+        let mut c = 0u16;
+        if sticks[3] < 64  { c |= 1 << 3; } // C-Up
+        if sticks[3] > 192 { c |= 1 << 2; } // C-Down
+        if sticks[2] < 64  { c |= 1 << 1; } // C-Left
+        if sticks[2] > 192 { c |= 1 << 0; } // C-Right
+        self.c_stick_btns[port] = c;
+    }
+
+    fn rumble(&self, port: usize) -> (u8, u8) {
+        if port < 4 && self.bus.pif.ports[port].rumble {
+             (255, 255)
+        } else {
+             (0, 0)
+         }
+    }
+
+    fn set_option(&mut self, key: &str, value: i64) {
+        if key == "pak" {
+            self.bus.pif.ports[0].pak = match value {
+                0 => crate::n64::pif::PakType::None,
+                2 => crate::n64::pif::PakType::RumblePak,
+                 _ => crate::n64::pif::PakType::MemPak,
+             };
+         }
+    }
+
+    fn memory_card(&self) -> Option<Vec<u8>> {
+         Some(self.bus.pif.ports[0].mempak.clone())
+    }
+
+    fn insert_memory_card(&mut self, data: &[u8], _swap: bool) -> bool {
+        let p = &mut self.bus.pif.ports[0];
+        p.mempak.resize(crate::n64::pif::MEMPAK_SIZE, 0);
+        if data.is_empty() {
+             p.mempak.fill(0);
+        } else {
+            let n = data.len().min(p.mempak.len());
+             p.mempak[..n].copy_from_slice(&data[..n]);
+        }
+        p.pak = crate::n64::pif::PakType::MemPak;
+        p.mempak_dirty = false;
+         true
     }
 
     fn framebuffer(&self) -> &[u8] {
@@ -139,7 +222,7 @@ impl System for N64System {
     }
 
     fn drain_audio(&mut self) -> Vec<f32> {
-        std::mem::take(&mut self.audio_out)
+        self.bus.ai.drain_audio()
     }
 
     fn sample_rate(&self) -> u32 {
@@ -157,7 +240,6 @@ impl System for N64System {
     fn reset(&mut self) {
         self.bus.boot_hle(&mut self.cpu);
         self.current_frame = 0;
-        self.audio_out.clear();
     }
 
     fn save_state(&self) -> Vec<u8> {
@@ -302,7 +384,7 @@ mod tests {
             sys.run_frame(0);
             if f == 0 || (f + 1) % 30 == 0 {
                 println!(
-                    "frame {:>4}: PC={:08X} SR={:08X} MI={:02X}/{:02X} VI=(st={:X} org={:06X} w={}) pi_dma={} si_dma={}",
+                    "frame {:>4}: PC={:08X} SR={:08X} MI={:02X}/{:02X} VI=(st={:X} org={:06X} w={}) rsp={} ai={} dp={} tris={} rects={} pi_dma={} si_dma={}",
                     f + 1,
                     sys.cpu.pc as u32,
                     sys.cpu.cop0.status(),
@@ -311,6 +393,11 @@ mod tests {
                     sys.bus.vi.status,
                     sys.bus.vi.origin,
                     sys.bus.vi.width,
+                    sys.bus.rsp.steps_executed,
+                    sys.bus.ai.dma_count,
+                    sys.bus.rdp.sync_full_count,
+                    sys.bus.rdp.tri_count,
+                    sys.bus.rdp.rect_count,
                     sys.bus.pi.dma_count,
                     sys.bus.pif.si_dma_count,
                 );

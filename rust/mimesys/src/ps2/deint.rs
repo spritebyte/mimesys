@@ -69,6 +69,7 @@ impl Deint {
         self.prev_field = Some(field);
         frame.clear();
         frame.extend_from_slice(&self.out);
+        super::cstat::note(super::cstat::DEINT, 2 * self.out.len());
         (w, h * 2)
     }
 }

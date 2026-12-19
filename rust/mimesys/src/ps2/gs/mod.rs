@@ -723,6 +723,7 @@ impl GsDraw {
         let g = self.shown.lock().unwrap();
         out.clear();
         out.extend_from_slice(&g.0);
+        super::cstat::note(super::cstat::DISPLAY, g.0.len());
         (g.1, g.2, g.3)
     }
 }
@@ -813,6 +814,9 @@ fn display_from(vram: &[u8], pregs: &[u64; 15], out: &mut Vec<u8>) -> (usize, us
         let alp = bits(pmode, 8, 8);
         let mmod = pmode >> 5 & 1;
         let both = rects.len() == 2;
+        // circuit 1 alone still blends over the background colour by ALP when MMOD = 1
+        // (Jak fades its loading screens to black with ALP 0)
+        let alone_blends = mmod == 1 && fixed_alpha_alone();
         // circuits in one common format: a row at a time (`Disp`)
         let psms: Vec<u32> = rects.iter().map(|r| bits(pregs[DISPFB1 + 2 * r.k], 15, 5)).collect();
         if !slow_display() && psms.iter().all(|&p| p == psms[0]) {
@@ -820,7 +824,7 @@ fn display_from(vram: &[u8], pregs: &[u64; 15], out: &mut Vec<u8>) -> (usize, us
             let circ: Vec<Circ> = rects.iter().rev().map(|r| {
                 let fb = pregs[DISPFB1 + 2 * r.k];
                 Circ { fbp: bits(fb, 0, 9) * 32, fbw: bits(fb, 9, 6), dbx: bits(fb, 32, 11), dby: bits(fb, 43, 11),
-                    x: r.x, y: r.y, w: r.w, h: r.h, mh: r.mh, mv: r.mv, replace: r.k == 1 || !both }
+                    x: r.x, y: r.y, w: r.w, h: r.h, mh: r.mh, mv: r.mv, replace: r.k == 1 || (!both && !alone_blends) }
             }).collect();
             let d = Disp { circ, x0, y0, mh, mv, fstep, w, h, bg: [bits(bg, 0, 8), bits(bg, 8, 8), bits(bg, 16, 8)], mmod, alp };
             let done = match (psms[0], d.circ.len()) {
@@ -852,7 +856,7 @@ fn display_from(vram: &[u8], pregs: &[u64; 15], out: &mut Vec<u8>) -> (usize, us
                     let (dbx, dby) = (bits(fb, 32, 11), bits(fb, 43, 11));
                     let p = mem::read(vram, psm, dbx + px, dby + py, fbp, fbw);
                     let (rgb, a) = draw::to_rgba(p, psm);
-                    if r.k == 1 || !both {
+                    if r.k == 1 || (!both && !alone_blends) {
                         c = [rgb[0] as u32, rgb[1] as u32, rgb[2] as u32];
                     } else {
                         let a = if mmod == 1 { alp } else { (a as u32 * 2).min(255) };
@@ -905,6 +909,9 @@ pub(crate) fn display_from_slow(vram: &[u8], pregs: &[u64; 15], out: &mut Vec<u8
         let alp = bits(pmode, 8, 8);
         let mmod = pmode >> 5 & 1;
         let both = rects.len() == 2;
+        // circuit 1 alone still blends over the background colour by ALP when MMOD = 1
+        // (Jak fades its loading screens to black with ALP 0)
+        let alone_blends = mmod == 1 && fixed_alpha_alone();
         for y in 0..h {
             let sy = y0 + y as u32 * mv * fstep;
             for x in 0..w {
@@ -921,7 +928,7 @@ pub(crate) fn display_from_slow(vram: &[u8], pregs: &[u64; 15], out: &mut Vec<u8
                     let (dbx, dby) = (bits(fb, 32, 11), bits(fb, 43, 11));
                     let p = mem::read(vram, psm, dbx + px, dby + py, fbp, fbw);
                     let (rgb, a) = draw::to_rgba(p, psm);
-                    if r.k == 1 || !both {
+                    if r.k == 1 || (!both && !alone_blends) {
                         c = [rgb[0] as u32, rgb[1] as u32, rgb[2] as u32];
                     } else {
                         let a = if mmod == 1 { alp } else { (a as u32 * 2).min(255) };
@@ -936,6 +943,14 @@ pub(crate) fn display_from_slow(vram: &[u8], pregs: &[u64; 15], out: &mut Vec<u8
 }
 
 /// PS2_GS_DISPLAY_SLOW=1: the display readout a pixel at a time (as before 0408)
+/// Circuit 1 shown alone with PMODE MMOD = 1 blends over BGCOLOR by ALP, as the GS does
+/// (and PCSX2); `PS2_DISP_FIXED_ALPHA=0`: shown as is (old). (MMOD = 0, the pixels' own
+/// alpha, is still shown as is when alone.)
+fn fixed_alpha_alone() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_DISP_FIXED_ALPHA").map_or(true, |v| v != "0"))
+}
+
 fn slow_display() -> bool {
     static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *S.get_or_init(|| std::env::var("PS2_GS_DISPLAY_SLOW").map_or(false, |v| v == "1"))

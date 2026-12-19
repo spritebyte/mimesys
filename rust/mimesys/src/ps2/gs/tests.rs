@@ -814,6 +814,32 @@ fn the_gs_thread_draws_what_the_emulation_thread_draws() {
     assert!(a == b, "same VRAM");
 }
 
+/// 0489: circuit 1 shown alone with PMODE MMOD = 1 blends over BGCOLOR by ALP (Jak hides
+/// its loading screens with ALP 0: black, as on PCSX2); MMOD = 0 shows the pixels as is
+#[test]
+fn a_lone_circuit_blends_over_the_background_by_alp() {
+    let mut vram = vec![0u8; mem::VRAM_SIZE];
+    for y in 0..32 { for x in 0..64 { mem::write(&mut vram, PSMCT32, x, y, 0, 1, 0x0020_C040); } }
+    let mut pregs = [0u64; 15];
+    pregs[7] = 1 << 9;                                          // DISPFB1: FBP 0, 64 wide, CT32
+    pregs[8] = (4 * 64 - 1) << 32 | 31u64 << 44 | 3 << 23;      // DISPLAY1: 64 x 32 (MAGH 4)
+    pregs[BGCOLOR] = 0x00_80_10_F0;                             // B 80, G 10, R F0
+    let mut px = |pmode: u64, slow: bool| {
+        pregs[0] = pmode;
+        let mut out = Vec::new();
+        if slow { super::display_from_slow(&vram, &pregs, &mut out); } else { super::display_from(&vram, &pregs, &mut out); }
+        [out[0], out[1], out[2]]
+    };
+    let fixed = |alp: u64| 1 | 1 << 5 | 1 << 7 | alp << 8;     // EN1, MMOD, SLBG, ALP
+    for slow in [false, true] {
+        assert_eq!(px(fixed(0), slow), [0xF0, 0x10, 0x80], "ALP 0: the background colour (slow {slow})");
+        assert_eq!(px(fixed(0xFF), slow), [0x40, 0xC0, 0x20], "ALP FF: the pixel (slow {slow})");
+        let mix = |p: u32, b: u32| ((p * 0x80 + b * (255 - 0x80)) / 255) as u8;
+        assert_eq!(px(fixed(0x80), slow), [mix(0x40, 0xF0), mix(0xC0, 0x10), mix(0x20, 0x80)], "ALP 80 (slow {slow})");
+        assert_eq!(px(1 | 1 << 7, slow), [0x40, 0xC0, 0x20], "MMOD 0 alone: as is (slow {slow})");
+    }
+}
+
 /// 0455: frame-end readouts with the GS thread show the last frame's picture, exactly
 /// (the first call: its own frame), every run alike
 #[test]

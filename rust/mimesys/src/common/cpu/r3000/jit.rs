@@ -19,7 +19,10 @@
 //!   Interrupts are taken between blocks (nothing a block runs can raise one: the IOP's
 //!   interrupt line only changes outside the CPU's run).
 //! - Code can change (modules are loaded, DMA writes RAM): a block compares its code words
-//!   with RAM each time before it runs, and is translated again if they differ.
+//!   with RAM before it runs, and is translated again if they differ. With write counters
+//!   per 256-byte page (`PageGens`, `set_pages`: every writer of RAM counts its writes,
+//!   translated stores too) it compares only when its pages were written since it last
+//!   looked.
 
 use super::*;
 use cranelift_codegen::ir::{self, condcodes::IntCC, types, AbiParam, InstBuilder, MemFlagsData, Value};
@@ -31,6 +34,50 @@ use cranelift_module::{Linkage, Module};
 pub type BlockFn = unsafe extern "C" fn(*mut Ctx) -> u32;
 
 const MAX_LEN: usize = 32;
+
+/// RAM pages for write counting: 256 bytes, 8192 of them (2 MB; larger RAMs share counters)
+pub const PAGE_SHIFT: u32 = 8;
+pub const PAGES: usize = 1 << 13;
+
+/// Writes to RAM counted per page, for `IopJit::set_pages`: whoever writes RAM other than
+/// the JIT's own stores (the interpreter's / other CPUs' stores through the bus, DMA) calls
+/// `touch`. A new table (a loaded state) has a new `id`, so blocks check their code again.
+pub struct PageGens { id: u64, g: Box<[u32]> }
+
+impl Default for PageGens {
+    fn default() -> Self {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self { id: N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, g: vec![0; PAGES].into_boxed_slice() }
+    }
+}
+
+impl PageGens {
+    /// RAM at (physical / RAM offset) `pa` was written
+    #[inline]
+    pub fn touch(&mut self, pa: u32) {
+        let p = (pa >> PAGE_SHIFT) as usize & (PAGES - 1);
+        self.g[p] = self.g[p].wrapping_add(1);
+    }
+    pub fn view(&mut self) -> PageView { PageView { id: self.id, p: self.g.as_mut_ptr() } }
+    /// Writes counted on `pa`'s page so far
+    pub fn count(&self, pa: u32) -> u32 { self.g[(pa >> PAGE_SHIFT) as usize & (PAGES - 1)] }
+}
+
+/// `PageGens` as the JIT reads (and its stores count) them while it runs: the table must
+/// stay alive and in place while given to `set_pages`
+#[derive(Clone, Copy)]
+pub struct PageView { id: u64, p: *mut u32 }
+
+/// `PS2_IOP_JIT_PAGES=0`: blocks compare their code with RAM before every run (old)
+fn pages_on() -> bool {
+    #[cfg(test)]
+    if let Some(v) = PAGES_TEST.with(|c| c.get()) { return v; }
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("PS2_IOP_JIT_PAGES").map_or(true, |v| v != "0"))
+}
+
+#[cfg(test)]
+thread_local! { pub(crate) static PAGES_TEST: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) }; }
 const MAX_COMPILED: usize = 100_000;
 
 /// What a block gets
@@ -41,6 +88,8 @@ pub struct Ctx {
     bus: *mut u8,
     /// the RAM (physical 0 up, mirrored by `ram_mask`)
     ram: *mut u8,
+    /// page write counters (`PAGES` of them): stores to RAM add 1
+    pg: *mut u32,
 }
 
 struct Block {
@@ -54,6 +103,9 @@ struct Block {
     ver: u32,
     /// waiting for the background compiler
     waiting: bool,
+    /// the pages its code is on, and their write counts when it was last found unchanged
+    pg: [usize; 2],
+    seen: [u32; 2],
 }
 
 /// Cranelift's state for translating blocks (one per thread that translates)
@@ -103,6 +155,13 @@ pub struct IopJit {
     pub why: [u64; 4],
     /// instructions stepped by kind (`op_key`)
     pub ops: Box<[u64; 128]>,
+    /// the page write counters (`set_pages`), and their table's id
+    pages: Option<PageView>,
+    pg_id: u64,
+    /// counters for translated stores with no `set_pages`
+    scratch: Box<[u32]>,
+    /// code checks: blocks whose words were compared with RAM
+    pub compared: u64,
 }
 
 // (the module's code is only touched by the owner)
@@ -121,7 +180,27 @@ impl IopJit {
             comp: Compiler { module: None, fctx: FunctionBuilderContext::new(), names: 0 }, bg: None, vers: 0, epoch: 0,
             map: Vec::new(), heat: Vec::new(), blocks: Vec::new(), hot: 4, compiled: 0, runs: 0, stepped: 0, translated: 0, stale: 0,
             why: [0; 4], ops: Box::new([0; 128]),
+            pages: None, pg_id: 0, scratch: vec![0; PAGES].into_boxed_slice(), compared: 0,
         }
+    }
+
+    /// The RAM's page write counters for the next `run`s (None: compare every time). A
+    /// table with a new id (a new machine / a loaded state) makes every block check again.
+    pub fn set_pages(&mut self, v: Option<PageView>) {
+        let v = v.filter(|_| pages_on());
+        if let Some(v) = v {
+            if v.id != self.pg_id {
+                self.pg_id = v.id;
+                for b in &mut self.blocks { b.seen = [u32::MAX; 2]; }
+            }
+        }
+        self.pages = v;
+    }
+
+    /// The write counts of a block's pages now (None: no counters)
+    fn gens(&self, pg: [usize; 2]) -> Option<[u32; 2]> {
+        // SAFETY: `set_pages`' table has PAGES counters and stays alive while it is set
+        self.pages.map(|v| unsafe { [*v.p.add(pg[0]), *v.p.add(pg[1])] })
     }
 
     /// Forget every block (their code is freed once there are many)
@@ -224,7 +303,8 @@ impl IopJit {
                 self.stepped += 1;
                 continue;
             }
-            let mut ctx = Ctx { cpu: &mut *cpu as *mut R3000, bus: &mut bus_ref as *mut &mut dyn R3000Bus as *mut u8, ram: ram.as_mut_ptr() };
+            let pg = match self.pages { Some(v) => v.p, None => self.scratch.as_mut_ptr() };
+            let mut ctx = Ctx { cpu: &mut *cpu as *mut R3000, bus: &mut bus_ref as *mut &mut dyn R3000Bus as *mut u8, ram: ram.as_mut_ptr(), pg };
             // SAFETY: the block reads / writes the CPU, RAM (masked to its length) and calls
             // the bus through the context, all alive and exclusive here
             let n = unsafe { f(&mut ctx) };
@@ -274,6 +354,10 @@ impl IopJit {
         };
         let b = &self.blocks[idx as usize];
         if b.waiting { return None; }
+        // (its pages not written since it last looked: the code is the same)
+        let now = self.gens(b.pg);
+        if now.is_some_and(|g| g == b.seen) { return Some((b.f?, b.words.len() as u32)); }
+        self.compared += 1;
         let n = 4 * b.words.len();
         let same = if b.off + n <= ram.len() {
             // SAFETY: the words as their bytes (u32 has no padding; little-endian as RAM)
@@ -289,6 +373,8 @@ impl IopJit {
             self.stale += 1;
             let nb = self.translate(pc, ram, idx);
             self.blocks[idx as usize] = nb;
+        } else if let Some(g) = now {
+            self.blocks[idx as usize].seen = g;
         }
         let b = &self.blocks[idx as usize];
         Some((b.f?, b.words.len() as u32))
@@ -297,13 +383,17 @@ impl IopJit {
     fn translate(&mut self, pc: u32, ram: &[u8], idx: u32) -> Block {
         let off = (pc & ram_mask(ram.len())) as usize;
         let ins = scan(ram, off);
+        let last = (off + 4 * ins.len().max(1) - 1) & (ram.len() - 1);
+        let pg = [off >> PAGE_SHIFT & (PAGES - 1), last >> PAGE_SHIFT & (PAGES - 1)];
+        // (the counts as the words were read: a later write changes them)
+        let seen = self.gens(pg).unwrap_or([u32::MAX; 2]);
         self.translated += 1;
         self.vers = self.vers.wrapping_add(1);
         let ver = self.vers;
         if ins.is_empty() {
             let o = off & (ram.len() - 1);
             let w = u32::from_le_bytes(ram[o..o + 4].try_into().unwrap());
-            return Block { f: None, pc, words: Box::new([w]), off, ver, waiting: false };
+            return Block { f: None, pc, words: Box::new([w]), off, ver, waiting: false, pg, seen };
         }
         let words: Box<[u32]> = ins.clone().into_boxed_slice();
         self.compiled += 1;
@@ -311,12 +401,12 @@ impl IopJit {
         if let Some(bg) = self.bg.as_mut() {
             if bg.tx.as_ref().is_some_and(|tx| tx.send(Msg::Job(Job { pc, idx, ver, epoch: self.epoch, ins, mask })).is_ok()) {
                 bg.pending += 1;
-                return Block { f: None, pc, words, off, ver, waiting: true };
+                return Block { f: None, pc, words, off, ver, waiting: true, pg, seen };
             }
-            return Block { f: None, pc, words, off, ver, waiting: false };
+            return Block { f: None, pc, words, off, ver, waiting: false, pg, seen };
         }
         let f = self.comp.emit(pc, &words, mask);
-        Block { f: Some(f), pc, words, off, ver, waiting: false }
+        Block { f: Some(f), pc, words, off, ver, waiting: false, pg, seen }
     }
 }
 
@@ -373,7 +463,8 @@ impl Compiler {
             let fl = MemFlagsData::trusted();
             let cpu = b.ins().load(ptr, fl, c, std::mem::offset_of!(Ctx, cpu) as i32);
             let ram = b.ins().load(ptr, fl, c, std::mem::offset_of!(Ctx, ram) as i32);
-            let mut e = Em { b, c, cpu, ram, ptr, cc, fl, mask, pend: None, start: pc };
+            let pg = b.ins().load(ptr, fl, c, std::mem::offset_of!(Ctx, pg) as i32);
+            let mut e = Em { b, c, cpu, ram, pg, ptr, cc, fl, mask, pend: None, start: pc };
             e.block(ins);
             e.b.finalize(tcfg);
         }
@@ -450,6 +541,8 @@ struct Em<'a> {
     c: Value,
     cpu: Value,
     ram: Value,
+    /// the page write counters (`Ctx::pg`)
+    pg: Value,
     ptr: ir::Type,
     cc: cranelift_codegen::isa::CallConv,
     fl: MemFlagsData,
@@ -752,6 +845,15 @@ impl Em<'_> {
                 let fl = self.fl;
                 self.mem(va, |e, h| {
                     match size { 1 => { e.b.ins().istore8(fl, t, h, 0); } 2 => { e.b.ins().istore16(fl, t, h, 0); } _ => { e.b.ins().store(fl, t, h, 0); } }
+                    // count the write on its page (`PageGens`)
+                    let o = e.b.ins().isub(h, e.ram);
+                    let p = e.b.ins().ushr_imm(o, PAGE_SHIFT as i64);
+                    let p = e.b.ins().band_imm(p, (PAGES - 1) as i64);
+                    let p = e.b.ins().ishl_imm(p, 2);
+                    let a = e.b.ins().iadd(e.pg, p);
+                    let g = e.b.ins().load(types::I32, fl, a, 0);
+                    let g = e.b.ins().iadd_imm(g, 1);
+                    e.b.ins().store(fl, g, a, 0);
                     None
                 }, |e| {
                     let sz = e.c32(size);

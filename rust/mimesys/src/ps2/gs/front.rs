@@ -209,6 +209,7 @@ impl Gs {
     /// Quadwords to the drawing half (the GS thread's chunk, or drawn here)
     fn put_qs(&mut self, qs: &[u128]) {
         if let Some(t) = &self.th {
+            super::super::cstat::note(super::super::cstat::GS_CHUNK, 16 * qs.len());
             let full = { let mut p = t.pend.borrow_mut(); p.qs.extend_from_slice(qs); p.qs.len() >= CHUNK };
             if full { self.send(); }
         } else {
@@ -477,6 +478,7 @@ impl Gs {
         let g = self.shown[(show & 1) as usize].lock().unwrap();
         out.clear();
         out.extend_from_slice(&g.0);
+        super::super::cstat::note(super::super::cstat::DISPLAY, g.0.len());
         (g.1, g.2, g.3)
     }
 
