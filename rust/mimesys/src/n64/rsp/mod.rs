@@ -38,6 +38,12 @@ pub struct Rsp {
 
     #[serde(skip)]
     pub steps_executed: u64,
+    #[serde(skip)]
+    trace_ring: Vec<(u32, u32, u32, u32, u16)>,
+    #[serde(skip)]
+    trace_pos: usize,
+    #[serde(skip)]
+    trace_dumped: bool,
 }
 
 impl Default for Rsp {
@@ -60,6 +66,7 @@ impl Rsp {
             status: SP_STATUS_HALT,
             semaphore: 0,
             steps_executed: 0,
+            trace_ring: Vec::new(), trace_pos: 0, trace_dumped: false,
         }
     }
 
@@ -75,6 +82,9 @@ impl Rsp {
         self.status = SP_STATUS_HALT;
         self.semaphore = 0;
         self.steps_executed = 0;
+//        self.trace_ring = [0,0,0,0,0];
+        self.trace_pos = 0;
+        self.trace_dumped = false;
     }
 
     #[inline]
@@ -187,6 +197,39 @@ impl Rsp {
             3 => self.dma(val, false, rdram), // SP_WR_LEN: SP -> RDRAM
             4 => {
                 if (val & (1 << 0)) != 0 { self.status &= !SP_STATUS_HALT; }
+                                    static GFX_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                    if std::env::var_os("N64_DIAG").is_some()
+                        && self.steps_executed > 16_500_000
+                        && self.read_dmem32(0xFC0) == 1
+                        && !GFX_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
+                    {
+                        let dl = self.read_dmem32(0xFF0) & 0x00FF_FFFF;
+                        let dl_sz = self.read_dmem32(0xFF4);
+                        let ucode = self.read_dmem32(0xFD0);
+                        println!("DKR_3D_GFX ucode={ucode:08X} dl={dl:08X} sz={dl_sz:X}");
+                        for i in 0..80usize {
+                            let o = dl as usize + i * 8;
+                            if o + 8 > rdram.len() { break; }
+                            let w0 = u32::from_be_bytes([rdram[o], rdram[o+1], rdram[o+2], rdram[o+3]]);
+                            let w1 = u32::from_be_bytes([rdram[o+4], rdram[o+5], rdram[o+6], rdram[o+7]]);
+                            println!("  DL[{i:02}] {w0:08X} {w1:08X}");
+                            let op = w0 >> 24;
+                            if op == 0x01 || op == 0x03 || (op == 0x05 && i == 51) {
+                                let ma = (w1 & 0x00FF_FFFF) as usize;
+                                if ma + 64 <= rdram.len() {
+                                    print!("    MEM@{ma:06X}:");
+                                    for k in 0..16 {
+                                        let mo = ma + k * 4;
+                                        let mw = u32::from_be_bytes([rdram[mo], rdram[mo+1], rdram[mo+2], rdram[mo+3]]);
+                                        print!(" {mw:08X}");
+                                    }
+                                    println!();
+                                }
+                            }
+                            if op == 0xB8 || op == 0xDF { break; }
+                        }
+                    }
+
                 if (val & (1 << 1)) != 0 { self.status |= SP_STATUS_HALT; }
                 if (val & (1 << 2)) != 0 { self.status &= !SP_STATUS_BROKE; }
                 if (val & (1 << 3)) != 0 { mi.clear_intr(MI_INTR_SP); }
@@ -245,6 +288,18 @@ impl Rsp {
         let imm16 = instr & 0xFFFF;
         let simm = (instr as i16 as i32) as u32;
 
+        if !self.trace_dumped
+    && self.steps_executed > 16_500_000
+    && self.fetch_imem32(0xB8C) == 0x4B1F49F2
+    && std::env::var_os("N64_DIAG").is_some()
+{
+    if self.trace_ring.is_empty() {
+        self.trace_ring.resize(128, (0, 0, 0, 0, 0));
+    }
+    self.trace_ring[self.trace_pos & 127] = (cur_pc, instr, self.gpr[rs], self.gpr[rt], self.vu.vcc);
+    self.trace_pos += 1;
+}
+
         match op {
             0x00 => match funct {
                 0x00 => self.set_gpr(rd, self.gpr[rt] << sa),
@@ -260,6 +315,18 @@ impl Rsp {
                     self.next_pc = target;
                 }
                 0x0D => { // BREAK
+                    static TASK_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if std::env::var_os("N64_DIAG").is_some()
+                        && TASK_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6
+                    {
+                        let task_type = self.read_dmem32(0xFC0);
+                        let ucode_addr = self.read_dmem32(0xFD0);
+                        let dl_addr = self.read_dmem32(0xFF0);
+                        println!(
+                            "RSP_BREAK type={task_type} ucode={ucode_addr:08X} dl={dl_addr:08X} pc={cur_pc:03X} status={:08X}",
+                            self.status
+                        );
+                    }
                     self.status |= SP_STATUS_HALT | SP_STATUS_BROKE;
                     if (self.status & SP_STATUS_INTR_BREAK) != 0 {
                         mi.raise_intr(MI_INTR_SP);
@@ -273,7 +340,7 @@ impl Rsp {
                 0x27 => self.set_gpr(rd, !(self.gpr[rs] | self.gpr[rt])),
                 0x2A => self.set_gpr(rd, ((self.gpr[rs] as i32) < (self.gpr[rt] as i32)) as u32),
                 0x2B => self.set_gpr(rd, (self.gpr[rs] < self.gpr[rt]) as u32),
-                _ => {}
+                _ => { log_unhandled_rsp("special", cur_pc, instr); }
             },
             0x01 => { // REGIMM
                 let s = self.gpr[rs] as i32;
@@ -289,7 +356,7 @@ impl Rsp {
                         self.set_gpr(31, (cur_pc + 8) & 0xFFC);
                         if s >= 0 { self.next_pc = (cur_pc + 4).wrapping_add(off) & 0xFFC; }
                     }
-                    _ => {}
+                    _ => { log_unhandled_rsp("regimm", cur_pc, instr); }
                 }
             }
             0x02 => self.next_pc = (instr << 2) & 0xFFC, // J
@@ -327,7 +394,7 @@ impl Rsp {
                             rdp.write_dpc_reg(reg - 8, v, rdram, &self.dmem, mi);
                         }
                     }
-                    _ => {}
+                    _ => { log_unhandled_rsp("cop0", cur_pc, instr); }
                 }
             }
             0x12 => { // COP2 (VU)
@@ -362,7 +429,7 @@ impl Rsp {
                                 _ => self.vu.vce = v as u8,
                             }
                         }
-                        _ => {}
+                        _ => { log_unhandled_rsp("cop2_mv", cur_pc, instr); }
                     }
                 }
             }
@@ -392,9 +459,29 @@ impl Rsp {
             0x2B => self.write_dmem32(self.gpr[rs].wrapping_add(simm), self.gpr[rt]),
             0x32 => self.exec_lwc2(instr, rs, rt, rd),
             0x3A => self.exec_swc2(instr, rs, rt, rd),
-            _ => {}
+            _ => { log_unhandled_rsp("step one", cur_pc, instr); }
         }
         self.gpr[0] = 0;
+                       if !self.trace_dumped
+    && cur_pc == 0xB8C
+    && self.fetch_imem32(0xB8C) == 0x4B1F49F2
+    && !self.trace_ring.is_empty()
+{
+            self.trace_dumped = true;
+            println!(
+                "=== RSP TRACE LEADING INTO 0xB8C (r1={:04X} r2={:04X} r3={:04X} r13={:08X}) ===",
+                self.gpr[1], self.gpr[2], self.gpr[3], self.gpr[13]
+            );
+            let start = self.trace_pos.saturating_sub(128);
+            for i in start..self.trace_pos {
+                let (pc, ins, rsv, rtv, vcc) = self.trace_ring[i & 127];
+                println!("  {pc:03X}: {ins:08X} rs={rsv:08X} rt={rtv:08X} vcc={vcc:04X}");
+            }
+            println!("=== IMEM 0x980..0xB90 ===");
+            for pc in (0x980..0xB90).step_by(4) {
+                println!("  {pc:03X}: {:08X}", self.fetch_imem32(pc));
+            }
+        }
     }
 
     #[inline]
@@ -516,7 +603,7 @@ impl Rsp {
                     off += 2;
                 }
             }
-            _ => {}
+            _ => log_unhandled_rsp("lwc2", self.pc.wrapping_sub(4) & 0xFFC, instr),
         }
     }
 
@@ -629,7 +716,19 @@ impl Rsp {
                     self.write_dmem8(line + ((off + i * 2 + 1) & 0xF) as u32, bytes[1]);
                 }
             }
-            _ => {}
+            _ => { log_unhandled_rsp("swc2", self.pc.wrapping_sub(4) & 0xFFC, instr); }
         }
+    }
+}
+
+pub (crate) fn log_unhandled_rsp(tag: &str, pc: u32, instr: u32) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("N64_DIAG").is_some()) {
+        return;
+    }
+    static COUNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+        println!("RSP_UNHANDLED {tag} pc={pc:03X} instr={instr:08X} op={:02X} funct={:02X}",
+            instr >> 26, instr & 0x3F);
     }
 }

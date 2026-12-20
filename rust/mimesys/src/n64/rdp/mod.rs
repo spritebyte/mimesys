@@ -489,6 +489,16 @@ impl Rdp {
 
     fn draw_fill_rect(&mut self, w: u64, rdram: &mut [u8]) {
         self.rect_count += 1;
+        static FILL_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+     if std::env::var_os("N64_DIAG").is_some()
+         && self.tri_count > 0
+         && FILL_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6
+     {
+         println!(
+             "RDP_FILL ci={:06X} zi={:06X} fill={:08X} om={:016X}",
+             self.ci_addr, self.zi_addr, self.fill_color, self.other_modes
+         );
+     }
         let xl = ((w >> 44) & 0xFFF) as i32;
         let yl = ((w >> 32) & 0xFFF) as i32;
         let xh = ((w >> 12) & 0xFFF) as i32;
@@ -666,6 +676,24 @@ impl Rdp {
         } else {
             0
         };
+
+     static TRI_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+     if std::env::var_os("N64_DIAG").is_some()
+         && TRI_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10
+     {
+         let px = ((xh >> 16).clamp(0, 319)) as usize;
+         let py = ((yh >> 2).clamp(0, 239)) as usize;
+         let zo = (self.zi_addr as usize + (py * self.ci_width as usize + px) * 2) & (rdram.len() - 1);
+         let old_z = u16::from_be_bytes([rdram[zo], rdram[(zo + 1) & (rdram.len() - 1)]]);
+         println!(
+             "RDP_TRI op={op:02X} lft={} y=({:.1},{:.1},{:.1}) x=({:.1},{:.1},{:.1}) z_e={:08X} dzdx={:08X} old_z={:04X}",
+             lft as u8,
+             yh as f32 / 4.0, ym as f32 / 4.0, yl as f32 / 4.0,
+             xh as f32 / 65536.0, xm as f32 / 65536.0, xl as f32 / 65536.0,
+             z_e as u32, dzdx as u32, old_z
+         );
+     }
+
 
         let sc_x0 = (self.sc_xh >> 2).max(0);
         let sc_y0 = (self.sc_yh >> 2).max(0);

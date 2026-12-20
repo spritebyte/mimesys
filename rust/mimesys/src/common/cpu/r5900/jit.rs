@@ -210,10 +210,40 @@ pub fn note_write(pa: u32) {
     if CODE_PAGE[p].load(Relaxed) != 0 { PAGE_GEN[p].fetch_add(1, Relaxed); }
 }
 
-/// Link cells a block has: 2 for fixed exits, then 1 for a register jump's (JR / JALR)
-/// last destination
-const CELLS: usize = 3;
-const DYN: usize = 2;
+/// Link cells a block has: the fixed exits (the side exits of a superblock's branches,
+/// then 2 for its last branch), then 1 for a register jump's (JR / JALR) last destination
+const CELLS: usize = MAX_SIDE + 3;
+const DYN: usize = MAX_SIDE + 2;
+
+/// The most conditional branches a block runs on through (superblocks)
+const MAX_SIDE: usize = 6;
+
+/// Blocks run on through conditional branches that aren't taken (`PS2_EE_SUPER=0`: a
+/// block ends at its first branch, as before 0497; never with the register cache)
+fn super_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_SUPER").map_or(true, |v| v != "0")) && !regcache_on()
+}
+
+/// A conditional branch with a fixed destination that a block may run on past (not one
+/// that links a register, not BC1x, not one always taken): its destination
+fn side_branch(pc: u32, i: u32) -> Option<u32> {
+    let (op, rs, rt) = (i >> 26, i >> 21 & 31, i >> 16 & 31);
+    let ok = match op {
+        0x01 => rt <= 3 && !(rs == 0 && rt & 1 != 0),
+        0x04 | 0x14 => rs != rt,
+        0x05 | 0x15 => true,
+        0x06 | 0x16 => rs != 0,
+        0x07 | 0x17 => true,
+        _ => false,
+    };
+    ok.then(|| pc.wrapping_add(4).wrapping_add(((i as i16 as i32) << 2) as u32))
+}
+
+/// A branch whose not-taken way skips its delay slot (the "likely" ones)
+fn likely(i: u32) -> bool {
+    match i >> 26 { 0x01 => i >> 16 & 2 != 0, op => (0x14..=0x17).contains(&op) }
+}
 
 fn no_links() -> Box<[Link; CELLS]> {
     Box::new([const { Link { f: 0, genp: &ROM_GEN, pgen: 0, pc: NONE } }; CELLS])
@@ -356,9 +386,12 @@ impl Default for Jit {
 /// `expect` (`ipc + 4`, or for a delay slot the branch's destination)
 unsafe extern "C" fn h_exec<B: EeBus>(c: *mut Ctx, ipc: u32, instr: u32, expect: u32, slot: u32) -> u32 {
     unsafe {
-        // a load / store here may be I/O (and raise an interrupt): back to the
-        // dispatcher at the block's end
-        if (0x1A..=0x3F).contains(&(instr >> 26)) { (*c).nochain = 1; }
+        // a store here may be I/O (start a DMA, raise an interrupt): back to the
+        // dispatcher at the block's end; a load only when it raised an interrupt
+        let op = instr >> 26;
+        let mem = (0x1A..=0x3F).contains(&op);
+        let load = matches!(op, 0x1A | 0x1B | 0x1E | 0x20..=0x27 | 0x31 | 0x35 | 0x36 | 0x37);
+        if mem && !(load && io_load_link_on()) { (*c).nochain = 1; }
         count_exec(instr);
         let cpu = &mut *(*c).cpu;
         let bus = &mut *((*c).bus as *mut B);
@@ -369,8 +402,16 @@ unsafe extern "C" fn h_exec<B: EeBus>(c: *mut Ctx, ipc: u32, instr: u32, expect:
         cpu.pc = expect;
         cpu.next_pc = expect.wrapping_add(4);
         let n = cpu.execute(bus, instr).unwrap_or(1);
+        if mem && cpu.irq_ready() { (*c).nochain = 1; }
         if cpu.pc != expect || cpu.branch_pending { n | EXIT } else { n }
     }
+}
+
+/// `PS2_EE_IO_LOAD_LINK=0`: a load through the interpreter (I/O) ends the run of linked
+/// blocks, as stores do (before 0497)
+fn io_load_link_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_EE_IO_LOAD_LINK").map_or(true, |v| v != "0"))
 }
 
 /// Instructions translated blocks ran through the interpreter, by kind: primary opcode
@@ -862,6 +903,7 @@ impl Jit {
         let word = |k: usize| unsafe { src.add(k).read_unaligned() };
         let mut ins = Vec::new();
         let lim = avail.min(MAX_LEN);
+        let mut sides = 0;
         while ins.len() < lim {
             let k = ins.len();
             let w = word(k);
@@ -871,6 +913,14 @@ impl Jit {
                     if k + 1 < avail && !matches!(kind(word(k + 1)), K::Branch | K::End) {
                         ins.push(w);
                         ins.push(word(k + 1));
+                        // (a superblock: on past a conditional branch, when there's room)
+                        let pc = va.wrapping_add(4 * k as u32);
+                        // (not past a branch back to the block's start: that's its loop, and a
+                        // polling loop must stay one block for the dispatcher to see it)
+                        if super_on() && sides < MAX_SIDE && k + 2 < lim && side_branch(pc, w).is_some_and(|t| t != va) {
+                            sides += 1;
+                            continue;
+                        }
                     }
                     break;
                 }
@@ -969,7 +1019,7 @@ impl Compiler {
                 c2: h.c2, cu2: false,
                 v0r: h.v0r, v0l: h.v0l, v0c: h.v0c,
                 // a block that goes round inside starts a round with any of them changed
-                dirty: if loops_to(va, ins) && !poll { written & used } else { 0 } };
+                dirty: if loops_to(va, ins) && !poll { written & used } else { 0 }, inside: Vec::new() };
             e.block(va, ins);
             targets = std::mem::take(&mut e.targets);
             dynx = e.dynx;
@@ -1034,6 +1084,9 @@ struct Em<'a, 'b> {
     /// on the paths emitted so far (code is emitted in program order)
     rv: [Option<Variable>; 32],
     dirty: u32,
+    /// branch destinations inside this block (superblocks): their IR block and the
+    /// instructions counted before them on the way through (`n` there)
+    inside: Vec<(u32, ir::Block, u32)>,
 }
 
 impl Em<'_, '_> {
@@ -1118,7 +1171,7 @@ impl Em<'_, '_> {
                 Some(k) => k,
                 None => { self.targets.push(t); self.targets.len() - 1 }
             };
-            assert!(k < DYN, "a block has at most 2 fixed exits");
+            assert!(k < DYN, "a block has at most {DYN} fixed exits");
             let cell = self.b.ins().iconst(self.ptr, (self.links + k * std::mem::size_of::<Link>()) as i64);
             let at = self.b.ins().icmp_imm_u(IntCC::Equal, pc, t as i64);
             self.try_cell(cell, at, took, back);
@@ -1201,21 +1254,93 @@ impl Em<'_, '_> {
     /// The end of a branch to `pc`, which can be the block's own start (`to`, the
     /// destination if taken): then round again while within the budget
     fn finish_to(&mut self, pc: Value, to: Option<u32>, targets: &[u32]) {
-        if to == Some(self.start) && !self.poll {
+        let back = to.and_then(|t| self.inside.iter().find(|x| x.0 == t).copied());
+        if let Some((t, blk, at)) = back.filter(|_| !self.poll) {
             let x = self.b.use_var(self.cyc);
             let total = self.b.ins().iadd_imm_u(x, self.n as i64);
             let bud = self.b.ins().load(types::I32, self.fl, self.ctx, ctx_off(std::mem::offset_of!(Ctx, budget)));
             let more = self.b.ins().icmp(IntCC::UnsignedLessThan, total, bud);
-            let here = self.b.ins().icmp_imm_u(IntCC::Equal, pc, self.start as i64);
+            let here = self.b.ins().icmp_imm_u(IntCC::Equal, pc, t as i64);
             let go = self.b.ins().band(more, here);
             let (back, out) = (self.b.create_block(), self.b.create_block());
             self.b.ins().brif(go, back, &[], out, &[]);
             self.b.switch_to_block(back);
-            self.b.def_var(self.cyc, total);
-            self.b.ins().jump(self.head, &[]);
+            // (the round's cycles so far; the target's own count starts at `at`)
+            let c = self.b.ins().iadd_imm_s(total, -(at as i64));
+            self.b.def_var(self.cyc, c);
+            self.b.ins().jump(blk, &[]);
             self.b.switch_to_block(out);
         }
         self.finish_link(pc, targets);
+    }
+
+    /// A taken side branch (not the block's last) to `t`: on inside the block when `t`
+    /// is in it (going back only within the budget), else out through a link cell
+    fn side_exit(&mut self, t: u32, here: usize, at_of: &[u32]) {
+        let inside = self.inside.iter().find(|x| x.0 == t).copied();
+        match inside {
+            Some((_, blk, at)) if (t.wrapping_sub(self.start) / 4) as usize > here => {
+                // forward: the instructions skipped aren't counted
+                let x = self.b.use_var(self.cyc);
+                let c = self.b.ins().iadd_imm_s(x, self.n as i64 - at as i64);
+                self.b.def_var(self.cyc, c);
+                self.b.ins().jump(blk, &[]);
+            }
+            Some(_) => {
+                let tv = self.c32(t);
+                self.finish_to(tv, Some(t), &[t]);
+            }
+            None => {
+                let tv = self.c32(t);
+                self.finish_link(tv, &[t]);
+            }
+        }
+        let _ = at_of;
+    }
+
+    /// A conditional branch the block runs on past (see `side_branch`): its delay slot
+    /// (when it runs), then out (or round) if taken
+    fn side(&mut self, pc: u32, i: u32, slot: u32, here: usize, at_of: &[u32]) {
+        let op = i >> 26;
+        let (rs, rt) = (i >> 21 & 31, i >> 16 & 31);
+        let rel = pc.wrapping_add(4).wrapping_add(((i as i16 as i32) << 2) as u32);
+        let after = pc.wrapping_add(8);
+        let c = match op {
+            0x01 => {
+                let a = self.g64(rs);
+                let cc = if rt & 1 == 0 { IntCC::SignedLessThan } else { IntCC::SignedGreaterThanOrEqual };
+                self.b.ins().icmp_imm_s(cc, a, 0)
+            }
+            _ => {
+                let a = self.g64(rs);
+                match op & 3 {
+                    0 => { let b = self.g64(rt); self.b.ins().icmp(IntCC::Equal, a, b) }
+                    1 => { let b = self.g64(rt); self.b.ins().icmp(IntCC::NotEqual, a, b) }
+                    2 => self.b.ins().icmp_imm_s(IntCC::SignedLessThanOrEqual, a, 0),
+                    _ => self.b.ins().icmp_imm_s(IntCC::SignedGreaterThan, a, 0),
+                }
+            }
+        };
+        self.n += 1;
+        let spc = pc.wrapping_add(4);
+        let (yes, no) = (self.b.create_block(), self.b.create_block());
+        if likely(i) {
+            self.b.ins().brif(c, yes, &[], no, &[]);
+            self.b.switch_to_block(yes);
+            let n = self.n;
+            let d = self.c32(rel);
+            self.one(spc, slot, d, true);
+            self.side_exit(rel, pc.wrapping_sub(self.start) as usize / 4, at_of);
+            self.n = n;
+        } else {
+            let (d, a) = (self.c32(rel), self.c32(after));
+            let next = self.b.ins().select(c, d, a);
+            self.one(spc, slot, next, true);
+            self.b.ins().brif(c, yes, &[], no, &[]);
+            self.b.switch_to_block(yes);
+            self.side_exit(rel, here, at_of);
+        }
+        self.b.switch_to_block(no);
     }
 
     /// The interpreter runs `i` (already counted in `n`); stop if the flow changed
@@ -1254,11 +1379,54 @@ impl Em<'_, '_> {
     }
 
     fn block(&mut self, va: u32, ins: &[u32]) {
+        // the instructions counted before each one on the way through (a likely branch's
+        // slot isn't on it), and the branch destinations inside the block
+        let mut at_of = vec![0u32; ins.len() + 1];
+        let mut slot = vec![false; ins.len()];
+        let mut n = 0;
+        let mut k = 0;
+        while k < ins.len() {
+            at_of[k] = n;
+            n += 1;
+            if kind(ins[k]) == K::Branch && k + 1 < ins.len() {
+                slot[k + 1] = true;
+                at_of[k + 1] = n;
+                let last = k + 2 >= ins.len();
+                if last || !likely(ins[k]) { n += 1; }
+                k += 2;
+            } else { k += 1; }
+        }
+        at_of[ins.len()] = n;
+        self.inside.push((va, self.head, 0));
+        if super_on() {
+            for (k, &i) in ins.iter().enumerate() {
+                if kind(i) != K::Branch || slot[k] { continue; }
+                let Some(t) = side_branch(va.wrapping_add(4 * k as u32), i) else { continue };
+                let d = t.wrapping_sub(va);
+                let kt = (d / 4) as usize;
+                if d % 4 != 0 || kt == 0 || kt >= ins.len() || slot[kt] || kt == k + 1 { continue; }
+                if self.inside.iter().any(|x| x.0 == t) { continue; }
+                let blk = self.b.create_block();
+                self.inside.push((t, blk, at_of[kt]));
+            }
+        }
         let mut k = 0;
         while k < ins.len() {
             let pc = va.wrapping_add(4 * k as u32);
             let i = ins[k];
+            if k > 0 {
+                if let Some(&(_, blk, _)) = self.inside.iter().find(|x| x.0 == pc) {
+                    self.b.ins().jump(blk, &[]);
+                    self.b.switch_to_block(blk);
+                }
+            }
+            debug_assert_eq!(self.n, at_of[k], "count at {pc:08X}");
             match kind(i) {
+                K::Branch if k + 2 < ins.len() => {
+                    self.side(pc, i, ins[k + 1], k, &at_of);
+                    k += 2;
+                    continue;
+                }
                 K::Branch => { self.branch(pc, i, ins[k + 1]); return; }
                 K::End => {
                     self.n += 1;
@@ -3184,6 +3352,128 @@ mod tests {
         assert!(linked > 1000, "only {linked} linked runs");
     }
 
+    /// 0497: superblocks (blocks running on past conditional branches) with branches back
+    /// and forth inside them: random programs with counted loops (r13-r15 count down, a
+    /// BGTZ goes back) and forward branches end as the interpreter does, cycle for cycle,
+    /// with any slice size
+    #[test]
+    fn superblocks_match_the_interpreter() {
+        let (mut runs, mut steps, mut multi) = (0u64, 0u64, 0usize);
+        for seed in 1..400u64 {
+            let mut g = Rng(seed * 0x9E37_79B9_7F4A_7C15 | 7);
+            let len = 10 + g.below(50) as usize;
+            let mut code = program(&mut g, len);
+            code.truncate(len);
+            // counted loops back to random earlier places (not into a delay slot): BGTZ c,
+            // back with c's decrement in its slot (whatever jumps where, every round
+            // through the branch counts down)
+            for c in 13..16u32 {
+                let k = 2 + g.below(len as u32 - 3) as usize;
+                if kind(code[k - 1]) == K::Branch || kind(code[k]) == K::Branch || kind(code[k + 1]) == K::Branch { continue; }
+                let mut to = g.below(k as u32) as usize;
+                while to > 0 && kind(code[to - 1]) == K::Branch { to -= 1; }
+                code[k] = i(0x07, c, 0, (to as i32 - k as i32 - 1) as u32);
+                code[k + 1] = i(0x09, c, c, 0xFFFF);
+            }
+            let end = BASE + 4 * len as u32;
+            code.extend([2 << 26 | (end >> 2 & 0x03FF_FFFF), 0]);
+            let mut g2 = Rng(seed);
+            let (mut a, mut ra) = setup(&mut g2, &code);
+            let mut g2 = Rng(seed);
+            let (mut b, mut rb) = setup(&mut g2, &code);
+            for c in 13..16 { let v = g.below(6) as u128; a.gpr[c] = v; b.gpr[c] = v; }
+            let slice = [1, 7, 64, 256][seed as usize % 4];
+            let mut jit = Jit::new();
+            jit.hot = 1;
+            let mut k = 0;
+            while b.pc != end && k < 100_000 { b.run_jit(&mut rb, &mut jit, slice); k += 1; }
+            let ctx = format!("seed {seed} slice {slice}: {:08X?}", code);
+            assert_eq!(b.pc, end, "{ctx}");
+            let mut k = 0;
+            while a.cycles < b.cycles && k < 1_000_000 { a.step(&mut ra); k += 1; }
+            let apc = if a.pc == end + 4 { end } else { a.pc };
+            assert_eq!((apc, a.cycles, a.cop0[COUNT]), (b.pc, b.cycles, b.cop0[COUNT]), "{ctx}");
+            for r in 0..32 { assert_eq!(a.gpr[r], b.gpr[r], "r{r} {ctx}"); }
+            assert_eq!((a.hi, a.lo, a.sa), (b.hi, b.lo, b.sa), "{ctx}");
+            assert_eq!((a.fpr, a.fcr31, a.acc), (b.fpr, b.fcr31, b.acc), "fpu {ctx}");
+            assert!(ra.0 == rb.0, "memory {ctx}");
+            runs += jit.runs;
+            steps += a.cycles;
+            multi += jit.blocks.iter().filter(|b| b.words.iter().filter(|&&w| kind(w) == K::Branch).count() > 1).count();
+        }
+        // (blocks did run on past branches)
+        assert!(multi > 300, "only {multi} superblocks");
+        let _ = (runs, steps);
+    }
+
+    /// 0497: a loop polling I/O (loads the interpreter does) with work between, in two
+    /// blocks, links block to block (it went back to the dispatcher after every load) and
+    /// ends as the interpreter does
+    #[test]
+    fn io_loads_keep_blocks_linked() {
+        // BASE: LW r2, 0(r10) (I/O); ADDIU r4, r4, 1; BEQ r4, r5, END; NOP; J BASE+24; NOP
+        // BASE+24: LW r3, 4(r10); SW r3, 0(r9) (not pure); ADDIU r20, r20, -1;
+        //       BNE r20, r0, BASE; NOP; J END; NOP; END: J END; NOP
+        let end = BASE + 52;
+        let code = [i(0x23, 10, 2, 0), i(0x09, 4, 4, 1), i(0x04, 4, 5, 10), 0,
+            2 << 26 | ((BASE + 24) >> 2 & 0x03FF_FFFF), 0, i(0x23, 10, 3, 4), i(0x2B, 9, 3, 0), i(0x09, 20, 20, 0xFFFF),
+            i(0x05, 20, 0, 0xFFF6), 0, 2 << 26 | (end >> 2 & 0x03FF_FFFF), 0, 2 << 26 | (end >> 2 & 0x03FF_FFFF), 0];
+        let load = |ram: &mut Ram| { for (k, w) in code.iter().enumerate() { ram.write32(0x1000 + 4 * k as u32, *w); } ram.write32(0x30_0000, 7); ram.write32(0x30_0004, 9); };
+        let (mut ra, mut rb) = (Ram(vec![0; 0x40_0000]), Ram(vec![0; 0x40_0000]));
+        load(&mut ra);
+        load(&mut rb);
+        let (mut a, mut b) = (R5900::new(), R5900::new());
+        for c in [&mut a, &mut b] { c.jump(BASE); c.gpr[9] = 0x8010_0000; c.gpr[10] = 0x8030_0000; c.gpr[20] = 2000; c.gpr[5] = 1 << 40; }
+        let mut jit = Jit::new();
+        jit.hot = 1;
+        let mut k = 0;
+        while b.pc != end && k < 10_000 { b.run_jit(&mut rb, &mut jit, 256); k += 1; }
+        assert_eq!(b.pc, end);
+        while a.cycles < b.cycles { a.step(&mut ra); }
+        let apc = if a.pc == end + 4 { end } else { a.pc };
+        assert_eq!((apc, a.cycles, a.gpr[2], a.gpr[3], a.gpr[4]), (b.pc, b.cycles, b.gpr[2], b.gpr[3], b.gpr[4]));
+        assert!(ra.0 == rb.0);
+        // 4000 blocks: nearly all entered through links (a dispatcher pass a slice)
+        assert!(jit.linked > 3000, "linked {} of {} runs", jit.linked, jit.runs);
+    }
+
+    /// 0497: a load that raises an interrupt (INTC_STAT's INT0 read) still ends the run
+    /// of linked blocks: the interrupt is taken straight after its block
+    #[test]
+    fn an_interrupting_load_ends_the_linked_run() {
+        struct IntRam(Ram);
+        impl EeBus for IntRam {
+            fn read8(&mut self, pa: u32) -> u8 { self.0.read8(pa) }
+            fn read16(&mut self, pa: u32) -> u16 { self.0.read16(pa) }
+            fn read32(&mut self, pa: u32) -> u32 { if pa >= 0x40_0000 { 4 } else { self.0.read32(pa) } }
+            fn write8(&mut self, pa: u32, v: u8) { self.0.write8(pa, v) }
+            fn write16(&mut self, pa: u32, v: u16) { self.0.write16(pa, v) }
+            fn write32(&mut self, pa: u32, v: u32) { self.0.write32(pa, v) }
+            fn cop2_vf_read(&mut self, reg: u32) -> u128 { self.0.cop2_vf_read(reg) }
+            fn cop2_vf_write(&mut self, reg: u32, v: u128) { self.0.cop2_vf_write(reg, v) }
+            fn jit_mem(&mut self) -> Option<JitMem> { self.0.jit_mem() }
+            fn int0_on_read(&mut self, pa: u32) -> bool { pa == 0x1000_F000 }
+        }
+        // BASE: LW r2, 0(r10) (r10 = 0xB000_F000: INT0 on read); ADDIU r4, 1; J BASE+16;
+        // NOP; BASE+16: ADDIU r5, 1; ADDIU r6, 1; J BASE; NOP
+        let code = [i(0x23, 10, 2, 0), i(0x09, 4, 4, 1), 2 << 26 | ((BASE + 16) >> 2 & 0x03FF_FFFF), 0,
+            i(0x09, 5, 5, 1), i(0x09, 6, 6, 1), 2 << 26 | (BASE >> 2 & 0x03FF_FFFF), 0];
+        let mut ram = IntRam(Ram(vec![0; 0x40_0000]));
+        for (k, w) in code.iter().enumerate() { ram.write32(0x1000 + 4 * k as u32, *w); }
+        let mut c = R5900::new();
+        c.jump(BASE);
+        c.gpr[10] = 0xB000_F000;
+        let mut jit = Jit::new();
+        jit.hot = 1;
+        // (translated first, interrupts off; then on: the first load raises INT0)
+        c.run_jit(&mut ram, &mut jit, 64);
+        while c.pc != BASE { c.step(&mut ram); }
+        c.set_int0(false);
+        c.cop0[STATUS] = (c.cop0[STATUS] & !(ST_EXL | ST_ERL)) | ST_IE | ST_EIE | IP_INT0;
+        c.run_jit(&mut ram, &mut jit, 256);
+        assert_eq!(c.cop0[EPC], BASE + 16, "taken after the load's block, cause {:08X}", c.cop0[CAUSE]);
+    }
+
     /// A loop that goes round through JR (r21 = its start): the JR's dynamic link cell
     /// carries it on without the dispatcher, and it ends as the interpreter does
     #[test]
@@ -3217,7 +3507,8 @@ mod tests {
             assert!(ra.0 == rb.0, "memory {ctx}");
             total += jit.linked;
         }
-        assert!(total > 300, "only {total} linked runs");
+        // (superblocks: fewer, longer blocks)
+        assert!(total > 150, "only {total} linked runs");
     }
 
     #[test]
@@ -3407,7 +3698,7 @@ mod tests {
         }
         assert!(ran > 200, "only {ran} blocks translated in the background");
         // (their exits are known: they link to each other)
-        assert!(linked > 300, "only {linked} linked runs");
+        assert!(linked > 150, "only {linked} linked runs");
     }
 
     /// A background translation that comes back after its block was translated again

@@ -63,6 +63,8 @@ pub struct Vu {
     pub div_in: u16,
     pub div_out: u32,
     pub div_in_loaded: bool,
+    #[serde(skip, default = "zero_op_hits")]
+    pub op_hits: [u64; 64],
 }
 
 impl Default for Vu {
@@ -84,6 +86,7 @@ impl Vu {
             div_in: 0,
             div_out: 0,
             div_in_loaded: false,
+            op_hits: [0; 64],
         }
     }
 
@@ -211,6 +214,8 @@ impl Vu {
         let vs_idx = ((instr >> 11) & 0x1F) as usize;
         let vd_idx = ((instr >> 6) & 0x1F) as usize;
         let funct = instr & 0x3F;
+
+        self.op_hits[funct as usize] += 1;
 
         let vs = self.vpr[vs_idx];
         let vt = self.vt_lanes(vt_idx, e);
@@ -599,7 +604,11 @@ impl Vu {
             // --- Single-lane Reciprocal / RSQ / Move ---
             0x30 | 0x31 | 0x32 | 0x33 | 0x34 | 0x35 | 0x36 => {
                 let de = vs_idx & 7;
-                let src_val = vt[de];
+                let src_val = if funct == 0x33 {
+                    vt[de]
+                } else {
+                    self.vpr[vt_idx][e & 7]
+                };
                 self.acc_lo = vt;
                 match funct {
                     0x30 => { // VRCP
@@ -623,7 +632,7 @@ impl Vu {
                         self.vpr[vd_idx][de] = (self.div_out >> 16) as u16;
                     }
                     0x33 => { // VMOV
-                        self.vpr[vd_idx][de] = vt[de];
+                        self.vpr[vd_idx][de] = src_val;
                     }
                     0x34 => { // VRSQ
                         self.div_in_loaded = false;
@@ -644,7 +653,11 @@ impl Vu {
                 }
             }
             0x37 => {} // VNOP
-            _ => {}
+            _ => super::log_unhandled_rsp("vu", 0, instr),
         }
     }
 }
+
+    pub fn zero_op_hits() -> [u64; 64] {
+        [0; 64]
+    }

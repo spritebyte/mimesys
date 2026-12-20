@@ -93,6 +93,13 @@ impl N64Bus {
             self.pi.bsd_dom1_rls = (pi_cfg >> 20) & 0x03;
         }
 
+        // Real IPL3 relocates its stage-2 loader (ROM 0x4C0..0x764) to RDRAM 0x000..0x2A4
+        // before jumping to the game entry point. Games like Diddy Kong Racing verify
+        // that RDRAM[0x200] contains the CIC-6103 instruction 0xAC29_0000 (ROM[0x6C0]).
+        if self.rom.len() >= 0x764 {
+            self.rdram[0x000..0x2A4].copy_from_slice(&self.rom[0x4C0..0x764]);
+        }
+
         // 3. Resolve entry point (adjusting for CIC 6103 / 6106) and load first 1 MB of ROM
         let raw_entry = if self.rom.len() >= 12 { be32(&self.rom, 8) } else { 0x8000_0400 };
         let entry = raw_entry.wrapping_sub(self.cic.entry_offset());

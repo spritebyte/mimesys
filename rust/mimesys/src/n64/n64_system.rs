@@ -132,29 +132,28 @@ impl System for N64System {
         if (m & pad::RS_RIGHT) != 0 { p1_c |= 1 << 0; }
 
          for i in 0..4 {
-     let z_ex = match i { 0 => p1_z, 1 => p2_z, _ => false };
-     let c_ex = if i == 0 { p1_c } else { self.c_stick_btns[i] };
-     let mut btn = Self::pack_pad(pads[i], z_ex, c_ex);
+            let z_ex = match i { 0 => p1_z, 1 => p2_z, _ => false };
+            let c_ex = if i == 0 { p1_c } else { self.c_stick_btns[i] };
+            let mut btn = Self::pack_pad(pads[i], z_ex, c_ex);
 
-     let (px, py) = self.phys_stick[i];
-     if px != 0 || py != 0 {
-         self.bus.pif.ports[i].stick_x = px;
-         self.bus.pif.ports[i].stick_y = py;
-     } else {
-         let dx = (pads[i].right as i8) - (pads[i].left as i8);
-         let dy = (pads[i].up as i8) - (pads[i].down as i8);
-         let mag = if dx != 0 && dy != 0 { 57 } else { 80 };
-         self.bus.pif.ports[i].stick_x = dx * mag;
-         self.bus.pif.ports[i].stick_y = dy * mag;
-         btn &= !0x0F00;
-     }
+            let (px, py) = self.phys_stick[i];
+            if px != 0 || py != 0 {
+                self.bus.pif.ports[i].stick_x = px;
+                self.bus.pif.ports[i].stick_y = py;
+            } else {
+                let dx = (pads[i].right as i8) - (pads[i].left as i8);
+                let dy = (pads[i].up as i8) - (pads[i].down as i8);
+                let mag = if dx != 0 && dy != 0 { 57 } else { 80 };
+                self.bus.pif.ports[i].stick_x = dx * mag;
+                self.bus.pif.ports[i].stick_y = dy * mag;
+                btn &= !0x0F00;
+            }
 
-     if i > 0 && (btn != 0 || self.bus.pif.ports[i].stick_x != 0 || self.bus.pif.ports[i].stick_y != 0) {
-         self.bus.pif.ports[i].connected = true;
-     }
-     self.bus.pif.ports[i].buttons = btn;
- }
-
+            if i > 0 && (btn != 0 || self.bus.pif.ports[i].stick_x != 0 || self.bus.pif.ports[i].stick_y != 0) {
+                self.bus.pif.ports[i].connected = true;
+            }
+            self.bus.pif.ports[i].buttons = btn;
+        }
     }
 
     fn set_extra_input(&mut self, ext: u32) {
@@ -422,7 +421,19 @@ mod tests {
                     sys.bus.pif.si_dma_count,
                 );
             }
+        if f == 449 {
+         sys.bus.rsp.vu.op_hits.fill(0);
+     }
         }
+     if std::env::var_os("N64_DIAG").is_some() {
+         print!("VU_OPS:");
+         for (op, &cnt) in sys.bus.rsp.vu.op_hits.iter().enumerate() {
+             if cnt > 0 {
+                 print!(" {op:02X}={cnt}");
+             }
+         }
+         println!();
+     }
 
         if let Ok(out) = std::env::var("N64_SHOT") {
             let w = sys.bus.vi.fb_width;
