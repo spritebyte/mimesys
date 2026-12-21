@@ -152,6 +152,33 @@ impl Rsp {
         let is_imem = (self.mem_addr & 0x1000) != 0;
         let mut mem_off = (self.mem_addr & 0x0FF8) as usize;
         let mut dram_off = (self.dram_addr & 0x00FF_FFF8) as usize;
+
+        if to_sp && is_imem && std::env::var_os("N64_DIAG").is_some() {
+            static IMEM_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = IMEM_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n < 8 {
+                let mut words = [0u32; 4];
+                for i in 0..4 {
+                    let o = dram_off + i * 4;
+                    if o + 4 <= rdram.len() {
+                        words[i] = u32::from_be_bytes([rdram[o], rdram[o + 1], rdram[o + 2], rdram[o + 3]]);
+                    }
+                }
+                println!(
+                    "SP_DMA_IMEM#{n} mem={mem_off:04X} dram={dram_off:06X} len={length:X} cnt={count} w={:08X} {:08X} {:08X} {:08X}",
+                    words[0], words[1], words[2], words[3]
+                );
+                if n == 0 {
+                    print!("  OSTASK@FC0:");
+                    for off in (0xFC0..0x1000).step_by(4) {
+                        print!(" {:08X}", self.read_dmem32(off));
+                    }
+                    println!();
+                }
+            }
+        }
+
+
         let sp_buf = if is_imem { &mut self.imem } else { &mut self.dmem };
 
         for r in 0..count {
@@ -197,39 +224,6 @@ impl Rsp {
             3 => self.dma(val, false, rdram), // SP_WR_LEN: SP -> RDRAM
             4 => {
                 if (val & (1 << 0)) != 0 { self.status &= !SP_STATUS_HALT; }
-                                    static GFX_DUMPED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                    if std::env::var_os("N64_DIAG").is_some()
-                        && self.steps_executed > 16_500_000
-                        && self.read_dmem32(0xFC0) == 1
-                        && !GFX_DUMPED.swap(true, std::sync::atomic::Ordering::Relaxed)
-                    {
-                        let dl = self.read_dmem32(0xFF0) & 0x00FF_FFFF;
-                        let dl_sz = self.read_dmem32(0xFF4);
-                        let ucode = self.read_dmem32(0xFD0);
-                        println!("DKR_3D_GFX ucode={ucode:08X} dl={dl:08X} sz={dl_sz:X}");
-                        for i in 0..80usize {
-                            let o = dl as usize + i * 8;
-                            if o + 8 > rdram.len() { break; }
-                            let w0 = u32::from_be_bytes([rdram[o], rdram[o+1], rdram[o+2], rdram[o+3]]);
-                            let w1 = u32::from_be_bytes([rdram[o+4], rdram[o+5], rdram[o+6], rdram[o+7]]);
-                            println!("  DL[{i:02}] {w0:08X} {w1:08X}");
-                            let op = w0 >> 24;
-                            if op == 0x01 || op == 0x03 || (op == 0x05 && i == 51) {
-                                let ma = (w1 & 0x00FF_FFFF) as usize;
-                                if ma + 64 <= rdram.len() {
-                                    print!("    MEM@{ma:06X}:");
-                                    for k in 0..16 {
-                                        let mo = ma + k * 4;
-                                        let mw = u32::from_be_bytes([rdram[mo], rdram[mo+1], rdram[mo+2], rdram[mo+3]]);
-                                        print!(" {mw:08X}");
-                                    }
-                                    println!();
-                                }
-                            }
-                            if op == 0xB8 || op == 0xDF { break; }
-                        }
-                    }
-
                 if (val & (1 << 1)) != 0 { self.status |= SP_STATUS_HALT; }
                 if (val & (1 << 2)) != 0 { self.status &= !SP_STATUS_BROKE; }
                 if (val & (1 << 3)) != 0 { mi.clear_intr(MI_INTR_SP); }
@@ -249,6 +243,12 @@ impl Rsp {
                 for (clr, set, mask) in PAIRS {
                     if (val & (1 << clr)) != 0 { self.status &= !mask; }
                     if (val & (1 << set)) != 0 { self.status |= mask; }
+                }
+                if (val & (1 << 10)) != 0 && std::env::var_os("N64_DIAG").is_some() {
+                    static YIELD_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    if YIELD_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                        println!("SP_YIELD_REQ status={:08X} pc={:03X}", self.status, self.pc);
+                    }
                 }
             }
             7 => self.semaphore = 0,
@@ -315,18 +315,6 @@ impl Rsp {
                     self.next_pc = target;
                 }
                 0x0D => { // BREAK
-                    static TASK_LOG: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    if std::env::var_os("N64_DIAG").is_some()
-                        && TASK_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6
-                    {
-                        let task_type = self.read_dmem32(0xFC0);
-                        let ucode_addr = self.read_dmem32(0xFD0);
-                        let dl_addr = self.read_dmem32(0xFF0);
-                        println!(
-                            "RSP_BREAK type={task_type} ucode={ucode_addr:08X} dl={dl_addr:08X} pc={cur_pc:03X} status={:08X}",
-                            self.status
-                        );
-                    }
                     self.status |= SP_STATUS_HALT | SP_STATUS_BROKE;
                     if (self.status & SP_STATUS_INTR_BREAK) != 0 {
                         mi.raise_intr(MI_INTR_SP);

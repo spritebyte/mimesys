@@ -93,12 +93,60 @@ impl N64Bus {
             self.pi.bsd_dom1_rls = (pi_cfg >> 20) & 0x03;
         }
 
-        // Real IPL3 relocates its stage-2 loader (ROM 0x4C0..0x764) to RDRAM 0x000..0x2A4
-        // before jumping to the game entry point. Games like Diddy Kong Racing verify
-        // that RDRAM[0x200] contains the CIC-6103 instruction 0xAC29_0000 (ROM[0x6C0]).
-        if self.rom.len() >= 0x764 {
-            self.rdram[0x000..0x2A4].copy_from_slice(&self.rom[0x4C0..0x764]);
+                // 1. Real IPL3 stage-2 relocation into low RDRAM (must happen BEFORE writing 0x300..0x31B)
+        match self.cic {
+            CicChip::Cic6105 => {
+                // CIC-6105 copies ROM[0x554..0x888] -> RDRAM[0x004..0x338]
+                // (populates RDRAM[0x2E8] = 0xC86E_2000 checked by DK64's heap GC)
+                if self.rom.len() >= 0x888 {
+                    self.rdram[0x004..0x338].copy_from_slice(&self.rom[0x554..0x888]);
+                }
+            }
+            _ => {
+                // CIC-6101/6102/6103/6106 copies ROM[0x4C0..0x764] -> RDRAM[0x000..0x2A4]
+                // (populates RDRAM[0x200] = 0xAC29_0000 checked by Diddy Kong Racing)
+                if self.rom.len() >= 0x764 {
+                    self.rdram[0x000..0x2A4].copy_from_slice(&self.rom[0x4C0..0x764]);
+                }
+            }
         }
+
+        // 2. OS boot globals at RDRAM 0x300..0x31B
+        let tv_type: u32 = match self.rom.get(0x3E).copied().unwrap_or(b'E') {
+            b'D' | b'F' | b'I' | b'P' | b'S' | b'U' | b'X' | b'Y' => 0, // PAL
+            _ => 1, // NTSC
+        };
+        let mem_size = self.rdram.len() as u32;
+        let cic_seed = self.cic.seed() as u32;
+
+        let mut write_be32 = |off: usize, val: u32| {
+            self.rdram[off..off + 4].copy_from_slice(&val.to_be_bytes());
+        };
+        write_be32(0x300, tv_type);
+        write_be32(0x304, 0);
+        write_be32(0x308, 0xB000_0000);
+        write_be32(0x30C, 0);
+        write_be32(0x310, cic_seed);
+        write_be32(0x314, 0);
+        write_be32(0x318, mem_size);
+
+        // 3. CIC-specific IPL3 leftovers
+        match self.cic {
+            CicChip::Cic6103 => {
+                // CIC-6103 clears DMEM/IMEM to 0xFF and leaves 0x0000_17D7 (6103) at IMEM[0]
+                // (checked by Banjo-Kazooie's ucode_load before loading rspboot)
+                self.rsp.dmem.fill(0xFF);
+                self.rsp.imem.fill(0xFF);
+                self.rsp.imem[0..4].copy_from_slice(&0x0000_17D7u32.to_be_bytes());
+            }
+            CicChip::Cic6105 => {
+                write_be32(0x3F0, mem_size);
+                write_be32(0x2FE1C0, 0xAD17_0014); // DK64 boot check
+                write_be32(0x2FB1F4, 0xAD09_0010); // Banjo-Tooie boot check
+            }
+            _ => {}
+        }
+
 
         // 3. Resolve entry point (adjusting for CIC 6103 / 6106) and load first 1 MB of ROM
         let raw_entry = if self.rom.len() >= 12 { be32(&self.rom, 8) } else { 0x8000_0400 };

@@ -106,9 +106,32 @@ impl System for N64System {
             let target = line_start + cycles_per_line;
             while self.cpu.cycles < target {
                 let chunk_end = (self.cpu.cycles + 256).min(target);
+//                while self.cpu.cycles < chunk_end {
+//                    self.cpu.step(&mut self.bus);
+//                }
                 while self.cpu.cycles < chunk_end {
-                    self.cpu.step(&mut self.bus);
-                }
+    let prev_pc = self.cpu.pc as u32;
+    let old_w = if self.current_frame < 65 {
+        u32::from_be_bytes([
+            self.bus.rdram[0x2820C0], self.bus.rdram[0x2820C1],
+            self.bus.rdram[0x2820C2], self.bus.rdram[0x2820C3],
+        ])
+    } else { 0 };
+    self.cpu.step(&mut self.bus);
+    if self.current_frame < 65 && std::env::var_os("N64_DIAG").is_some() {
+        let new_w = u32::from_be_bytes([
+            self.bus.rdram[0x2820C0], self.bus.rdram[0x2820C1],
+            self.bus.rdram[0x2820C2], self.bus.rdram[0x2820C3],
+        ]);
+        if new_w != old_w {
+            println!(
+                "BK_WATCH frame={} PC={prev_pc:08X} [2820C0]: {old_w:08X} -> {new_w:08X}",
+                self.current_frame
+            );
+        }
+    }
+}
+
                 if !self.bus.rsp.is_halted() {
                     self.bus.step_rsp(170);
                 }
@@ -380,6 +403,8 @@ mod tests {
     #[test]
     #[ignore]
     fn n64_rom_boot() {
+        let mut last_dp = 0u64;
+        let mut dp_stall = 0u32;
         let Ok(rom_path) = std::env::var("N64_ROM") else {
             eprintln!("Set N64_ROM=/path/to/rom.z64");
             return;
@@ -401,6 +426,21 @@ mod tests {
 
         for f in 0..frames {
             sys.run_frame(0);
+            let cur_dp = sys.bus.rdp.sync_full_count as u64; // or whichever field prints `dp=`
+            if cur_dp > 0 && cur_dp == last_dp {
+                dp_stall += 1;
+                if dp_stall == 60 {
+                    println!(
+                        "=== DP STALLED @ frame={f} dp={cur_dp} ai={} rsp={} MI={:02X}/{:02X} ===",
+                        sys.bus.ai.dma_count, sys.bus.rsp.steps_executed, sys.bus.mi.intr, sys.bus.mi.mask
+                    );
+                    break;
+                }
+            } else {
+                last_dp = cur_dp;
+                dp_stall = 0;
+            }
+
             if f == 0 || (f + 1) % 30 == 0 {
                 println!(
                     "frame {:>4}: PC={:08X} SR={:08X} MI={:02X}/{:02X} VI=(st={:X} org={:06X} w={}) rsp={} ai={} dp={} tris={} rects={} pi_dma={} si_dma={}",
@@ -425,15 +465,92 @@ mod tests {
          sys.bus.rsp.vu.op_hits.fill(0);
      }
         }
-     if std::env::var_os("N64_DIAG").is_some() {
-         print!("VU_OPS:");
-         for (op, &cnt) in sys.bus.rsp.vu.op_hits.iter().enumerate() {
-             if cnt > 0 {
-                 print!(" {op:02X}={cnt}");
-             }
-         }
-         println!();
-     }
+
+            print!("  IMEM[0..20]:");
+    for a in (0..0x20usize).step_by(4) {
+        let m = &sys.bus.rsp.imem;
+        print!(" {:08X}", u32::from_be_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]]));
+    }
+    println!();
+
+if std::env::var_os("N64_DIAG").is_some() {
+    let cpu_pc = sys.cpu.pc as u32;
+    println!("=== CPU STUCK @ PC={cpu_pc:08X} SR={:08X} ===", sys.cpu.cop0.status());
+    let base = (cpu_pc & 0x007F_FFFC).saturating_sub(0x40) as usize;
+    for off in (0..0x60).step_by(4) {
+        let a = base + off;
+        if a + 4 <= sys.bus.rdram.len() {
+            let r = &sys.bus.rdram;
+            let ins = u32::from_be_bytes([r[a], r[a + 1], r[a + 2], r[a + 3]]);
+            println!("  {:08X}: {ins:08X}", 0x8000_0000u32 + a as u32);
+        }
+    }
+    print!("  CPU GPR:");
+    for g in 1..32 {
+        if sys.cpu.gpr[g] != 0 {
+            print!(" r{g}={:08X}", sys.cpu.gpr[g] as u32);
+        }
+    }
+        let r = &sys.bus.rdram;
+    let rd32 = |a: usize| u32::from_be_bytes([r[a], r[a + 1], r[a + 2], r[a + 3]]);
+
+    // 1. For DK64: dump 806116C0..80611788 (the check that sets $t6/$t7 -> $s3=1)
+    if (sys.cpu.pc as u32) >= 0x8060_0000 {
+        println!("=== DK64 806116C0..80611788 ===");
+        for a in (0x6116C0..0x611788usize).step_by(4) {
+            println!("  {:08X}: {:08X}", 0x8000_0000u32 + a as u32, rd32(a));
+        }
+    }
+
+    // 2. For Banjo-Kazooie: locate rspboot (0x20010FC0 = `addi $1, $0, 0xFC0`) in RDRAM & ROM
+    if (sys.cpu.pc as u32) == 0x8024_0828 || (sys.cpu.pc as u32) == 0x8024_082C {
+        print!("BK_RSPBOOT_RDRAM:");
+        for a in (0..r.len()).step_by(4) {
+            if rd32(a) == 0x2001_0FC0 {
+                print!(" {:06X}", a);
+            }
+        }
+        println!();
+        let rom = &sys.bus.rom;
+        print!("BK_RSPBOOT_ROM:");
+        for a in (0..rom.len().saturating_sub(4)).step_by(4) {
+            if u32::from_be_bytes([rom[a], rom[a + 1], rom[a + 2], rom[a + 3]]) == 0x2001_0FC0 {
+                print!(" {:06X}", a);
+            }
+        }
+        println!();
+        println!(
+            "BK_AROUND_2820C0: 282000={:08X} 282080={:08X} 2820C0={:08X} 2821C0={:08X} 283000={:08X}",
+            rd32(0x282000), rd32(0x282080), rd32(0x2820C0), rd32(0x2821C0), rd32(0x283000)
+        );
+    }
+
+
+    let rsp_pc = sys.bus.rsp.pc & 0xFFC;
+    println!(
+        "=== RSP PC={rsp_pc:03X} status={:08X} DPC=(st={:08X} end={:08X} cur={:08X} stat={:08X}) ===",
+        sys.bus.rsp.status,
+        sys.bus.rdp.read_dpc_reg(0),
+        sys.bus.rdp.read_dpc_reg(1),
+        sys.bus.rdp.read_dpc_reg(2),
+        sys.bus.rdp.read_dpc_reg(3),
+    );
+    let rbase = rsp_pc.saturating_sub(0x20) as usize;
+    for off in (0..0x40).step_by(4) {
+        let a = (rbase + off) & 0xFFC;
+        let m = &sys.bus.rsp.imem;
+        let ins = u32::from_be_bytes([m[a], m[a + 1], m[a + 2], m[a + 3]]);
+        println!("  IMEM {a:03X}: {ins:08X}");
+    }
+    print!("  RSP GPR:");
+    for g in 1..32 {
+        if sys.bus.rsp.gpr[g] != 0 {
+            print!(" r{g}={:08X}", sys.bus.rsp.gpr[g]);
+        }
+    }
+    println!();
+}
+
 
         if let Ok(out) = std::env::var("N64_SHOT") {
             let w = sys.bus.vi.fb_width;

@@ -226,6 +226,9 @@ impl Pif {
 
         // CIC-6105 challenge/response (`ctrl & 0x02`)
         if (ctrl & 0x02) != 0 {
+            if std::env::var_os("N64_DIAG").is_some() {
+                println!("PIF_CIC6105_CHALLENGE");
+            }
             self.run_cic6105_challenge();
             self.ram[63] &= !0x02;
             self.joybus_ready = false;
