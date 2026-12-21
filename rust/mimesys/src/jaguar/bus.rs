@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use crate::common::cpu::m68000::M68kBus;
+use crate::jaguar::jrisc::JriscState;
 
 pub const DRAM_SIZE: usize = 2 * 1024 * 1024; // 2 MB
 pub const GPU_RAM_SIZE: usize = 4 * 1024;     // 4 KB (0xF03000..0xF03FFF)
@@ -50,15 +51,11 @@ pub struct JaguarBus {
     // GPU / DSP local SRAM + basic control registers (placeholders until Phase 2/5)
     #[serde(with = "serde_bytes")]
     pub gpu_ram: Vec<u8>,
-    pub gpu_flags: u32, // 0xF02100
-    pub gpu_pc: u32,    // 0xF02110
-    pub gpu_ctrl: u32,  // 0xF02114
+    pub gpu: JriscState,
+    pub dsp: JriscState,
 
     #[serde(with = "serde_bytes")]
     pub dsp_ram: Vec<u8>,
-    pub dsp_flags: u32, // 0xF1A100
-    pub dsp_pc: u32,    // 0xF1A110
-    pub dsp_ctrl: u32,  // 0xF1A114
 
     // Jerry I/O
     pub joy_write: u16, // 0xF14000
@@ -68,11 +65,10 @@ pub struct JaguarBus {
     pub jpit4: u16,
     pub ntsc: bool,
 
-    // Bring-up telemetry
-    #[serde(skip)]
-    pub gpu_starts: u32,
-    #[serde(skip)]
-    pub dsp_starts: u32,
+    pub vp: u16,
+    pub ob: [u16; 4],
+    pub opflag: bool,
+
     #[serde(skip)]
     pub blitter_cmds: u32,
     #[serde(skip)]
@@ -107,23 +103,18 @@ impl JaguarBus {
             int2_held: false,
             clut: vec![0; CLUT_ENTRIES],
             gpu_ram: vec![0; GPU_RAM_SIZE],
-            gpu_flags: 0,
-            gpu_pc: 0x00F0_3000,
-            gpu_ctrl: 0,
             dsp_ram: vec![0; DSP_RAM_SIZE],
-            dsp_flags: 0,
-            dsp_pc: 0x00F1_B000,
-            dsp_ctrl: 0,
             joy_write: 0x8000,
             jpit1: 0,
             jpit2: 0,
             jpit3: 0,
             jpit4: 0,
             ntsc: true,
-            gpu_starts: 0,
-            dsp_starts: 0,
             blitter_cmds: 0,
             olp_writes: 0,
+            vp: 0, ob: [0; 4], opflag: false,
+            gpu: JriscState::new(false),
+            dsp: JriscState::new(true),
         }
     }
 
@@ -142,12 +133,13 @@ impl JaguarBus {
         self.int1_enable = 0;
         self.int1_pending = 0;
         self.int2_held = false;
-        self.gpu_ctrl = 0;
-        self.dsp_ctrl = 0;
-        self.gpu_starts = 0;
-        self.dsp_starts = 0;
         self.blitter_cmds = 0;
         self.olp_writes = 0;
+        self.vp = 0;
+        self.ob = [0; 4];
+        self.opflag = false;
+        self.gpu.reset(false);
+        self.dsp.reset(true);
     }
 
     #[inline]
@@ -187,18 +179,20 @@ impl JaguarBus {
             0x0002 => self.memcon2,
             0x0004 => self.hc,
             0x0006 => self.vc,
+            0x0010 => self.ob[0],
+            0x0012 => self.ob[1],
+            0x0014 => self.ob[2],
+            0x0016 => self.ob[3],
             0x0020 => (self.olp & 0xFFFF) as u16, // OLP low word at F00020
             0x0022 => (self.olp >> 16) as u16,    // OLP high word at F00022
             0x0028 => self.vmode,
             0x00E0 => self.int1_pending & 0x1F,   // INT1 read: pending interrupt bits
             0x0400..=0x05FE => self.clut[((off - 0x0400) >> 1) as usize],
             // GPU registers (32-bit big-endian accessed as two 16-bit words by 68k)
-            0x2100 => (self.gpu_flags >> 16) as u16,
-            0x2102 => (self.gpu_flags & 0xFFFF) as u16,
-            0x2110 => (self.gpu_pc >> 16) as u16,
-            0x2112 => (self.gpu_pc & 0xFFFF) as u16,
-            0x2114 => (self.gpu_ctrl >> 16) as u16,
-            0x2116 => (self.gpu_ctrl & 0xFFFF) as u16,
+            0x2100..=0x211E => {
+                let v = self.gpu.read_reg32(off - 0x2100, false);
+                if (off & 2) == 0 { (v >> 16) as u16 } else { v as u16 }
+            }
             // Blitter B_CMD status read: bit 0 = 1 means idle
             0x2238 => 0x0000,
             0x223A => 0x0001,
@@ -214,7 +208,7 @@ impl JaguarBus {
     fn write_tom_word(&mut self, off: u32, v: u16) {
         match off {
             0x0000 => self.memcon1 = v,
-            0x0002 => self.memcon2 = v,
+            0x0002 => self.memcon2 = v,            
             0x0020 => {
                 self.olp = (self.olp & 0xFFFF_0000) | (v as u32);
                 self.olp_writes += 1;
@@ -222,12 +216,14 @@ impl JaguarBus {
             0x0022 => {
                 self.olp = (self.olp & 0x0000_FFFF) | ((v as u32) << 16);
             }
+            0x0026 => {} // OBF: Object Processor flag / GPU object resume (wired in Phase 3)
             0x0028 => self.vmode = v,
             0x002A => self.bord1 = v,
             0x002C => self.bord2 = v,
             0x0038 => self.hdb1 = v,
             0x003A => self.hdb2 = v,
             0x003C => self.hde = v,
+            0x003E => self.vp = v,
             0x0046 => self.vdb = v,
             0x0048 => self.vde = v,
             0x004E => self.vi = v,
@@ -245,16 +241,16 @@ impl JaguarBus {
             }
             0x0400..=0x05FE => self.clut[((off - 0x0400) >> 1) as usize] = v,
             // GPU registers
-            0x2100 => self.gpu_flags = (self.gpu_flags & 0x0000_FFFF) | ((v as u32) << 16),
-            0x2102 => self.gpu_flags = (self.gpu_flags & 0xFFFF_0000) | (v as u32),
-            0x2110 => self.gpu_pc = (self.gpu_pc & 0x0000_FFFF) | ((v as u32) << 16),
-            0x2112 => self.gpu_pc = (self.gpu_pc & 0xFFFF_0000) | (v as u32),
-            0x2114 => self.gpu_ctrl = (self.gpu_ctrl & 0x0000_FFFF) | ((v as u32) << 16),
-            0x2116 => {
-                let was_running = (self.gpu_ctrl & 1) != 0;
-                self.gpu_ctrl = (self.gpu_ctrl & 0xFFFF_0000) | (v as u32);
-                if !was_running && (self.gpu_ctrl & 1) != 0 {
-                    self.gpu_starts += 1;
+            0x2100..=0x211E => {
+                let reg = (off - 0x2100) & !3;
+                let cur = self.gpu.read_reg32(reg, false);
+                let next = if (off & 2) == 0 {
+                    (cur & 0x0000_FFFF) | ((v as u32) << 16)
+                } else {
+                    (cur & 0xFFFF_0000) | (v as u32)
+                };
+                if let Some(irq) = self.gpu.write_reg32(reg, next, false) {
+                    self.raise_tom_irq(irq);
                 }
             }
             0x223A => self.blitter_cmds += 1, // B_CMD low word trigger
@@ -278,12 +274,10 @@ impl JaguarBus {
                 if self.ntsc { 0xFF1F } else { 0xFF0F }
             }
             // DSP registers
-            0xA100 => (self.dsp_flags >> 16) as u16,
-            0xA102 => (self.dsp_flags & 0xFFFF) as u16,
-            0xA110 => (self.dsp_pc >> 16) as u16,
-            0xA112 => (self.dsp_pc & 0xFFFF) as u16,
-            0xA114 => (self.dsp_ctrl >> 16) as u16,
-            0xA116 => (self.dsp_ctrl & 0xFFFF) as u16,
+            0xA100..=0xA122 => {
+                let v = self.dsp.read_reg32(off - 0xA100, true);
+                if (off & 2) == 0 { (v >> 16) as u16 } else { v as u16 }
+            }
             // DSP local SRAM (8 KB)
             0xB000..=0xCFFE => {
                 let i = (off - 0xB000) as usize;
@@ -300,16 +294,16 @@ impl JaguarBus {
             0x0004 => self.jpit3 = v,
             0x0006 => self.jpit4 = v,
             0x4000 => self.joy_write = v,
-            0xA100 => self.dsp_flags = (self.dsp_flags & 0x0000_FFFF) | ((v as u32) << 16),
-            0xA102 => self.dsp_flags = (self.dsp_flags & 0xFFFF_0000) | (v as u32),
-            0xA110 => self.dsp_pc = (self.dsp_pc & 0x0000_FFFF) | ((v as u32) << 16),
-            0xA112 => self.dsp_pc = (self.dsp_pc & 0xFFFF_0000) | (v as u32),
-            0xA114 => self.dsp_ctrl = (self.dsp_ctrl & 0x0000_FFFF) | ((v as u32) << 16),
-            0xA116 => {
-                let was_running = (self.dsp_ctrl & 1) != 0;
-                self.dsp_ctrl = (self.dsp_ctrl & 0xFFFF_0000) | (v as u32);
-                if !was_running && (self.dsp_ctrl & 1) != 0 {
-                    self.dsp_starts += 1;
+            0xA100..=0xA122 => {
+                let reg = (off - 0xA100) & !3;
+                let cur = self.dsp.read_reg32(reg, true);
+                let next = if (off & 2) == 0 {
+                    (cur & 0x0000_FFFF) | ((v as u32) << 16)
+                } else {
+                    (cur & 0xFFFF_0000) | (v as u32)
+                };
+                if let Some(irq) = self.dsp.write_reg32(reg, next, true) {
+                    self.raise_tom_irq(irq);
                 }
             }
             0xB000..=0xCFFE => {
@@ -321,6 +315,100 @@ impl JaguarBus {
             _ => {}
         }
     }
+
+    pub fn read_phrase(&self, addr: u32) -> u64 {
+        let a = (addr & 0x00FF_FFF8) as usize;
+        let mut b = [0u8; 8];
+        match a {
+            0x000000..=0x1FFFF8 => {
+                if self.romhi() {
+                    b.copy_from_slice(&self.dram[a..a + 8]);
+                } else {
+                    for i in 0..8 { b[i] = self.read_boot_byte(a + i); }
+                }
+            }
+            0x800000..=0xDFFFF8 => {
+                if self.romhi() {
+                    let o = a - 0x800000;
+                    for i in 0..8 { b[i] = self.read_cart_byte(o + i); }
+                } else {
+                    let o = a & (DRAM_SIZE - 8);
+                    b.copy_from_slice(&self.dram[o..o + 8]);
+                }
+            }
+            0xE00000..=0xE3FFF8 => {
+                let o = a - 0xE00000;
+                for i in 0..8 { b[i] = self.read_boot_byte(o + i); }
+            }
+            0xF03000..=0xF03FF8 => {
+                let o = a - 0xF03000;
+                b.copy_from_slice(&self.gpu_ram[o..o + 8]);
+            }
+            _ => {}
+        }
+        u64::from_be_bytes(b)
+    }
+
+    pub fn write_phrase_dram(&mut self, addr: u32, val: u64) {
+        let a = (addr & 0x00FF_FFF8) as usize;
+        let b = val.to_be_bytes();
+        if a <= DRAM_SIZE - 8 && self.romhi() {
+            self.dram[a..a + 8].copy_from_slice(&b);
+        } else if (0xF03000..=0xF03FF8).contains(&a) {
+            let o = a - 0xF03000;
+            self.gpu_ram[o..o + 8].copy_from_slice(&b);
+        }
+    }
+    
+    pub fn read8(&mut self, addr: u32) -> u8 {
+        M68kBus::read_byte(self, addr)
+    }
+
+    pub fn read16(&mut self, addr: u32) -> u16 {
+        M68kBus::read_word(self, addr)
+    }
+
+    pub fn read32(&mut self, addr: u32) -> u32 {
+        let a = addr & 0x00FF_FFFC;
+        match a {
+            0xF02100..=0xF0211C => self.gpu.read_reg32(a - 0xF02100, false),
+            0xF1A100..=0xF1A120 => self.dsp.read_reg32(a - 0xF1A100, true),
+            _ => {
+                let hi = M68kBus::read_word(self, a) as u32;
+                let lo = M68kBus::read_word(self, a + 2) as u32;
+                (hi << 16) | lo
+            }
+        }
+    }
+
+    pub fn write8(&mut self, addr: u32, v: u8) {
+        M68kBus::write_byte(self, addr, v);
+    }
+
+    pub fn write16(&mut self, addr: u32, v: u16) {
+        M68kBus::write_word(self, addr, v);
+    }
+
+    pub fn write32(&mut self, addr: u32, v: u32) {
+        let a = addr & 0x00FF_FFFC;
+        match a {
+            0xF02100..=0xF0211C => {
+                if let Some(irq) = self.gpu.write_reg32(a - 0xF02100, v, false) {
+                    self.raise_tom_irq(irq);
+                }
+            }
+            0xF1A100..=0xF1A120 => {
+                if let Some(irq) = self.dsp.write_reg32(a - 0xF1A100, v, true) {
+                    self.raise_tom_irq(irq);
+                }
+            }
+            _ => {
+                M68kBus::write_word(self, a, (v >> 16) as u16);
+                M68kBus::write_word(self, a + 2, v as u16);
+            }
+        }
+    }
+
 }
 
 impl M68kBus for JaguarBus {
