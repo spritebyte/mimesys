@@ -47,9 +47,10 @@ struct AddrParams {
     px_per_phrase: u32,
     zoffs: u32,
     width: u32,
+    a2_window: bool,
     xadd: u32,
-    yadd1: bool,
     xsign_sub: bool,
+    yadd1: bool,
     ysign_sub: bool,
 }
 
@@ -80,10 +81,11 @@ impl AddrParams {
             px_per_phrase,
             zoffs,
             width,
+            a2_window: ((flags >> 15) & 1) != 0,
             xadd: (flags >> 16) & 3,
-            yadd1: ((flags >> 18) & 1) != 0,
-            xsign_sub: ((flags >> 19) & 1) != 0,
-            ysign_sub: ((flags >> 20) & 1) != 0,
+            yadd1: ((flags >> 18) & 1) != 0,        // Bit 18 = YADD1 ($0004_0000)
+            xsign_sub: ((flags >> 19) & 1) != 0,    // Bit 19 = XSIGNSUB ($0008_0000)
+            ysign_sub: ((flags >> 20) & 1) != 0,    // Bit 20 = YSIGNSUB ($0010_0000)
         }
     }
 
@@ -474,7 +476,12 @@ impl Blitter {
                             a1_y = a1_y.wrapping_add(ystep);
                         }
                     }
-                    2 => {} // XADD0
+                    2 => {
+                        if a1p.yadd1 {
+                            let ystep = if a1p.ysign_sub { -0x1_0000 } else { 0x1_0000 };
+                            a1_y = a1_y.wrapping_add(ystep);
+                        }
+                    }
                     3 => {
                         a1_x = a1_x.wrapping_add(a1_inc_x);
                         a1_y = a1_y.wrapping_add(a1_inc_y);
@@ -485,15 +492,17 @@ impl Blitter {
                     0 | 1 => {
                         let step = if a2p.xsign_sub { -1 } else { 1 };
                         a2_x = a2_x.wrapping_add(step);
-                        if a2p.yadd1 {
-                            let ystep = if a2p.ysign_sub { -1 } else { 1 };
-                            a2_y = a2_y.wrapping_add(ystep);
-                        }
                     }
                     _ => {}
                 }
-                if a2_mask_x != 0 { a2_x &= a2_mask_x; }
-                if a2_mask_y != 0 { a2_y &= a2_mask_y; }
+                if a2p.yadd1 {
+                    let ystep = if a2p.ysign_sub { -1 } else { 1 };
+                    a2_y = a2_y.wrapping_add(ystep);
+                }
+                if a2p.a2_window {
+                    a2_x &= a2_mask_x;
+                    a2_y &= a2_mask_y;
+                }
             }
 
             // Phrase-mode end-of-span alignment before outer step
@@ -523,8 +532,10 @@ impl Blitter {
             if upda2 {
                 a2_x = a2_x.wrapping_add(a2_step_x);
                 a2_y = a2_y.wrapping_add(a2_step_y);
-                if a2_mask_x != 0 { a2_x &= a2_mask_x; }
-                if a2_mask_y != 0 { a2_y &= a2_mask_y; }
+                if a2p.a2_window {
+                    a2_x &= a2_mask_x;
+                    a2_y &= a2_mask_y;
+                }
             }
         }
 

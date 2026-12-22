@@ -68,7 +68,13 @@ impl JriscState {
 
     #[inline]
     pub fn bank(&self) -> usize {
-        if (self.flags & FLAG_REGPAGE) != 0 { 1 } else { 0 }
+        if (self.flags & FLAG_IMASK) != 0 {
+            0
+        } else if (self.flags & FLAG_REGPAGE) != 0 {
+            1
+        } else {
+            0
+        }
     }
 
     /// Latch interrupt `irq` (0..=4 on GPU, 0..=5 on DSP) into CTRL bits 6..=11.
@@ -270,7 +276,6 @@ fn check_interrupt<const IS_DSP: bool>(bus: &mut JaguarBus) -> bool {
         let s = cpu_mut::<IS_DSP>(bus);
         let ret_pc = s.pc.wrapping_sub(2); // Jaguar hardware pushes PC - 2; ISRs add 2
         s.flags |= FLAG_IMASK;
-        s.flags &= !FLAG_REGPAGE;          // Hardware forces register bank 0 for ISR
         s.regs[0][31] = s.regs[0][31].wrapping_sub(4);
         let sp = s.regs[0][31];
         let base = if IS_DSP { 0x00F1_B000 } else { 0x00F0_3000 };

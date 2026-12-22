@@ -278,11 +278,19 @@ impl JaguarBus {
         }
     }
 
-    fn read_jerry_word(&self, off: u32) -> u16 {
+    fn read_jerry_word(&mut self, off: u32) -> u16 {
         match off {
             0x0020 => self.jerry.int_pending & 0x3F,
             0x4000 => self.jerry.read_joystick(),
             0x4002 => self.jerry.read_joybuts(),
+            0x4800..=0x4FFE => {
+                self.jerry.eeprom.clock_bit(0);
+                0
+            }
+            0x5000..=0x57FE => {
+                self.jerry.eeprom.reset_cs();
+                0
+            }
             0xA100..=0xA122 => {
                 let v = self.dsp.read_reg32(off - 0xA100, true);
                 if (off & 2) == 0 { (v >> 16) as u16 } else { v as u16 }
@@ -320,8 +328,8 @@ impl JaguarBus {
                 self.jerry.int_pending &= !((v >> 8) & 0x3F);
             }
             0x4000 => self.jerry.joy_write = v,
-            0x4800 => self.jerry.eeprom.clock_bit(v),
-            0x5000 => self.jerry.eeprom.reset_cs(),
+            0x4800..=0x4FFE => self.jerry.eeprom.clock_bit(v),
+            0x5000..=0x57FE => self.jerry.eeprom.reset_cs(),
             0xA100..=0xA122 => {
                 let reg = (off - 0xA100) & !3;
                 let cur = self.dsp.read_reg32(reg, true);
@@ -334,9 +342,13 @@ impl JaguarBus {
                     self.raise_tom_irq(irq);
                 }
             }
+            0xA148 | 0xA14A => self.jerry.ltxd = v as i16,
             0xA14A => self.jerry.ltxd = v as i16,
+            0xA14C | 0xA14E => self.jerry.rtxd = v as i16,
             0xA14E => self.jerry.rtxd = v as i16,
+            0xA150 | 0xA152 => self.jerry.sclk = (v & 0xFF) as u32,
             0xA152 => self.jerry.sclk = (v & 0xFF) as u32,
+            0xA154 | 0xA156 => self.jerry.smode = (v & 0x3F) as u32,
             0xA156 => self.jerry.smode = (v & 0x3F) as u32,
             0xB000..=0xCFFE => {
                 let i = (off - 0xB000) as usize;
@@ -547,6 +559,8 @@ impl M68kBus for JaguarBus {
             0x000000..=0x1FFFFF if self.romhi() => self.dram[a as usize] = v,
             0x800000..=0x9FFFFF if !self.romhi() => self.dram[(a - 0x800000) as usize] = v,
             0xF03000..=0xF03FFF | 0xF0B000..=0xF0BFFF => self.gpu_ram[(a & 0x0FFF) as usize] = v,
+            0xF14800..=0xF14FFF => self.jerry.eeprom.clock_bit(v as u16),
+            0xF15000..=0xF157FF => self.jerry.eeprom.reset_cs(),
             0xF1B000..=0xF1CFFF => self.dsp_ram[(a - 0xF1B000) as usize] = v,
             0xF00000..=0xF0FFFF => {
                 let off = (a - 0xF00000) & !1;

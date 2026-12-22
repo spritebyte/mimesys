@@ -90,6 +90,7 @@ pub struct Eeprom93c46 {
     bits_in: u8,
     shift_out: u16,
     bits_out: u8,
+    do_bit: u16,
     reading: bool,
     pub dirty: bool,
 }
@@ -109,6 +110,7 @@ impl Eeprom93c46 {
             bits_in: 0,
             shift_out: 0xFFFF,
             bits_out: 0,
+            do_bit: 1,
             reading: false,
             dirty: false,
         }
@@ -120,27 +122,25 @@ impl Eeprom93c46 {
         self.bits_in = 0;
         self.reading = false;
         self.bits_out = 0;
+        self.do_bit = 1;
     }
 
     /// Read DO pin (returned on `JOYSTICK` `0xF14000` bit 0).
     #[inline]
     pub fn read_do(&self) -> u16 {
-        if self.reading && self.bits_out > 0 {
-            (self.shift_out >> 15) & 1
-        } else {
-            1 // Idle / write-complete ready
-        }
+        self.do_bit & 1
     }
 
     /// GPIO0 (`0xF14800`) write: clock SK with DI = `bit & 1`.
     pub fn clock_bit(&mut self, bit: u16) {
         if self.reading {
             if self.bits_out > 0 {
+                self.do_bit = (self.shift_out >> 15) & 1;
                 self.shift_out <<= 1;
                 self.bits_out -= 1;
-                if self.bits_out == 0 {
-                    self.reading = false;
-                }
+            } else {
+                self.reading = false;
+                self.do_bit = 1;
             }
             return;
         }
@@ -161,6 +161,7 @@ impl Eeprom93c46 {
                 2 => {
                     self.shift_out = self.data[addr];
                     self.bits_out = 16;
+                    self.do_bit = 0;
                     self.reading = true;
                 }
                 // 0b11: ERASE
@@ -342,14 +343,8 @@ impl Jerry {
                 dsp_irqs |= 1 << 1;
                 self.int_pending |= 1 << 1;
                 self.i2s_ticks += 1;
-                // Bit 8 of JOYSTICK unmutes audio on production consoles
-                if (self.joy_write & 0x0100) != 0 {
-                    self.audio_samples.push(self.ltxd);
-                    self.audio_samples.push(self.rtxd);
-                } else {
-                    self.audio_samples.push(0);
-                    self.audio_samples.push(0);
-                }
+                self.audio_samples.push(self.ltxd);
+                self.audio_samples.push(self.rtxd);
             }
         }
 

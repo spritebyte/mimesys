@@ -151,11 +151,15 @@ impl ObjectProcessor {
         } else {
             240
         };
-        
         if self.width != active_w || self.height != active_h {
             self.width = active_w;
             self.height = active_h;
             self.framebuffer.resize(active_w * active_h, 0xFF00_0000);
+        }
+
+        // Real Tom hardware only runs the Object Processor during active display (VDB..VDE)
+        if !(eff_vde > bus.vdb && vc >= bus.vdb && vc < eff_vde) {
+            return;
         }
 
         // Clear linebuffer to BG color (if BGEN) or black
@@ -317,7 +321,7 @@ impl ObjectProcessor {
 
         let hscale = if scaled { (p2 & 0xFF) as i32 } else { 0x20 };
         let vscale = if scaled { ((p2 >> 8) & 0xFF) as i32 } else { 0x20 };
-        let mut rem = if scaled { ((p2 >> 16) & 0xFF) as u8 as i8 as i32 } else { 0x20 };
+        let mut rem = if scaled { ((p2 >> 16) & 0xFF) as i32 } else { 0x20 };
 
         let x_step = if reflect { -1 } else { 1 };
         let w = self.width as i32;
@@ -394,7 +398,7 @@ impl ObjectProcessor {
                     height -= 1;
                 }
             }
-            let new_p2 = (p2 & !0x00FF_0000) | (((rem as i8 as u8) as u64) << 16);
+            let new_p2 = (p2 & !0x00FF_0000) | ((rem.clamp(0, 0xFF) as u64) << 16);
             bus.write_phrase_dram(obj_addr + 16, new_p2);
         } else {
             data_phrases = data_phrases.wrapping_add(dwidth as u64) & 0x1F_FFFF;
