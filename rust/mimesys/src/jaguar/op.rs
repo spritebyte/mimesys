@@ -140,11 +140,18 @@ impl ObjectProcessor {
         // Horizontal width derived from PWIDTH (bits 9..11): 3 => 320px, 1 => 640px
         let pwidth = (((vmode >> 9) & 7) + 1) as usize;
         let active_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
-        let active_h = if bus.vde > bus.vdb {
-            (((bus.vde - bus.vdb) / 2) as usize).clamp(1, 288)
+
+        let eff_vde = if bus.vde >= 0x0400 {
+            if bus.vbb > bus.vdb { bus.vbb } else { bus.vdb.saturating_add(480) }
+        } else {
+            bus.vde
+        };
+        let active_h = if eff_vde > bus.vdb {
+            (((eff_vde - bus.vdb) / 2) as usize).clamp(1, 288)
         } else {
             240
         };
+        
         if self.width != active_w || self.height != active_h {
             self.width = active_w;
             self.height = active_h;

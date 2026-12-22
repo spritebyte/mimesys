@@ -604,6 +604,8 @@ fn csc_and_rgb_packing_match_the_plain_ones() {
         let mut mb = [0u8; 384];
         for x in mb.iter_mut() { *x = rnd() as u8; }
         let (th0, th1, sgn) = ((k % 3) as u32 * 20, (k % 5) as u32 * 30, k % 2 == 0);
+        // (also any 9-bit thresholds, above 255 too)
+        let (th0, th1) = if k % 7 == 6 { ((rnd() % 512) as u32, (rnd() % 512) as u32) } else { (th0, th1) };
         let a = super::csc(&mb, th0, th1, sgn);
         assert_eq!(a, csc_ref(&mb, th0, th1, sgn));
         for (ofm, dte) in [(false, false), (true, false), (true, true)] {
@@ -692,4 +694,44 @@ fn ipu_replay() {
         }
     }
     println!("{cmds} commands, counts {:?}", ipu.counts);
+}
+
+/// CSC speed: a picture's worth of macroblocks (IPU_BENCH rounds of 600, RGB32 and RGB16)
+#[test]
+#[ignore]
+fn bench_csc() {
+    let rounds: usize = std::env::var("IPU_BENCH").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let qs: Vec<u128> = (0..600 * 24).map(|_| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed as u128) << 64 | seed.rotate_left(17) as u128 }).collect();
+    let mut ipu = Ipu::default();
+    let (mut el, mut sum) = (std::time::Duration::ZERO, 0u64);
+    for r in 0..rounds {
+        ipu.fifo_in.clear();
+        ipu.fifo_in.extend(qs.iter().copied());
+        ipu.bp = 0;
+        let t = std::time::Instant::now();
+        ipu.write(0x00, CSC << 28 | ((r & 1) as u32) << 27 | 600);
+        let mut none = || None;
+        assert!(ipu.run(&mut none));
+        el += t.elapsed();
+        for (k, q) in ipu.fifo_out.drain(..).enumerate() { sum = sum.wrapping_mul(31).wrapping_add(q as u64 ^ (q >> 64) as u64 ^ k as u64); }
+    }
+    println!("csc: {:.1} ns a macroblock, hash {sum:016X}", el.as_nanos() as f64 / (rounds * 600) as f64);
+}
+
+/// 0498: `round_away` = `round() as i32` (halves, their neighbours, big and small values)
+#[test]
+fn round_away_matches_round() {
+    let mut seed = 0x0123_4567_89AB_CDEFu64;
+    let mut rnd = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    let mut check = |x: f32| assert_eq!(super::round_away(x), x.round() as i32, "{x} ({:08X})", x.to_bits());
+    for k in -5000..5000 {
+        let h = k as f32 + 0.5;
+        for x in [h, f32::from_bits(h.to_bits() + 1), f32::from_bits(h.to_bits() - 1), k as f32, -h] { check(x); }
+    }
+    for _ in 0..1_000_000 {
+        let x = f32::from_bits(rnd() as u32);
+        if x.is_finite() && x.abs() < 1e9 { check(x); }
+    }
+    for x in [0.49999997f32, -0.49999997, 8388607.5, -8388607.5, 16777215.0, 0.0, -0.0] { check(x); }
 }

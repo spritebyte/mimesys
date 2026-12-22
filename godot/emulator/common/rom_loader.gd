@@ -95,6 +95,11 @@ static func create_system(system_id: String, data: PackedByteArray, name: String
 				print("Warning: no ColecoVision BIOS; most games won't start.")
 		"gb", "gbc":
 			bios = gb_boot_blob()
+		"jaguar":
+			bios = jaguar_bios()
+			if bios.is_empty() and data.size() != 0x20000:
+				OS.alert("Atari Jaguar needs its BIOS: put a 128 KB Boot ROM (e.g. jagboot.rom) in the BIOS folder.")
+				return null
 		"md":
 			bios = md_options_blob()
 		"mcd":
@@ -353,6 +358,25 @@ static func threedo_bios() -> PackedByteArray:
 		var data := load_bios(BIOS_DIR.path_join(file))
 		if data.size() == 0x100000:
 			print("3DO BIOS: %s" % file)
+			return data
+	return PackedByteArray()
+
+static func jaguar_bios() -> PackedByteArray:
+	var chosen := AppSettings.bios_path("jaguar", "")
+	if chosen != "" and FileAccess.file_exists(chosen):
+		return load_bios(chosen)
+	var dir := DirAccess.open(BIOS_DIR)
+	if dir == null:
+		return PackedByteArray()
+	var files := dir.get_files()
+	files.sort()
+	for file in files:
+		var low := file.to_lower()
+		if not ("jag" in low):
+			continue
+		var data := load_bios(BIOS_DIR.path_join(file))
+		if data.size() == 0x20000:
+			print("Atari Jaguar BIOS: %s" % file)
 			return data
 	return PackedByteArray()
 

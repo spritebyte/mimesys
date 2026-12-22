@@ -49,6 +49,7 @@ const SYSTEM_BY_EXT := {
 	"32x": "md",                   # 32X cartridges
 	"gdi": "dc", "chd": "dc", "cdi": "dc",   # Dreamcast discs
 	"psx": "ps1", "psexe": "ps1",            # PlayStation executables
+	"j64": "jaguar", "jag": "jaguar",
 }
 ## Extensions several systems use: the ROM detector looks inside these files.
 const AMBIGUOUS_EXT := ["bin", "rom"]
@@ -135,6 +136,7 @@ const BIOS_DEFAULTS := {
 	"saturn": "user://BIOS/saturn_bios.bin",   # else the first sega_1*, mpr-17933* or *saturn* 512 KB file
 	"ps2": "user://BIOS/ps2_bios.bin",         # else the first scph* or *ps2* 4 MB file (OpenPS2BIOS too)
 	"3do": "user://BIOS/panafz10.bin",
+	"jaguar": "user://BIOS/jagboot.rom",
 }
 const BIOS_OPTIONAL := ["gb", "gba"]    # these can boot without it
 var _options := {}               # system id -> {option: value} (only changed ones)
@@ -160,6 +162,11 @@ func _init() -> void:
 		"gba": {"name": "Game Boy Advance", "actions": dpad + [
 			["c1_b", "B"], ["c1_a", "A"], ["c1_l1", "L"], ["c1_r1", "R"],
 			["c1_select", "Select"], ["c1_start", "Start"]]},
+		"jaguar": {"name": "Atari Jaguar", "actions": dpad + [
+			["c1_a", "A [A]"], ["c1_b", "B [B]"], ["c1_x", "C [X]"],
+			["c1_select", "Option [Select]"], ["c1_start", "Pause [Start]"]] + keypad + dpad2 + [
+			["c2_a", "P2 A [A]"], ["c2_b", "P2 B [B]"], ["c2_x", "P2 C [X]"],
+			["c2_select", "P2 Option [Select]"], ["c2_start", "P2 Pause [Start]"]]},
 		"sms": {"name": "Master System", "actions": dpad + [
 			["c1_b", "Button 1 [B]"], ["c1_a", "Button 2 [A]"], ["c1_start", "Pause [Start]"]] + dpad2 + [
 			["c2_b", "P2 Button 1 [B]"], ["c2_a", "P2 Button 2 [A]"]]},

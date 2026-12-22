@@ -140,6 +140,43 @@ impl JriscState {
         None
     }
 
+    pub fn write_reg16(&mut self, off: u32, val: u16, is_dsp: bool) -> Option<u16> {
+        let reg = off & 0x3C;
+        let is_hi = (off & 2) == 0;
+        let cur = match reg {
+            0x00 => self.flags,
+            0x04 => self.mtxc,
+            0x08 => self.mtxa,
+            0x0C => self.end,
+            0x10 => self.pc,
+            0x14 => self.ctrl,
+            0x18 => if is_dsp { self.modulo } else { self.hidata },
+            0x1C => self.divctrl,
+            _ => 0,
+        };
+        let next = if is_hi {
+            (cur & 0x0000_FFFF) | ((val as u32) << 16)
+        } else {
+            (cur & 0xFFFF_0000) | (val as u32)
+        };
+        if is_hi {
+            match reg {
+                0x00 => self.flags = (self.flags & 0xFFFF) | (next & 0x0001_0000),
+                0x04 => self.mtxc = next & 0x1F,
+                0x08 => self.mtxa = next & 0x00FF_FFF8,
+                0x0C => self.end = next,
+                0x10 => self.pc = next & 0x00FF_FFFE,
+                0x14 => {} // G_CTRL / D_CTRL control bits live in the low 16 bits
+                0x18 => if is_dsp { self.modulo = next; } else { self.hidata = next; },
+                0x1C => self.divctrl = next & 1,
+                _ => {}
+            }
+            None
+        } else {
+            self.write_reg32(reg, next, is_dsp)
+        }
+    }
+
     #[inline]
     fn set_zn(&mut self, v: u32) {
         self.flags &= !(FLAG_Z | FLAG_N);

@@ -267,6 +267,10 @@ pub struct Ipu {
     /// IDEC pacing off (the replay test)
     #[serde(skip)]
     pub no_pace: bool,
+    /// a command's output before it goes to the output FIFO (kept: no allocation a
+    /// macroblock)
+    #[serde(skip)]
+    obuf: Vec<u128>,
 }
 
 impl Default for Ipu {
@@ -275,7 +279,7 @@ impl Default for Ipu {
             ctrl: 0, busy: false, cmd: 0, data: 0, last: u32::MAX, cbp: 0, iq: vec![16; 64], niq: vec![16; 64],
             vq: vec![0; 16], th0: 0, th1: 0, dc: [128; 3], idec_mbs: 0, idec_qsc: 0, fifo_in: VecDeque::new(), bp: 0,
             fifo_out: VecDeque::new(), counts: [0; 10], errors: 0, starved: false, starved_len: 0,
-            idec_credit: 0, no_pace: false,
+            idec_credit: 0, no_pace: false, obuf: Vec::new(),
         }
     }
 }
@@ -448,7 +452,9 @@ impl Ipu {
         if c == IDEC { return self.idec(pull, mode); }
         let start = self.bp;
         let mut fifo = std::mem::take(&mut self.fifo_in);
-        let mut out: Vec<u128> = Vec::new();
+        let fast = fast_out();
+        let mut out: Vec<u128> = if fast { std::mem::take(&mut self.obuf) } else { Vec::new() };
+        out.clear();
         let result = {
             let mut b = Bits { fifo: &mut fifo, pos: start, pull };
             let r: R<()> = (|| {
@@ -465,7 +471,7 @@ impl Ipu {
                         self.dc = dc;
                         self.cbp = cbp;
                         let mb = arrange(&blocks, dt, mbi);
-                        out = raw16_out(&mb);
+                        if fast { raw16_into(&mb, &mut out); } else { out = raw16_out(&mb); }
                         self.check_start_code(&mut b)?;
                     }
                     VDEC => {
@@ -509,9 +515,17 @@ impl Ipu {
                         let (dte, ofm) = (v >> 26 & 1 != 0, v >> 27 & 1 != 0);
                         // all the macroblocks' data must be there first
                         if !b.ensure(mbc * 384 * 8) { return Err(Stop::Stall); }
+                        if fast { out.reserve(mbc as usize * if ofm { 32 } else { 64 }); }
                         for _ in 0..mbc {
                             let mut mb = [0u8; 384];
-                            if b.pos % 8 == 0 {
+                            if fast && b.pos % 128 == 0 {
+                                // (on a quadword: the 24 quadwords as they are)
+                                let qi = (b.pos / 128) as usize;
+                                for (j, d) in mb.chunks_exact_mut(16).enumerate() {
+                                    d.copy_from_slice(&b.fifo[qi + j].to_le_bytes());
+                                }
+                                b.pos += 384 * 8;
+                            } else if b.pos % 8 == 0 {
                                 // (byte-aligned, all there already: the bytes as they are)
                                 let base = b.pos / 8;
                                 for (k, x) in mb.iter_mut().enumerate() { *x = b.byte(base + k as u32) as u8; }
@@ -520,7 +534,7 @@ impl Ipu {
                                 for x in mb.iter_mut() { *x = b.get(8)? as u8; }
                             }
                             let rgb = csc(&mb, self.th0, self.th1, false);
-                            out.extend(rgb_out(&rgb, ofm, dte));
+                            if fast { rgb_into(&rgb, ofm, dte, &mut out); } else { out.extend(rgb_out(&rgb, ofm, dte)); }
                         }
                     }
                     PACK => {
@@ -546,7 +560,7 @@ impl Ipu {
             }
         };
         self.fifo_in = fifo;
-        match result {
+        let done = match result {
             None => {
                 // not enough data: try again from the start later
                 self.bp = start;
@@ -558,10 +572,12 @@ impl Ipu {
                 self.starved = false;
                 if r == Err(Stop::Error) { self.ctrl |= CTRL_ECD; self.errors += 1; }
                 self.commit(pos);
-                self.fifo_out.extend(out);
+                self.fifo_out.extend(out.drain(..));
                 true
             }
-        }
+        };
+        if fast { self.obuf = out; }
+        done
     }
 
     /// The input consumed up to `pos`: whole quadwords leave the FIFO
@@ -645,7 +661,8 @@ impl Ipu {
                     let mb = arrange(&blocks, interlaced, true);
                     let mut raw8 = [0u8; 384];
                     for (k, x) in raw8.iter_mut().enumerate() { *x = mb[k].clamp(0, 255) as u8; }
-                    out = rgb_out(&csc(&raw8, self.th0, self.th1, sgn), ofm, dte);
+                    let rgb = csc(&raw8, self.th0, self.th1, sgn);
+                    if fast_out() { out.clear(); rgb_into(&rgb, ofm, dte, &mut out); } else { out = rgb_out(&rgb, ofm, dte); }
                     Ok(())
                 })();
                 let mut scd = false;
@@ -877,8 +894,17 @@ fn idct(input: &[i32; 64], out: &mut [i32; 64]) {
             let k = c[v][y];
             for x in 0..8 { acc[x] += k * tmp[v][x]; }
         }
-        for x in 0..8 { out[y * 8 + x] = (acc[x].round() as i32).clamp(-256, 255); }
+        for x in 0..8 { out[y * 8 + x] = round_away(acc[x]).clamp(-256, 255); }
     }
+}
+
+/// `x.round() as i32` (halves away from zero) without the library call (SSE2 has no
+/// rounding instruction): the part after the point is exact
+#[inline(always)]
+fn round_away(x: f32) -> i32 {
+    let t = x as i32;
+    let f = x - t as f32;
+    t + (f >= 0.5) as i32 - (f <= -0.5) as i32
 }
 
 /// `idct` as a plain triple loop (tests)
@@ -925,6 +951,18 @@ fn arrange(blocks: &[[i32; 64]; 6], field: bool, intra: bool) -> [i32; 384] {
     mb
 }
 
+/// `PS2_IPU_FAST_OUT=0`: output through a new Vec a macroblock, CSC input read byte by
+/// byte (before 0498)
+fn fast_out() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_IPU_FAST_OUT").map_or(true, |v| v != "0"))
+}
+
+/// `raw16_out` onto the end of `out`
+fn raw16_into(mb: &[i32; 384], out: &mut Vec<u128>) {
+    out.extend(mb.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u128, |q, (j, &v)| q | (v as i16 as u16 as u128) << (16 * j))));
+}
+
 fn raw16_out(mb: &[i32; 384]) -> Vec<u128> {
     mb.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u128, |q, (j, &v)| q | (v as i16 as u16 as u128) << (16 * j))).collect()
 }
@@ -933,6 +971,8 @@ fn raw16_out(mb: &[i32; 384]) -> Vec<u128> {
 /// Y 1.1640625 above 16, R 1.59375 Cr, G -0.8125 Cr - 0.390625 Cb, B 2.015625 Cb); alpha
 /// 80h, 40h under TH1, 0 (the whole pixel) under TH0; SGN flips the colour's top bits
 fn csc(mb: &[u8; 384], th0: u32, th1: u32, sgn: bool) -> [u32; 256] {
+    #[cfg(target_arch = "x86_64")]
+    if csc_sse_on() { return unsafe { csc_sse(mb, th0, th1, sgn) }; }
     // the chroma terms once a chroma sample (each covers 2 x 2 pixels)
     let mut ch = [(0i32, 0i32, 0i32); 64];
     for (k, c) in ch.iter_mut().enumerate() {
@@ -961,6 +1001,72 @@ fn csc(mb: &[u8; 384], th0: u32, th1: u32, sgn: bool) -> [u32; 256] {
     out
 }
 
+/// `PS2_IPU_CSC_SSE=0`: the per-pixel CSC loop (before 0498)
+#[cfg(target_arch = "x86_64")]
+fn csc_sse_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("PS2_IPU_CSC_SSE").map_or(true, |v| v != "0"))
+}
+
+/// `csc` 16 pixels (a row) at a time in 16-bit lanes (SSE2): every product fits (the
+/// blue one as 4 cb + (cb >> 5) = (258 cb) >> 6), packus is the 0-255 clamp
+#[cfg(target_arch = "x86_64")]
+unsafe fn csc_sse(mb: &[u8; 384], th0: u32, th1: u32, sgn: bool) -> [u32; 256] {
+    use std::arch::x86_64::*;
+    let z = _mm_setzero_si128();
+    let one = _mm_set1_epi16(1);
+    // chroma terms of the 8 rows of samples, as 16-bit lanes
+    let mut rc = [z; 8];
+    let mut gc = [z; 8];
+    let mut bc = [z; 8];
+    for r in 0..8 {
+        let cb8 = _mm_loadl_epi64(mb.as_ptr().add(256 + 8 * r) as *const __m128i);
+        let cr8 = _mm_loadl_epi64(mb.as_ptr().add(320 + 8 * r) as *const __m128i);
+        let off = _mm_set1_epi16(128);
+        let cb = _mm_sub_epi16(_mm_unpacklo_epi8(cb8, z), off);
+        let cr = _mm_sub_epi16(_mm_unpacklo_epi8(cr8, z), off);
+        rc[r] = _mm_srai_epi16(_mm_mullo_epi16(cr, _mm_set1_epi16(0xCC)), 6);
+        gc[r] = _mm_add_epi16(_mm_srai_epi16(_mm_mullo_epi16(cr, _mm_set1_epi16(-0x68)), 6),
+            _mm_srai_epi16(_mm_mullo_epi16(cb, _mm_set1_epi16(-0x32)), 6));
+        bc[r] = _mm_add_epi16(_mm_slli_epi16(cb, 2), _mm_srai_epi16(cb, 5));
+    }
+    // thresholds: m < th as min(m, th - 1) == m (th 0: never; above 255: always)
+    let lim = |t: u32| -> Option<__m128i> { (t > 0).then(|| _mm_set1_epi8((t.min(256) - 1) as u8 as i8)) };
+    let (l0, l1) = (lim(th0), lim(th1));
+    let flip = _mm_set1_epi32(if sgn { 0x80_8080 } else { 0 });
+    let mut out = [0u32; 256];
+    for y in 0..16 {
+        let yy = _mm_loadu_si128(mb.as_ptr().add(16 * y) as *const __m128i);
+        let lum = |h: __m128i| _mm_srli_epi16(_mm_mullo_epi16(_mm_subs_epu16(h, _mm_set1_epi16(16)), _mm_set1_epi16(0x95)), 6);
+        let (ll, lh) = (lum(_mm_unpacklo_epi8(yy, z)), lum(_mm_unpackhi_epi8(yy, z)));
+        let r = y / 2;
+        let ch = |c: __m128i| -> __m128i {
+            // each sample covers 2 pixels: lanes doubled, 8 low pixels then 8 high
+            let (lo, hi) = (_mm_unpacklo_epi16(c, c), _mm_unpackhi_epi16(c, c));
+            let a = _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(ll, lo), one), 1);
+            let b = _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(lh, hi), one), 1);
+            _mm_packus_epi16(a, b)
+        };
+        let (rr, gg, bb) = (ch(rc[r]), ch(gc[r]), ch(bc[r]));
+        let m = _mm_max_epu8(_mm_max_epu8(rr, gg), bb);
+        let below = |l: Option<__m128i>| l.map_or(z, |l| _mm_cmpeq_epi8(_mm_min_epu8(m, l), m));
+        let (u0, u1) = (below(l0), below(l1));
+        // alpha 80h, 40h under TH1; the whole pixel 0 under TH0
+        let a = _mm_andnot_si128(u1, _mm_set1_epi8(0x80u8 as i8));
+        let a = _mm_or_si128(a, _mm_and_si128(u1, _mm_set1_epi8(0x40)));
+        let keep = |v: __m128i| _mm_andnot_si128(u0, v);
+        let (rr, gg, bb, a) = (keep(rr), keep(gg), keep(bb), keep(a));
+        let (rg_l, rg_h) = (_mm_unpacklo_epi8(rr, gg), _mm_unpackhi_epi8(rr, gg));
+        let (ba_l, ba_h) = (_mm_unpacklo_epi8(bb, a), _mm_unpackhi_epi8(bb, a));
+        let px = [_mm_unpacklo_epi16(rg_l, ba_l), _mm_unpackhi_epi16(rg_l, ba_l),
+            _mm_unpacklo_epi16(rg_h, ba_h), _mm_unpackhi_epi16(rg_h, ba_h)];
+        for (k, p) in px.iter().enumerate() {
+            _mm_storeu_si128(out.as_mut_ptr().add(16 * y + 4 * k) as *mut __m128i, _mm_xor_si128(*p, flip));
+        }
+    }
+    out
+}
+
 /// RGBA32 to RGB555 + A (alpha bit when the alpha was 40h), dithered when DTE
 fn to_rgb16(rgb: &[u32; 256], dte: bool) -> [u16; 256] {
     const DITHER: [[i32; 4]; 4] = [[-4, 0, -3, 1], [2, -2, 3, -1], [-3, 1, -4, 0], [3, -1, 2, -2]];
@@ -975,6 +1081,16 @@ fn to_rgb16(rgb: &[u32; 256], dte: bool) -> [u16; 256] {
         }
     }
     out
+}
+
+/// `rgb_out` onto the end of `out`
+fn rgb_into(rgb: &[u32; 256], ofm: bool, dte: bool, out: &mut Vec<u128>) {
+    if ofm {
+        let h = to_rgb16(rgb, dte);
+        out.extend(h.chunks_exact(8).map(|c| c.iter().enumerate().fold(0u128, |q, (j, &v)| q | (v as u128) << (16 * j))));
+    } else {
+        out.extend(rgb.chunks_exact(4).map(|c| c.iter().enumerate().fold(0u128, |q, (j, &v)| q | (v as u128) << (32 * j))));
+    }
 }
 
 fn rgb_out(rgb: &[u32; 256], ofm: bool, dte: bool) -> Vec<u128> {

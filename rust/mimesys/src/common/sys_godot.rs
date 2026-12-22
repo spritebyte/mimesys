@@ -33,6 +33,92 @@ pub struct EmuSystem {
     blend: crate::common::frame_blend::FrameBlend,
     /// debugging: video / sound capture, input record / playback (common::capture)
     capture: Option<crate::common::capture::Capture>,
+    /// the last frame's picture for `FramePipe` (filled at the end of run_slice)
+    pipe: std::sync::Arc<std::sync::Mutex<PipeFrame>>,
+}
+
+/// A finished frame's picture (rotated, flicker-blended), RGBA8
+#[derive(Default)]
+pub struct PipeFrame {
+    pixels: Vec<u8>,
+    w: usize,
+    h: usize,
+    /// not shown yet
+    fresh: bool,
+}
+
+impl PipeFrame {
+    fn put(&mut self, px: &[u8], w: usize, h: usize) {
+        self.pixels.clear();
+        self.pixels.extend_from_slice(px);
+        (self.w, self.h, self.fresh) = (w, h, true);
+    }
+    /// The picture if not taken yet (then it's taken)
+    fn take(&mut self) -> Option<(&[u8], usize, usize)> {
+        if !self.fresh || self.w == 0 || self.h == 0 { return None; }
+        self.fresh = false;
+        Some((&self.pixels, self.w, self.h))
+    }
+}
+
+#[cfg(test)]
+mod pipe_tests {
+    use super::PipeFrame;
+    #[test]
+    fn a_frame_is_taken_once_and_replaced_whole() {
+        let mut f = PipeFrame::default();
+        assert!(f.take().is_none());
+        f.put(&[1; 16], 2, 2);
+        assert_eq!(f.take().map(|(p, w, h)| (p.to_vec(), w, h)), Some((vec![1; 16], 2, 2)));
+        assert!(f.take().is_none(), "the same frame again");
+        f.put(&[7; 8], 2, 1);
+        assert_eq!(f.take().map(|(p, w, h)| (p.to_vec(), w, h)), Some((vec![7; 8], 2, 1)));
+    }
+}
+
+/// `MIMESYS_FRAME_PIPE=0`: no frame pipe (the picture through EmuSystem.get_frame_texture,
+/// which waits for the emulation thread's EmuSystem lock; before PS2 0499)
+fn frame_pipe_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MIMESYS_FRAME_PIPE").map_or(true, |v| v != "0"))
+}
+
+/// The picture for the main thread without the EmuSystem lock: the emulation thread
+/// publishes each frame at the end of run_slice, and the main thread turns it into a
+/// texture whenever it likes, while the next frame runs
+#[derive(GodotClass)]
+#[class(base=RefCounted, no_init)]
+pub struct FramePipe {
+    shared: std::sync::Arc<std::sync::Mutex<PipeFrame>>,
+    image: Option<Gd<Image>>,
+    texture: Option<Gd<ImageTexture>>,
+}
+
+#[godot_api]
+impl FramePipe {
+    /// The newest frame's texture (the same texture again when there's no new frame;
+    /// null before the first)
+    #[func]
+    fn get_frame_texture(&mut self) -> Option<Gd<Texture2D>> {
+        let fresh = {
+            let mut f = self.shared.lock().unwrap();
+            f.take().map(|(p, w, h)| (PackedByteArray::from(p), w as i32, h as i32))
+        };
+        if let Some((data, w, h)) = fresh {
+            let same = self.image.as_ref().is_some_and(|i| i.get_width() == w && i.get_height() == h);
+            if same {
+                let img = self.image.as_mut().unwrap();
+                img.set_data(w, h, false, Format::RGBA8, &data);
+                let img = img.clone();
+                self.texture.as_mut().unwrap().update(&img);
+            } else {
+                let img = Image::create_from_data(w, h, false, Format::RGBA8, &data).unwrap();
+                self.texture = ImageTexture::create_from_image(&img);
+                self.image = Some(img);
+            }
+        }
+        self.texture.as_ref().map(|t| t.clone().upcast())
+    }
 }
 
 #[godot_api]
@@ -42,6 +128,7 @@ impl IRefCounted for EmuSystem {
              sys_display: Gd::from_object(SystemDisplayInfo::new_gameboy()),
              cached_image: None, cached_texture: None, last_sample: Vector2::ZERO,
              audio_fifo: VecDeque::new(), audio_cap: 0, audio_priming: true, blend: Default::default(), capture: None,
+             pipe: Default::default(),
         }
     }
 }
@@ -95,8 +182,36 @@ impl EmuSystem {
     }
 
     // TODO: call this run_slice or run_frame?
+    /// The picture without this object's lock (see FramePipe); null with
+    /// MIMESYS_FRAME_PIPE=0
+    #[func]
+    fn frame_pipe(&self) -> Option<Gd<FramePipe>> {
+        frame_pipe_on().then(|| Gd::from_object(FramePipe { shared: self.pipe.clone(), image: None, texture: None }))
+    }
+
     #[func]
     pub fn run_slice(&mut self, input: u32) {
+        self.run_slice_inner(input);
+        if frame_pipe_on() { self.publish_frame(); }
+    }
+
+    /// The frame just run into the pipe: rotated, flicker-blended, one copy
+    fn publish_frame(&mut self) {
+        let Some(sys) = &self.system else { return };
+        let info = sys.display_info();
+        let (w, h) = (info.buffer_width as usize, info.buffer_height as usize);
+        let fb = sys.framebuffer();
+        if fb.len() < w * h * 4 || w == 0 || h == 0 { return; }
+        let rotated;
+        let (src, w, h) = if matches!(info.rotation, Rotation::None) { (&fb[..w * h * 4], w, h) } else {
+            rotated = rotate_rgba(fb, w, h, info.rotation);
+            (&rotated.0[..], rotated.1, rotated.2)
+        };
+        let px = self.blend.apply(src);
+        self.pipe.lock().unwrap().put(px, w, h);
+    }
+
+    fn run_slice_inner(&mut self, input: u32) {
         let Some(sys) = &mut self.system else { return };
         let Some(c) = &mut self.capture else {
             sys.run_frame(input);

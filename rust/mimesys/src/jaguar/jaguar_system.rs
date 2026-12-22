@@ -1,13 +1,33 @@
-//! Atari Jaguar top-level system and scanline scheduler.
+//! Atari Jaguar top-level system, scanline scheduler, and `System` trait implementation.
 
+use serde::{Deserialize, Serialize};
+use crate::common::input::{self, KEYPAD_SHIFT};
 use crate::common::cpu::m68000::M68000;
+use crate::common::system::{DisplayInfo, Rotation, System};
 use crate::jaguar::bus::{JaguarBus, INT_VIDEO};
-use crate::jaguar::op::ObjectProcessor;
+use crate::jaguar::jerry::{
+    JAG_A, JAG_B, JAG_C, JAG_DOWN, JAG_HASH, JAG_LEFT, JAG_NUM0, JAG_NUM1, JAG_NUM2, JAG_NUM3,
+    JAG_NUM4, JAG_NUM5, JAG_NUM6, JAG_NUM7, JAG_NUM8, JAG_NUM9, JAG_OPTION, JAG_PAUSE, JAG_RIGHT,
+    JAG_STAR, JAG_UP,
+};
 use crate::jaguar::jrisc;
+use crate::jaguar::op::ObjectProcessor;
 
 // NTSC timing: 13.29545 MHz 68000, 262.5 lines = 525 half-lines @ 59.94 Hz (~423 cycles/half-line)
 const NTSC_HALF_LINES: u16 = 525;
 const CYCLES_PER_HALF_LINE: i32 = 423;
+const OUTPUT_SAMPLE_RATE: u32 = 44_100;
+const NTSC_FPS: f64 = 59.940_059_94;
+
+const STATE_MAGIC: &[u8; 4] = b"JAG1";
+
+#[derive(Serialize, Deserialize)]
+struct JaguarSaveState {
+    cpu: M68000,
+    bus: JaguarBus,
+    frame: u64,
+    total_68k_cycles: u64,
+}
 
 pub struct JaguarSystem {
     pub cpu: M68000,
@@ -15,6 +35,17 @@ pub struct JaguarSystem {
     pub op: ObjectProcessor,
     pub frame: u64,
     pub total_68k_cycles: u64,
+
+    // Frontend glue
+    save_name: String,
+    ext_input: u32,
+    rgba_buf: Vec<u8>,
+    audio_out: Vec<f32>,
+    audio_frac: f64,
+    audio_rate_adjust: f64,
+    last_audio_l: f32,
+    last_audio_r: f32,
+    eeprom_bytes: [u8; 128],
 }
 
 impl JaguarSystem {
@@ -22,24 +53,46 @@ impl JaguarSystem {
         let mut bus = JaguarBus::new(boot_rom, cart_rom);
         let mut cpu = M68000::new();
         cpu.reset(&mut bus);
+        let op = ObjectProcessor::new();
+        let rgba_buf = vec![0; op.width * op.height * 4];
         Self {
             cpu,
             bus,
-            op: ObjectProcessor::new(),
+            op,
             frame: 0,
             total_68k_cycles: 0,
+            save_name: String::new(),
+            ext_input: 0,
+            rgba_buf,
+            audio_out: Vec::new(),
+            audio_frac: 0.0,
+            audio_rate_adjust: 1.0,
+            last_audio_l: 0.0,
+            last_audio_r: 0.0,
+            eeprom_bytes: [0xFF; 128],
         }
     }
 
-    pub fn reset(&mut self) {
-        self.bus.reset();
-        self.cpu.reset(&mut self.bus);
-        self.frame = 0;
-        self.total_68k_cycles = 0;
+    pub fn from_rom(rom: &[u8], filename: &str, bios: &[u8]) -> Result<Self, String> {
+        let lower = filename.to_ascii_lowercase();
+        let (boot_rom, cart_rom) = if bios.is_empty() && crate::jaguar::is_bios(rom, &lower) {
+            // Booting the 128 KB BIOS directly with no cartridge
+            (rom.to_vec(), Vec::new())
+        } else if bios.is_empty() {
+            return Err("Atari Jaguar requires a 128 KB Boot ROM (jagboot.rom)".into());
+        } else {
+            (bios.to_vec(), rom.to_vec())
+        };
+
+        let mut sys = Self::new(boot_rom, cart_rom);
+        sys.save_name = filename.to_string();
+        Ok(sys)
     }
 
-    pub fn run_frame(&mut self) {
+    pub fn step_frame(&mut self) {
+        self.bus.jerry.audio_samples.clear();
         self.op.begin_frame();
+
         for half_line in 0..NTSC_HALF_LINES {
             self.bus.vc = half_line;
             if (half_line & 1) == 0 {
@@ -55,8 +108,10 @@ impl JaguarSystem {
                 let used = self.cpu.step(&mut self.bus) as i32;
                 budget -= used;
                 self.total_68k_cycles += used as u64;
-                // Tom GPU and Jerry DSP run at 26.59 MHz (2x the 13.30 MHz 68000)
+
                 let risc_budget = (used * 2) as u32;
+                self.bus.tick_timers(risc_budget);
+
                 if self.bus.gpu.running() {
                     let mut g = 0u32;
                     while g < risc_budget && self.bus.gpu.running() {
@@ -69,11 +124,263 @@ impl JaguarSystem {
                         d += jrisc::step::<true>(&mut self.bus);
                     }
                 }
-                // Keep HC roughly advancing across the scanline
+
                 self.bus.hc = (((CYCLES_PER_HALF_LINE - budget).max(0)) as u16) & 0x3FF;
             }
         }
+
         self.frame += 1;
+        self.convert_rgba();
+        self.resample_audio();
+        if self.bus.jerry.eeprom.dirty {
+            self.sync_eeprom_bytes();
+        }
+    }
+
+    fn convert_rgba(&mut self) {
+        let len = self.op.framebuffer.len();
+        if self.rgba_buf.len() != len * 4 {
+            self.rgba_buf.resize(len * 4, 0xFF);
+        }
+        for (i, &px) in self.op.framebuffer.iter().enumerate() {
+            let o = i * 4;
+            self.rgba_buf[o]     = ((px >> 16) & 0xFF) as u8;
+            self.rgba_buf[o + 1] = ((px >> 8) & 0xFF) as u8;
+            self.rgba_buf[o + 2] = (px & 0xFF) as u8;
+            self.rgba_buf[o + 3] = 0xFF;
+        }
+    }
+
+    /// Linearly resample Jerry's dynamic-rate I2S samples for this frame into 44.1 kHz stereo f32.
+    fn resample_audio(&mut self) {
+        let exact = (OUTPUT_SAMPLE_RATE as f64 / NTSC_FPS) * self.audio_rate_adjust;
+        self.audio_frac += exact;
+        let out_frames = self.audio_frac.floor() as usize;
+        self.audio_frac -= out_frames as f64;
+
+        let src = &self.bus.jerry.audio_samples;
+        let src_frames = src.len() / 2;
+        self.audio_out.reserve(out_frames * 2);
+
+        if src_frames == 0 {
+            // I2S inactive (e.g. during loading): decay smoothly toward silence
+            for _ in 0..out_frames {
+                self.last_audio_l *= 0.95;
+                self.last_audio_r *= 0.95;
+                self.audio_out.push(self.last_audio_l);
+                self.audio_out.push(self.last_audio_r);
+            }
+            return;
+        }
+
+        const SCALE: f32 = 1.0 / 32768.0;
+        let prev_l = self.last_audio_l;
+        let prev_r = self.last_audio_r;
+
+        for i in 0..out_frames {
+            let pos = (i as f64) * (src_frames as f64) / (out_frames.max(1) as f64);
+            let idx = (pos as usize).min(src_frames - 1);
+            let frac = (pos - idx as f64) as f32;
+
+            let (l0, r0) = if idx == 0 {
+                (prev_l, prev_r)
+            } else {
+                (src[(idx - 1) * 2] as f32 * SCALE, src[(idx - 1) * 2 + 1] as f32 * SCALE)
+            };
+            let l1 = src[idx * 2] as f32 * SCALE;
+            let r1 = src[idx * 2 + 1] as f32 * SCALE;
+
+            self.audio_out.push(l0 + (l1 - l0) * frac);
+            self.audio_out.push(r0 + (r1 - r0) * frac);
+        }
+
+        self.last_audio_l = src[(src_frames - 1) * 2] as f32 * SCALE;
+        self.last_audio_r = src[(src_frames - 1) * 2 + 1] as f32 * SCALE;
+    }
+
+    fn sync_eeprom_bytes(&mut self) {
+        for (i, &w) in self.bus.jerry.eeprom.data.iter().enumerate().take(64) {
+            let b = w.to_be_bytes();
+            self.eeprom_bytes[i * 2] = b[0];
+            self.eeprom_bytes[i * 2 + 1] = b[1];
+        }
+    }
+
+    fn apply_input(&mut self, mask: u32) {
+        let pads = input::pads(mask, self.ext_input);
+        for (port, pad) in pads.iter().take(2).enumerate() {
+            let mut b = 0u32;
+            if pad.up    { b |= JAG_UP; }
+            if pad.down  { b |= JAG_DOWN; }
+            if pad.left  { b |= JAG_LEFT; }
+            if pad.right { b |= JAG_RIGHT; }
+            if pad.a     { b |= JAG_A; }
+            if pad.b     { b |= JAG_B; }
+            if pad.x     { b |= JAG_C; }
+            if pad.coin  { b |= JAG_OPTION; }
+            if pad.start { b |= JAG_PAUSE; }
+
+            if port == 0 {
+                let key = (mask >> KEYPAD_SHIFT) & 0x0F;
+                b |= match key {
+                    0  => JAG_NUM0,
+                    1  => JAG_NUM1,
+                    2  => JAG_NUM2,
+                    3  => JAG_NUM3,
+                    4  => JAG_NUM4,
+                    5  => JAG_NUM5,
+                    6  => JAG_NUM6,
+                    7  => JAG_NUM7,
+                    8  => JAG_NUM8,
+                    9  => JAG_NUM9,
+                    10 => JAG_STAR,
+                    11 => JAG_HASH,
+                    _  => 0,
+                };
+            }
+            self.bus.jerry.buttons[port] = b;
+        }
+    }
+}
+
+impl System for JaguarSystem {
+    fn run_frame(&mut self, input: u32) {
+        self.apply_input(input);
+        self.step_frame();
+    }
+
+    fn framebuffer(&self) -> &[u8] {
+        &self.rgba_buf
+    }
+
+    fn display_info(&self) -> DisplayInfo {
+        let w = self.op.width as i32;
+        let h = self.op.height as i32;
+        DisplayInfo {
+            buffer_width: w,
+            buffer_height: h,
+            visible_x: 0,
+            visible_y: 0,
+            visible_width: w,
+            visible_height: h,
+            target_aspect_ratio: 4.0 / 3.0,
+            rotation: Rotation::None,
+        }
+    }
+
+    fn drain_audio(&mut self) -> Vec<f32> {
+        std::mem::take(&mut self.audio_out)
+    }
+
+    fn sample_rate(&self) -> u32 {
+        OUTPUT_SAMPLE_RATE
+    }
+
+    fn frame_time_usec(&self) -> i64 {
+        16_683 // 59.94 Hz NTSC
+    }
+
+    fn set_input(&mut self, input: u32) {
+        self.apply_input(input);
+    }
+
+    fn set_extra_input(&mut self, ext: u32) {
+        self.ext_input = ext;
+    }
+
+    fn set_audio_rate_adjust(&mut self, factor: f32) {
+        self.audio_rate_adjust = (factor as f64).clamp(0.95, 1.05);
+    }
+
+    fn save_state(&self) -> Vec<u8> {
+        let snap = JaguarSaveState {
+            cpu: self.cpu.clone(),
+            bus: self.bus.clone(),
+            frame: self.frame,
+            total_68k_cycles: self.total_68k_cycles,
+        };
+        let config = bincode::config::standard().with_fixed_int_encoding();
+        bincode::serde::encode_to_vec(&snap, config).unwrap_or_default()
+    }
+
+    fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        if data.len() < 4 || &data[..4] != STATE_MAGIC {
+            return Err("Invalid Atari Jaguar save state".into());
+        }
+        let config = bincode::config::standard().with_fixed_int_encoding();
+        let (mut snap, _): (JaguarSaveState, usize) = bincode::serde::decode_from_slice(data, config)
+            .map_err(|e| format!("Failed to decode Jaguar save state: {e:?}"))?;
+        // Preserve skipped ROM buffers across state load
+        snap.bus.boot_rom = std::mem::take(&mut self.bus.boot_rom);
+        snap.bus.cart_rom = std::mem::take(&mut self.bus.cart_rom);
+        self.cpu = snap.cpu;
+        self.bus = snap.bus;
+        self.frame = snap.frame;
+        self.total_68k_cycles = snap.total_68k_cycles;
+        self.audio_out.clear();
+        self.audio_frac = 0.0;
+        self.sync_eeprom_bytes();
+        Ok(())
+    }
+
+    fn load_sram(&mut self, data: &[u8]) {
+        for i in 0..64 {
+            let o = i * 2;
+            if o + 1 < data.len() {
+                self.bus.jerry.eeprom.data[i] = u16::from_be_bytes([data[o], data[o + 1]]);
+            }
+        }
+        self.bus.jerry.eeprom.dirty = false;
+        self.sync_eeprom_bytes();
+    }
+
+    fn get_sram(&self) -> Option<&[u8]> {
+        Some(&self.eeprom_bytes)
+    }
+
+    fn reset(&mut self) {
+        self.bus.reset();
+        self.cpu.reset(&mut self.bus);
+        self.frame = 0;
+        self.total_68k_cycles = 0;
+        self.audio_out.clear();
+        self.audio_frac = 0.0;
+        self.last_audio_l = 0.0;
+        self.last_audio_r = 0.0;
+    }
+
+    fn has_battery(&self) -> bool {
+        !self.bus.cart_rom.is_empty()
+    }
+
+    fn save_battery_path(&self) -> &str {
+        "user://GD_EMU/JAGUAR/Saves"
+    }
+
+    fn save_filename(&self) -> &str {
+        &self.save_name
+    }
+
+    fn save_state_path(&self) -> &str {
+        "user://GD_EMU/JAGUAR/States"
+    }
+
+    fn power_on(&mut self) {}
+
+    fn power_off(&mut self) {
+        self.sync_eeprom_bytes();
+    }
+
+    fn is_sram_dirty(&self) -> bool {
+        self.bus.jerry.eeprom.dirty
+    }
+
+    fn clear_sram_dirty(&mut self) {
+        self.bus.jerry.eeprom.dirty = false;
+    }
+
+    fn get_current_frame(&self) -> i64 {
+        self.frame as i64
     }
 }
 
@@ -106,10 +413,10 @@ mod tests {
         );
 
         for f in 1..=frames {
-            sys.run_frame();
+            sys.step_frame();
             if f == 1 || f == 5 || f % 15 == 0 || f == frames {
                 println!(
-                    "frame {:3}: PC={:06X} SR={:04X} stopped={} halted={} ROMHI={} OLP={:08X}({}w) VMODE={:04X} VI={:04X} INT1={:02X}/{:02X} GPU_PC={:06X}(starts={},steps={},ctrl={:X}) DSP(starts={},steps={}) BLIT={} OP(vdb={:X}..{:X} bmp={} scl={} br={} gpu={} stp={}",
+                    "frame {:3}: PC={:06X} SR={:04X} stopped={} halted={} ROMHI={} OLP={:08X}({}w) VMODE={:04X} VI={:04X} INT1={:02X}/{:02X} GPU_PC={:06X}(starts={},steps={},ctrl={:X}) DSP(starts={},steps={}) BLIT={} OP(vdb={:X}..{:X} bmp={} scl={} br={} gpu={} stp={}) I2S={}",
                     f,
                     sys.cpu.instruction_pc(),
                     sys.cpu.sr,
@@ -128,9 +435,15 @@ mod tests {
                     sys.bus.gpu.ctrl,
                     sys.bus.dsp.starts,
                     sys.bus.dsp.steps,
-                    sys.bus.blitter_cmds,
-                    sys.bus.vdb, sys.bus.vde, sys.op.bitmaps_drawn, sys.op.scaled_drawn,
-                    sys.op.branches_taken, sys.op.gpu_objs, sys.op.stops,
+                    sys.bus.blitter.cmds_executed,
+                    sys.bus.vdb,
+                    sys.bus.vde,
+                    sys.op.bitmaps_drawn,
+                    sys.op.scaled_drawn,
+                    sys.op.branches_taken,
+                    sys.op.gpu_objs,
+                    sys.op.stops,
+                    sys.bus.jerry.i2s_ticks,
                 );
             }
         }

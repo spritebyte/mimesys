@@ -49,6 +49,9 @@ var library_dialog: LibraryDialog              # NEW (pass 2)
 var options_dialog: SystemOptionsDialog        # NEW (pass 2)
 var recent_menu: PopupMenu                     # NEW (pass 2)
 var _display_info: SystemDisplayInfo           # NEW (pass 2): kept so options apply live
+## the picture without waiting for the emulation thread (EmuSystem.frame_pipe; null: use
+## emu_system.get_frame_texture)
+var _frame_pipe = null
 var cheats_dialog: CheatsDialog                # NEW (cheats)
 var card_dialog: MemoryCardDialog
 var link_dialog: LinkLoadDialog                # NEW (link cable)
@@ -526,7 +529,7 @@ func _apply_display_options() -> void:
 	emu_system.set_debug_log(ProjectSettings.globalize_path("user://debug_%s.log" % sys) if dbg_on or speed_log else "")
 	emu_system.set_data_dir(ProjectSettings.globalize_path("user://"))
 	emu_system.set_option("debug_report", 1 if dbg_on else 0)
-	_analog_on = sys == "ps1" or sys == "ps2" or sys == "dc" or sys == "n64"
+	_analog_on = sys == "ps1" or sys == "ps2" or sys == "dc"
 	if sys == "ps1":
 		emu_system.set_option("ps1_pad", ["dualshock", "analog", "digital"].find(str(AppSettings.get_option(sys, "ps1_pad"))))
 		emu_system.set_option("ps1_rumble", 1 if AppSettings.get_option(sys, "ps1_rumble") else 0)
@@ -653,7 +656,7 @@ func _process(_delta):
 		_fps_timer_msec = now
 #		print("Real FPS: %d | Virtual FPS: %d" % [_real_fps, _virtual_fps])
 	if emu_system: #and emu_system.is_frame_ready():
-		var tex_to_apply = emu_system.get_frame_texture()
+		var tex_to_apply = _frame_pipe.get_frame_texture() if _frame_pipe else emu_system.get_frame_texture()
 		if tex_to_apply:
 			if EmulatorScreen.texture is AtlasTexture:
 				EmulatorScreen.texture.atlas = tex_to_apply
@@ -779,6 +782,10 @@ var _frame_time_usec := FRAME_TIME_USEC
 
 func _thread_loop():
 	var next_frame_time := Time.get_ticks_usec()
+	## late frames made up by the next ones (FramePacer, MIMESYS_PACE_CATCHUP); null: old pacing
+	var pacer = ClassDB.instantiate("FramePacer") if ClassDB.class_exists("FramePacer") else null
+	if pacer:
+		pacer.restart(_frame_time_usec, next_frame_time)
 	while true:
 		if exit_thread:
 			break
@@ -787,6 +794,8 @@ func _thread_loop():
 				_stop_rumble()
 			OS.delay_msec(10)
 			next_frame_time = Time.get_ticks_usec()
+			if pacer:
+				pacer.restart(_frame_time_usec, next_frame_time)
 			continue
 
 		var input_mask = _get_serialized_input()
@@ -810,6 +819,11 @@ func _thread_loop():
 		if not rumble.is_empty():
 			_apply_rumble(rumble)
 		_virtual_frame_count += 1
+		if pacer:
+			var wait: int = pacer.after_frame(Time.get_ticks_usec(), _frame_time_usec)
+			if wait > 0:
+				OS.delay_usec(wait)
+			continue
 		next_frame_time += _frame_time_usec
 		var now := Time.get_ticks_usec()
 		if next_frame_time > now:
@@ -984,6 +998,7 @@ func _stop_current() -> void:
 
 func _start_system(new_system, system_id: String, title: String) -> void:
 	emu_system = new_system
+	_frame_pipe = emu_system.frame_pipe() if emu_system.has_method("frame_pipe") else null
 	current_system_id = system_id
 	AppSettings.apply_input_profile(current_system_id)
 	emu_system.power_on()

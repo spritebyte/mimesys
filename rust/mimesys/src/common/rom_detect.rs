@@ -29,7 +29,7 @@ pub struct Guess {
 
 const GB_LOGO: [u8; 16] = [0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D];
 
-pub const SYSTEMS: [&str; 20] = ["nes", "gb", "gbc", "gba", "nds", "sms", "gg", "md", "coleco", "pce", "a2600", "a7800", "a5200", "lynx", "snes", "mcd", "32x", "dc", "3do", "n64",];
+pub const SYSTEMS: [&str; 21] = ["nes", "gb", "gbc", "gba", "nds", "sms", "gg", "md", "coleco", "pce", "a2600", "a7800", "a5200", "lynx", "snes", "mcd", "32x", "dc", "3do", "n64", "jaguar"];
 
 fn count(data: &[u8], pattern: &[u8]) -> usize {
     data.windows(pattern.len()).filter(|w| *w == pattern).count()
@@ -127,6 +127,12 @@ pub fn detect(data: &[u8], path: &str) -> Vec<Guess> {
     }
     if data.starts_with(b"NES\x1A") {
         return vec![Guess { system: "nes", score: 100, why: "iNES header".into() }];
+    }
+    if crate::jaguar::is_bios(data, &file) {
+        return vec![Guess { system: "jaguar", score: 100, why: "Atari Jaguar BIOS (no cart)".into() }];
+    }
+    if crate::jaguar::is_jaguar_rom(data) {
+        return vec![Guess { system: "jaguar", score: 100, why: "Atari Jaguar ROM header".into() }];
     }
     if crate::n64::is_n64_rom(data) {
         return vec![Guess { system: "n64", score: 100, why: "Nintendo 64 ROM header".into() }];
@@ -251,7 +257,8 @@ pub fn detect(data: &[u8], path: &str) -> Vec<Guess> {
         "nes" | "fds" => &["nes"], "gb" => &["gb"], "gbc" | "cgb" => &["gbc"], "sms" => &["sms"],
         "gg" => &["gg"], "col" | "cv" => &["coleco"], "pce" => &["pce"], "a26" => &["a2600"],
         "a78" => &["a7800"], "gba" | "agb" => &["gba"],
-        "md" | "gen" | "smd" => &["md"], "32x" => &["32x"], "nds" | "srl" => &["nds"], "a52" => &["a5200"], "lnx" | "lyx" => &["lynx"], "sfc" | "smc" | "swc" | "fig" => &["snes"], _ => &[],
+        "md" | "gen" | "smd" => &["md"], "32x" => &["32x"], "nds" | "srl" => &["nds"], "a52" => &["a5200"], "lnx" | "lyx" => &["lynx"], "sfc" | "smc" | "swc" | "fig" => &["snes"],
+        "j64" | "jag" => &["jaguar"], _ => &[],
     };
     for &sys in by_ext {
         s.add(sys, 30, &format!(".{ext} file"));
@@ -259,13 +266,14 @@ pub fn detect(data: &[u8], path: &str) -> Vec<Guess> {
     let folders = path.to_ascii_lowercase().replace('\\', "/");
     let mut parts: Vec<&str> = folders.split('/').collect();
     parts.pop();                                          // the file name itself
-    const FOLDER_HINTS: [(&str, &str); 22] = [
+    const FOLDER_HINTS: [(&str, &str); 25] = [
         ("snes", "snes"), ("super nintendo", "snes"), ("super famicom", "snes"),
         ("genesis", "md"), ("mega drive", "md"), ("megadrive", "md"), ("5200", "a5200"),
         ("2600", "a2600"), ("vcs", "a2600"), ("7800", "a7800"), ("nes", "nes"), ("famicom", "nes"),
         ("gameboy color", "gbc"), ("gbc", "gbc"), ("gameboy", "gb"), ("game boy", "gb"),
         ("master system", "sms"), ("game gear", "gg"), ("coleco", "coleco"),
-        ("turbografx", "pce"), ("pc engine", "pce"), ("lynx", "lynx"),
+        ("turbografx", "pce"), ("pc engine", "pce"), ("lynx", "lynx"), ("n64", "n64"),
+        ("3DO", "threedo"), ("jaguar", "jaguar")
     ];
     for part in parts {
         if let Some(&(_, sys)) = FOLDER_HINTS.iter().find(|(k, _)| part.contains(k)) {
