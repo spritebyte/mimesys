@@ -49,7 +49,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0504";
+const PATCH: &str = "0508";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -952,7 +952,7 @@ impl Ps2System {
         }
         crate::dlog!("PS2:   EE JIT: {} | {} blocks, {} translated ({}), {} retranslated (code changed), {} runs ({} through links{})",
             if self.jit_on { "on" } else { "off" }, self.jit.len(), self.jit.translated,
-            if self.jit.background() { format!("in the background, {} waiting", self.jit.pending()) } else { "here".into() },
+            if self.jit.background() { format!("in the background, {} waiting, {} moved up", self.jit.pending(), self.jit.boosted) } else { "here".into() },
             self.jit.stale, self.jit.runs,
             self.jit.linked, if crate::common::cpu::r5900::jit::linking() { "" } else { ", linking off" });
         {

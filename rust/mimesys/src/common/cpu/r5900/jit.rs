@@ -273,6 +273,8 @@ struct Block {
     va: u32,
     /// which translation this is (a background compile's result lands only on its own)
     ver: u32,
+    /// runs in the interpreter while its translation is out (`boost`)
+    wait: u32,
 }
 
 /// What a block's code calls (the bus's helpers) and how VU0 FMACs go: all a translation
@@ -309,13 +311,64 @@ struct Bg {
     join: Option<std::thread::JoinHandle<()>>,
     /// blocks sent and not back yet
     pending: usize,
+    /// the jobs for the compiler threads (`queue_on`; else `tx`, one thread in order)
+    q: Option<std::sync::Arc<Queue>>,
+    joins: Vec<std::thread::JoinHandle<()>>,
 }
 
 impl Drop for Bg {
     fn drop(&mut self) {
         self.tx = None;
+        if let Some(q) = &self.q { q.m.lock().unwrap_or_else(|e| e.into_inner()).quit = true; q.cv.notify_all(); }
         if let Some(j) = self.join.take() { let _ = j.join(); }
+        for j in self.joins.drain(..) { let _ = j.join(); }
     }
+}
+
+/// Blocks waiting for a compiler thread: the ones the interpreter keeps running while
+/// they wait (`Jit::boost`) first, then in the order sent. KFP's levels queue ~8000
+/// blocks at once; in order, a block hot now waited behind all of them
+struct Queue { m: std::sync::Mutex<QState>, cv: std::sync::Condvar }
+
+#[derive(Default)]
+struct QState {
+    /// by (block << 32 | translation)
+    jobs: HashMap<u64, Job>,
+    order: std::collections::VecDeque<u64>,
+    hot: std::collections::VecDeque<u64>,
+    /// bumped when the compilers' code can go (`Msg::Free`)
+    free_gen: u64,
+    quit: bool,
+}
+
+impl QState {
+    /// The next job: a hot one, else the oldest
+    fn take(&mut self) -> Option<Job> {
+        while let Some(k) = self.hot.pop_front() { if let Some(j) = self.jobs.remove(&k) { return Some(j); } }
+        while let Some(k) = self.order.pop_front() { if let Some(j) = self.jobs.remove(&k) { return Some(j); } }
+        None
+    }
+}
+
+/// Runs in the interpreter while waiting that move a block to the front (`PS2_EE_JIT_BOOST=n`, 0: never)
+fn boost_after() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PS2_EE_JIT_BOOST").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32))
+}
+
+/// Compiler threads (`PS2_EE_JIT_THREADS=n`; default 2 with 12+ CPUs, else 1)
+fn compile_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::env::var("PS2_EE_JIT_THREADS").ok().and_then(|v| v.trim().parse().ok())
+        .unwrap_or_else(|| default_compile_threads(std::thread::available_parallelism().map_or(1, |n| n.get()))).clamp(1, 8))
+}
+
+fn default_compile_threads(cpus: usize) -> usize { if cpus >= 12 { 2 } else { 1 } }
+
+/// `PS2_EE_JIT_QUEUE=0`: one compiler thread taking blocks in the order sent (before 0508)
+fn queue_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_EE_JIT_QUEUE").map_or(true, |v| v.trim() != "0"))
 }
 
 /// VCALLMS / VCALLMSR go straight to `EeBus::cop2_op` (as the interpreter calls it) rather
@@ -358,6 +411,8 @@ pub struct Jit {
     pub runs: u64,
     /// of those, entered through a link
     pub linked: u64,
+    /// blocks moved to the front of the compile queue (`boost`)
+    pub boosted: u64,
     pub translated: u64,
     pub stale: u64,
     /// cycles skipped in polling loops (taken by the system's speed report)
@@ -684,7 +739,7 @@ impl Jit {
             slots: vec![(NONE, NONE); SLOTS], index: HashMap::new(), blocks: Vec::new(),
             cold: HashMap::new(), hot: 16, tlb: 0, mem: None, compiled: 0,
             rd: Vec::new(), wr: Vec::new(), pages_for: None, filled: Vec::new(),
-            runs: 0, linked: 0, translated: 0, stale: 0, idle: 0, yield_skip: 0, exact: false, exits: [0; 6], poll: None,
+            runs: 0, linked: 0, boosted: 0, translated: 0, stale: 0, idle: 0, yield_skip: 0, exact: false, exits: [0; 6], poll: None,
         }
     }
 
@@ -695,7 +750,19 @@ impl Jit {
         self.blocks.clear();
         self.cold.clear();
         self.epoch = self.epoch.wrapping_add(1);
-        if self.compiled > MAX_COMPILED {
+        let free = self.compiled > MAX_COMPILED;
+        // (jobs still queued are for blocks just thrown away: dropped, not translated)
+        if let Some(bg) = self.bg.as_mut() {
+            if let Some(q) = &bg.q {
+                let mut s = q.m.lock().unwrap_or_else(|e| e.into_inner());
+                bg.pending -= s.jobs.len().min(bg.pending);
+                s.jobs.clear();
+                s.order.clear();
+                s.hot.clear();
+                if free { s.free_gen += 1; }
+            }
+        }
+        if free {
             if let Some(m) = self.comp.module.take() { unsafe { m.free_memory(); } }
             if let Some(tx) = self.bg.as_ref().and_then(|b| b.tx.as_ref()) { let _ = tx.send(Msg::Free); }
             self.compiled = 0;
@@ -706,6 +773,7 @@ impl Jit {
     /// theirs is ready)
     pub fn use_background(&mut self) {
         if self.bg.is_some() || !bg_on() { return; }
+        if queue_on() { return self.use_background_threads(compile_threads()); }
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         let (dtx, drx) = std::sync::mpsc::channel::<Done>();
         let join = std::thread::Builder::new().name("ee-jit".into()).spawn(move || {
@@ -723,10 +791,58 @@ impl Jit {
         });
         match join {
             Ok(j) => {
-                self.bg = Some(Bg { tx: Some(tx), rx: drx, join: Some(j), pending: 0 });
+                self.bg = Some(Bg { tx: Some(tx), rx: drx, join: Some(j), pending: 0, q: None, joins: Vec::new() });
                 crate::dlog!("PS2: EE blocks are translated on their own thread (PS2_EE_JIT_BG=0 turns it off)");
             }
             Err(_) => crate::dlog!("PS2: the EE translation thread didn't start; translating here"),
+        }
+    }
+
+    /// `n` compiler threads taking jobs from a `Queue`
+    fn use_background_threads(&mut self, n: usize) {
+        let q = std::sync::Arc::new(Queue { m: Default::default(), cv: Default::default() });
+        let (dtx, drx) = std::sync::mpsc::channel::<Done>();
+        let mut joins = Vec::new();
+        for k in 0..n {
+            let (q, dtx) = (q.clone(), dtx.clone());
+            let name = if k == 0 { "ee-jit".to_string() } else { format!("ee-jit{}", k + 1) };
+            let r = std::thread::Builder::new().name(name).spawn(move || {
+                let mut comp = Compiler { module: None, fctx: FunctionBuilderContext::new(), names: 0 };
+                let mut seen = 0;
+                loop {
+                    let (j, g) = {
+                        let mut s = q.m.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if s.quit { return; }
+                            if let Some(j) = s.take() { break (j, s.free_gen); }
+                            s = q.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    // (the dispatcher threw away every block: this thread's code can go)
+                    if g != seen { if let Some(m) = comp.module.take() { unsafe { m.free_memory(); } } seen = g; }
+                    let (f, targets, dynx) = comp.emit(j.va, &j.ins, j.links, j.idx, j.poll, j.pure, j.h);
+                    if dtx.send(Done { idx: j.idx, ver: j.ver, epoch: j.epoch, f: f as usize, targets, dynx }).is_err() { return; }
+                }
+            });
+            match r { Ok(j) => joins.push(j), Err(_) => break }
+        }
+        if joins.is_empty() { crate::dlog!("PS2: the EE translation thread didn't start; translating here"); return; }
+        crate::dlog!("PS2: EE blocks are translated on {} thread(s), blocks the interpreter keeps running first (PS2_EE_JIT_THREADS=n, PS2_EE_JIT_QUEUE=0 one in order, PS2_EE_JIT_BG=0 here)", joins.len());
+        self.bg = Some(Bg { tx: None, rx: drx, join: None, pending: 0, q: Some(q), joins });
+    }
+
+    /// A block the interpreter keeps running while its translation is out: to the front
+    /// of the queue
+    #[cold]
+    fn boost(&mut self, idx: u32) {
+        let n = boost_after();
+        let Some(b) = self.blocks.get_mut(idx as usize) else { return };
+        b.wait = b.wait.saturating_add(1);
+        if n == 0 || b.wait != n { return; }
+        let key = (idx as u64) << 32 | b.ver as u64;
+        if let Some(q) = self.bg.as_ref().and_then(|bg| bg.q.as_ref()) {
+            let mut s = q.m.lock().unwrap_or_else(|e| e.into_inner());
+            if s.jobs.contains_key(&key) { s.hot.push_back(key); self.boosted += 1; }
         }
     }
 
@@ -841,7 +957,8 @@ impl Jit {
             }
         }
         let b = &self.blocks[idx as usize];
-        Some((b.f?, b.words[0], b.pure, idx, b.words.len() as u32))
+        let Some(f) = b.f else { self.boost(idx); return None };
+        Some((f, b.words[0], b.pure, idx, b.words.len() as u32))
     }
 
     /// Block `from` just ended at `pc` and block `to` starts there: point `from`'s link cell
@@ -893,7 +1010,7 @@ impl Jit {
     fn translate<B: EeBus>(&mut self, cpu: &R5900, va: u32, idx: u32) -> Block {
         self.vers = self.vers.wrapping_add(1);
         let ver = self.vers;
-        let none = Block { f: None, page: 0, pgen: 0, src: std::ptr::null(), words: Box::new([]), check: false, pure: false, links: no_links(), dynx: false, va, ver };
+        let none = Block { f: None, page: 0, pgen: 0, src: std::ptr::null(), words: Box::new([]), check: false, pure: false, links: no_links(), dynx: false, va, ver, wait: 0 };
         let Some((src, avail)) = self.code(cpu, va) else { return none };
         let check = self.mem.is_some_and(|m| (src as usize).wrapping_sub(m.ram as usize) < m.ram_len);
         // watch the page for writes from now on, before reading the code
@@ -929,7 +1046,7 @@ impl Jit {
             }
         }
         let words: Box<[u32]> = ins.clone().into_boxed_slice();
-        if ins.is_empty() { return Block { f: None, page, pgen, src, words, check, pure: false, links: no_links(), dynx: false, va, ver }; }
+        if ins.is_empty() { return Block { f: None, page, pgen, src, words, check, pure: false, links: no_links(), dynx: false, va, ver, wait: 0 }; }
         let pure = ins.iter().all(|&w| match kind(w) {
             // (not BC1x: it reads FCR31)
             K::Branch => w >> 26 != 0x11,
@@ -945,15 +1062,25 @@ impl Jit {
         if let Some(bg) = self.bg.as_mut() {
             // (its code comes later: `take_done`; the interpreter runs it meanwhile)
             let job = Job { va, idx, ver, epoch: self.epoch, ins, links: links.as_ptr() as usize, poll, pure, h: Helpers::of::<B>() };
+            if let Some(q) = &bg.q {
+                let key = (idx as u64) << 32 | ver as u64;
+                let mut s = q.m.lock().unwrap_or_else(|e| e.into_inner());
+                s.jobs.insert(key, job);
+                s.order.push_back(key);
+                drop(s);
+                q.cv.notify_one();
+                bg.pending += 1;
+                return Block { f: None, page, pgen, src, words, check, pure, links, dynx: false, va, ver, wait: 0 };
+            }
             if bg.tx.as_ref().is_some_and(|tx| tx.send(Msg::Job(job)).is_ok()) {
                 bg.pending += 1;
-                return Block { f: None, page, pgen, src, words, check, pure, links, dynx: false, va, ver };
+                return Block { f: None, page, pgen, src, words, check, pure, links, dynx: false, va, ver, wait: 0 };
             }
-            return Block { f: None, page, pgen, src, words, check, pure: false, links, dynx: false, va, ver };
+            return Block { f: None, page, pgen, src, words, check, pure: false, links, dynx: false, va, ver, wait: 0 };
         }
         let (f, targets, dynx) = self.comp.emit(va, &ins, links.as_ptr() as usize, idx, poll, pure, Helpers::of::<B>());
         for (k, t) in targets.into_iter().enumerate() { links[k].pc = t; }
-        Block { f: Some(f), page, pgen, src, words, check, pure, links, dynx, va, ver }
+        Block { f: Some(f), page, pgen, src, words, check, pure, links, dynx, va, ver, wait: 0 }
     }
 }
 
@@ -3675,7 +3802,8 @@ mod tests {
             b.gpr[20] = 8;
             let mut jit = Jit::new();
             jit.hot = 1;
-            jit.use_background();
+            // (every other seed: three compiler threads and the queue, 0508)
+            if seed % 2 == 0 { jit.use_background_threads(3); } else { jit.use_background(); }
             assert!(jit.bg.is_some());
             let mut k = 0;
             while b.pc != end && k < 10_000 {
@@ -3701,6 +3829,51 @@ mod tests {
         assert!(linked > 150, "only {linked} linked runs");
     }
 
+    /// 0508: a block the interpreter keeps running while its translation waits goes to the
+    /// front of the compile queue; a flush drops what's still queued
+    #[test]
+    fn a_block_run_while_waiting_jumps_the_compile_queue() {
+        let mut ram = Ram(vec![0; 0x40_0000]);
+        // BASE: ADDIU r2, r2, 1; J BASE; NOP; first four other blocks at BASE + 0x40 ..,
+        // each ADDIU r3, r3, 1; J next; NOP, the last on to BASE
+        let code = [i(0x09, 2, 2, 1), 2 << 26 | (BASE >> 2 & 0x03FF_FFFF), 0];
+        for (k, w) in code.iter().enumerate() { ram.write32(0x1000 + 4 * k as u32, *w); }
+        for h in 0..4u32 {
+            let next = if h == 3 { BASE } else { BASE + 0x40 + 0x10 * (h + 1) };
+            let hop = [i(0x09, 3, 3, 1), 2 << 26 | (next >> 2 & 0x03FF_FFFF), 0];
+            for (k, w) in hop.iter().enumerate() { ram.write32(0x1040 + 0x10 * h + 4 * k as u32, *w); }
+        }
+        let mut c = R5900::new();
+        c.jump(BASE + 0x40);
+        let mut jit = Jit::new();
+        jit.hot = 1;
+        // a queue with no compiler threads: the test looks at it
+        let q = std::sync::Arc::new(Queue { m: Default::default(), cv: Default::default() });
+        let (_dtx, drx) = std::sync::mpsc::channel::<Done>();
+        jit.bg = Some(Bg { tx: None, rx: drx, join: None, pending: 0, q: Some(q.clone()), joins: Vec::new() });
+        // (blocks from the other places a slice stopped in the loop go first in order)
+        for _ in 0..16 { c.run_jit(&mut ram, &mut jit, 1); }
+        let queued = q.m.lock().unwrap().jobs.len();
+        assert!(queued >= 2 && jit.pending() == queued, "{queued} queued");
+        let first = q.m.lock().unwrap().order.front().copied().unwrap();
+        // the loop goes on in the interpreter: its block waits, run after run
+        for _ in 0..(boost_after() as usize + 4) * 3 { c.run_jit(&mut ram, &mut jit, 1); }
+        assert!(jit.boosted >= 1);
+        let base = jit.blocks.iter().position(|b| b.va == BASE).unwrap() as u32;
+        let next = q.m.lock().unwrap().take().map(|j| (j.idx, j.va));
+        assert_eq!(next, Some((base, BASE)), "the loop's block is translated first");
+        assert_ne!(first >> 32, base as u64, "(it wasn't first in order)");
+        // a flush drops the rest, and they no longer count as waiting
+        jit.flush();
+        assert!(q.m.lock().unwrap().jobs.is_empty());
+        assert_eq!(jit.pending(), 1, "only the one taken is still out");
+    }
+
+    #[test]
+    fn compile_threads_are_two_on_a_big_machine() {
+        assert_eq!([2, 8, 12, 16, 32].map(default_compile_threads), [1, 1, 2, 2, 2]);
+    }
+
     /// A background translation that comes back after its block was translated again
     /// (the code changed) is thrown away; the newer one is used
     #[test]
@@ -3715,7 +3888,7 @@ mod tests {
         // the compiler thread is this test: it takes the jobs and answers when it likes
         let (jtx, jrx) = std::sync::mpsc::channel::<Msg>();
         let (dtx, drx) = std::sync::mpsc::channel::<Done>();
-        jit.bg = Some(Bg { tx: Some(jtx), rx: drx, join: None, pending: 0 });
+        jit.bg = Some(Bg { tx: Some(jtx), rx: drx, join: None, pending: 0, q: None, joins: Vec::new() });
         let mut comp = Compiler { module: None, fctx: FunctionBuilderContext::new(), names: 0 };
         let mut answer = |m: Msg| {
             let Msg::Job(j) = m else { panic!("not a job") };

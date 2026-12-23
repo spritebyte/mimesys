@@ -77,10 +77,18 @@ impl JriscState {
         }
     }
 
-    /// Latch interrupt `irq` (0..=4 on GPU, 0..=5 on DSP) into CTRL bits 6..=11.
+    /// Latch interrupt `irq` (0..=4 on GPU, 0..=5 on DSP) into CTRL bits 6..=11
+    /// only when the corresponding enable bit in G_FLAGS / D_FLAGS is set.
     #[inline]
-    pub fn raise_irq(&mut self, irq: u8) {
-        if irq <= 5 {
+    pub fn raise_irq(&mut self, irq: u8, is_dsp: bool) {
+        let enabled = if irq < 5 {
+            (self.flags & (1 << (4 + irq))) != 0
+        } else if is_dsp && irq == 5 {
+            (self.flags & (1 << 16)) != 0
+        } else {
+            false
+        };
+        if enabled {
             self.ctrl |= 1 << (6 + irq);
         }
     }
@@ -112,7 +120,7 @@ impl JriscState {
                 self.flags = val & mask;
             }
             0x04 => self.mtxc = val & 0x1F,
-            0x08 => self.mtxa = val & 0x00FF_FFF8,
+            0x08 => self.mtxa = val & 0x00FF_FFFC,
             0x0C => self.end = val,
             0x10 => {
                 self.pc = val & 0x00FF_FFFE;
@@ -127,7 +135,7 @@ impl JriscState {
                     self.starts += 1;
                 }
                 if (val & 0x04) != 0 {
-                    self.raise_irq(0); // FORCEINT0
+                    self.raise_irq(0, is_dsp); // FORCEINT0
                 }
                 if (val & 0x02) != 0 {
                     return Some(if is_dsp { INT_JERRY } else { INT_GPU });
@@ -169,7 +177,7 @@ impl JriscState {
             match reg {
                 0x00 => self.flags = (self.flags & 0xFFFF) | (next & 0x0001_0000),
                 0x04 => self.mtxc = next & 0x1F,
-                0x08 => self.mtxa = next & 0x00FF_FFF8,
+                0x08 => self.mtxa = next & 0x00FF_FFFC,
                 0x0C => self.end = next,
                 0x10 => self.pc = next & 0x00FF_FFFE,
                 0x14 => {} // G_CTRL / D_CTRL control bits live in the low 16 bits
@@ -589,18 +597,20 @@ pub fn step<const IS_DSP: bool>(bus: &mut JaguarBus) -> u32 {
         // 28: ROR r1, r2
         28 => {
             let s = cpu_mut::<IS_DSP>(bus);
+            let v = s.regs[bank][r2];
             let n = s.regs[bank][r1] & 31;
-            let res = s.regs[bank][r2].rotate_right(n);
+            let res = v.rotate_right(n);
             s.regs[bank][r2] = res;
-            s.set_zcn(res, (res & 0x8000_0000) != 0);
+            s.set_zcn(res, (v & 0x8000_0000) != 0);
         }
         // 29: RORQ #n, r2
         29 => {
             let s = cpu_mut::<IS_DSP>(bus);
+            let v = s.regs[bank][r2];
             let n = quick32(r1 as u32) & 31;
-            let res = s.regs[bank][r2].rotate_right(n);
+            let res = v.rotate_right(n);
             s.regs[bank][r2] = res;
-            s.set_zcn(res, (res & 0x8000_0000) != 0);
+            s.set_zcn(res, (v & 0x8000_0000) != 0);
         }
         // 30: CMP r1, r2
         30 => {
@@ -806,8 +816,10 @@ pub fn step<const IS_DSP: bool>(bus: &mut JaguarBus) -> u32 {
                 let col = (s.mtxc & 0x10) != 0;
                 (w, col, s.mtxa, s.regs[bank ^ 1])
             };
+            let local_base = addr & 0x00FF_F000;
+            let mut off = addr & 0x0FFC;
+            let stride = if col_major { (width as u32) * 4 } else { 4 };
             let mut sum = 0i64;
-            let stride = if col_major { (width as u32) * 2 } else { 2 };
             for i in 0..width {
                 let reg_val = alt[(r1 + (i >> 1)) & 31];
                 let a = if (i & 1) == 0 {
@@ -815,11 +827,13 @@ pub fn step<const IS_DSP: bool>(bus: &mut JaguarBus) -> u32 {
                 } else {
                     (reg_val >> 16) as i16 as i64
                 };
-                let b = (bus.read16(addr) as i16) as i64;
+                let b = (bus.read32(local_base | off) as i16) as i64;
                 sum = sum.wrapping_add(a * b);
-                addr = addr.wrapping_add(stride);
+                off = (off.wrapping_add(stride)) & 0x0FFC;
             }
+            addr = local_base | off;
             let s = cpu_mut::<IS_DSP>(bus);
+            s.mtxa = addr;
             s.acc = if IS_DSP { (sum << 24) >> 24 } else { sum as i32 as i64 };
             let res = s.acc as u32;
             s.regs[bank][r2] = res;

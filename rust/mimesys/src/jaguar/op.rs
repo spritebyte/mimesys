@@ -221,7 +221,7 @@ impl ObjectProcessor {
                         bus.ob[3] = p0 as u16;
                         self.gpu_objs += 1;
                         bus.op_waiting_obf = true;
-                        bus.gpu.raise_irq(3);
+                        bus.gpu.raise_irq(3, false);
                         let mut budget = 512u32;
                         while bus.op_waiting_obf && bus.gpu.running() && budget > 0 {
                             let c = crate::jaguar::jrisc::step::<false>(bus);

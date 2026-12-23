@@ -95,7 +95,8 @@ impl JaguarSystem {
 
         for half_line in 0..NTSC_HALF_LINES {
             self.bus.vc = half_line;
-            if (half_line & 1) == 0 {
+//            if (half_line & 1) == 0 {
+            if (half_line & 1) == (self.bus.vdb & 1) {
                 self.op.process_scanline(&mut self.bus, half_line);
             }
             if half_line == self.bus.vi {
@@ -136,6 +137,78 @@ impl JaguarSystem {
             self.sync_eeprom_bytes();
         }
     }
+
+    #[cfg(test)]
+    fn step_frame_trace_dsp2(&mut self, trace: &mut Vec<String>, done: &mut bool) {
+        self.bus.jerry.audio_samples.clear();
+        self.op.begin_frame();
+
+        for half_line in 0..NTSC_HALF_LINES {
+            self.bus.vc = half_line;
+            if (half_line & 1) == (self.bus.vdb & 1) {
+                self.op.process_scanline(&mut self.bus, half_line);
+            }
+            if half_line == self.bus.vi {
+                self.bus.raise_tom_irq(INT_VIDEO);
+            }
+
+            let mut budget = CYCLES_PER_HALF_LINE;
+            while budget > 0 {
+                self.cpu.ipl = self.bus.cpu_ipl();
+                let used = self.cpu.step(&mut self.bus) as i32;
+                budget -= used;
+                self.total_68k_cycles += used as u64;
+
+                let risc_budget = (used * 2) as u32;
+                self.bus.tick_timers(risc_budget);
+
+                if self.bus.gpu.running() {
+                    let mut g = 0u32;
+                    while g < risc_budget && self.bus.gpu.running() {
+                        g += jrisc::step::<false>(&mut self.bus);
+                    }
+                }
+                if self.bus.dsp.running() {
+                    let mut d = 0u32;
+                    while d < risc_budget && self.bus.dsp.running() {
+                        if !*done && self.bus.dsp.starts == 2 {
+                            let pc = self.bus.dsp.pc;
+                            let ins = self.bus.read16(pc);
+                            let b = self.bus.dsp.bank();
+                            let r1 = ((ins >> 5) & 0x1F) as usize;
+                            let r2 = (ins & 0x1F) as usize;
+                            trace.push(format!(
+                                "  #{:4} {pc:06X}: {ins:04X} (op={:2} r1={:2}[{:08X}] r2={:2}[{:08X}] flg={:X})",
+                                trace.len(), ins >> 10, r1, self.bus.dsp.regs[b][r1],
+                                r2, self.bus.dsp.regs[b][r2], self.bus.dsp.flags & 0xF
+                            ));
+                        }
+                        d += jrisc::step::<true>(&mut self.bus);
+                        if !*done && self.bus.dsp.starts == 2 && !self.bus.dsp.running() {
+                            *done = true;
+                            println!(
+                                "=== DSP #2 HALTED after {} steps (68K PC={:06X} F1B9D8={:08X}) ===",
+                                trace.len(), self.cpu.instruction_pc(), self.bus.read32(0x00F1B9D8)
+                            );
+                            let head = trace.len().min(24);
+                            println!("--- FIRST {head} ---");
+                            for line in &trace[..head] { println!("{line}"); }
+                            let tail_start = trace.len().saturating_sub(48).max(head);
+                            println!("--- LAST {} ---", trace.len() - tail_start);
+                            for line in &trace[tail_start..] { println!("{line}"); }
+                        }
+                    }
+                }
+
+                self.bus.hc = (((CYCLES_PER_HALF_LINE - budget).max(0)) as u16) & 0x3FF;
+            }
+        }
+
+        self.frame += 1;
+        self.convert_rgba();
+        self.resample_audio();
+    }
+
 
     fn convert_rgba(&mut self) {
         let len = self.op.framebuffer.len();
@@ -418,11 +491,74 @@ mod tests {
             sys.cpu.r[15],
         );
 
+        let diag = std::env::var_os("JAG_DIAG").is_some();
+        let mut dumped_cart_gpu = false;
+        let mut dumped_bios_365 = false;
+        let trace_dsp = std::env::var_os("JAG_DSP_TRACE").is_some();
+        let mut dsp_trace = Vec::new();
+        let mut dsp_done = false;
+
         for f in 1..=frames {
-            sys.step_frame();
+            let prev_gpu_starts = sys.bus.gpu.starts;
+            if f == frames && std::env::var_os("JAG_BLIT_LOG").is_some() {
+    sys.bus.blitter.trace = true;
+    sys.bus.blitter.trace_count = 0;
+}
+            if trace_dsp {
+                sys.step_frame_trace_dsp2(&mut dsp_trace, &mut dsp_done);
+            } else {
+                sys.step_frame();
+            }
+            
+            // 1. BIOS Object List at frame 365 (while ATARI text is active)
+            if diag && !dumped_bios_365 && f == 365 {
+                dumped_bios_365 = true;
+                println!("=== BIOS FRAME 365 (OLP={:08X} VMODE={:04X}) ===", sys.bus.olp, sys.bus.vmode);
+                let mut a = sys.bus.olp & 0x00FF_FFF8;
+                for _ in 0..12 {
+                    let p0 = sys.bus.read_phrase(a);
+                    let t = p0 & 7;
+                    let p1 = if t <= 1 { sys.bus.read_phrase(a + 8) } else { 0 };
+                    let p2 = if t == 1 { sys.bus.read_phrase(a + 16) } else { 0 };
+                    println!("  OL {a:06X}: t={t} p0={p0:016X} p1={p1:016X} p2={p2:016X}");
+                    if t == 4 { break; }
+                    let link = (((p0 >> 24) & 0x7_FFFF) as u32) << 3;
+                    a = if t <= 1 { link } else { a + 8 };
+                    if a == 0 { break; }
+                }
+            }
+
+            // 2. Cart GPU entry (captures Bubsy's RNC decompressor code + params)
+            if diag && !dumped_cart_gpu && f >= 490 && sys.bus.gpu.starts > prev_gpu_starts
+                && sys.cpu.instruction_pc() >= 0x800000
+            {
+                dumped_cart_gpu = true;
+                println!(
+                    "=== CART GPU START @ frame {f} (starts={}, PC={:06X} flags={:08X}) ===",
+                    sys.bus.gpu.starts, sys.bus.gpu.pc, sys.bus.gpu.flags
+                );
+                println!("  68K A={:08X?} D={:08X?}", &sys.cpu.r[8..16], &sys.cpu.r[0..8]);
+                println!("  GPU_RAM F03000..F03140:");
+                for a in (0x00F03000..0x00F03140u32).step_by(16) {
+                    print!("    {a:06X}:");
+                    for o in (0..16u32).step_by(2) {
+                        print!(" {:04X}", sys.bus.read16(a + o));
+                    }
+                    println!();
+                }
+                println!("  GPU_RAM F03420..F03460:");
+                for a in (0x00F03420..0x00F03460u32).step_by(16) {
+                    print!("    {a:06X}:");
+                    for o in (0..16u32).step_by(4) {
+                        print!(" {:08X}", sys.bus.read32(a + o));
+                    }
+                    println!();
+                }
+            }
+
             if f == 1 || f == 5 || f % 15 == 0 || f == frames {
                 println!(
-                    "frame {:3}: PC={:06X} SR={:04X} stopped={} halted={} ROMHI={} OLP={:08X}({}w) VMODE={:04X} VI={:04X} INT1={:02X}/{:02X} GPU_PC={:06X}(starts={},steps={},ctrl={:X}) DSP(starts={},steps={}) BLIT={} OP(vdb={:X}..{:X} bmp={} scl={} br={} gpu={} stp={}) I2S={}",
+                    "frame {:3}: PC={:06X} SR={:04X} stopped={} halted={} ROMHI={} OLP={:08X}({}w) VMODE={:04X} VI={:04X} INT1={:02X}/{:02X} PIT=({:04X},{:04X}) GPU_PC={:06X}(starts={},steps={},ctrl={:X}) DSP_PC={:06X}(starts={},steps={},ctrl={:X}) BLIT={} OP(vdb={:X}..{:X} bmp={} scl={} br={} gpu={} stp={}) I2S={}",
                     f,
                     sys.cpu.instruction_pc(),
                     sys.cpu.sr,
@@ -435,12 +571,16 @@ mod tests {
                     sys.bus.vi,
                     sys.bus.int1_pending,
                     sys.bus.int1_enable,
+                    sys.bus.pit0,
+                    sys.bus.pit1,
                     sys.bus.gpu.pc,
                     sys.bus.gpu.starts,
                     sys.bus.gpu.steps,
                     sys.bus.gpu.ctrl,
+                    sys.bus.dsp.pc,
                     sys.bus.dsp.starts,
                     sys.bus.dsp.steps,
+                    sys.bus.dsp.ctrl,
                     sys.bus.blitter.cmds_executed,
                     sys.bus.vdb,
                     sys.bus.vde,
@@ -454,46 +594,73 @@ mod tests {
             }
         }
 
-        if std::env::var_os("JAG_DIAG").is_some() {
+        if diag {
             let pc68 = sys.cpu.instruction_pc();
             println!("=== 68K @ {pc68:06X} ===");
-            let base68 = pc68.saturating_sub(0x18);
-            for a in (base68..base68 + 0x40).step_by(16) {
+            let base68 = pc68.saturating_sub(0x30);
+            for a in (base68..base68 + 0x60).step_by(16) {
                 print!("  {a:06X}:");
                 for o in (0..16u32).step_by(2) {
                     print!(" {:04X}", sys.bus.read16(a + o));
                 }
                 println!();
             }
-            println!("  D={:08X?}", &sys.cpu.r[0..8]);
-            println!("  A={:08X?}", &sys.cpu.r[8..16]);
+            println!("  D={:08X?} A={:08X?}", &sys.cpu.r[0..8], &sys.cpu.r[8..16]);
 
-            println!(
-                "=== GPU @ {:06X} flags={:08X} ctrl={:08X} ===",
-                sys.bus.gpu.pc, sys.bus.gpu.flags, sys.bus.gpu.ctrl
-            );
-            let gb = sys.bus.gpu.bank();
-            println!("  R[0..16] ={:08X?}", &sys.bus.gpu.regs[gb][0..16]);
-            println!("  R[16..32]={:08X?}", &sys.bus.gpu.regs[gb][16..32]);
-
-            // Trace 48 GPU instructions to capture the exact loop
-            println!("=== GPU TRACE (48 steps) ===");
-            for _ in 0..48 {
-                let pc = sys.bus.gpu.pc;
-                let ins = sys.bus.read16(pc);
-                let b = sys.bus.gpu.bank();
-                let r1 = ((ins >> 5) & 0x1F) as usize;
-                let r2 = (ins & 0x1F) as usize;
-                println!(
-                    "  {pc:06X}: {ins:04X} (op={:2} r1={:2}[{:08X}] r2={:2}[{:08X}] flg={:X})",
-                    ins >> 10, r1, sys.bus.gpu.regs[b][r1], r2, sys.bus.gpu.regs[b][r2],
-                    sys.bus.gpu.flags & 0xF
-                );
-                if jrisc::step::<false>(&mut sys.bus) == 0 {
-                    break;
+            let dpc = sys.bus.dsp.pc;
+            println!("=== DSP @ {dpc:06X} flags={:08X} ctrl={:08X} ===", sys.bus.dsp.flags, sys.bus.dsp.ctrl);
+            let dbase = dpc.saturating_sub(0x60);
+            for a in (dbase..dbase + 0x70).step_by(16) {
+                print!("  {a:06X}:");
+                for o in (0..16u32).step_by(2) {
+                    print!(" {:04X}", sys.bus.read16(a + o));
                 }
+                println!();
             }
         }
+
+        if std::env::var_os("JAG_OL").is_some() {
+            println!(
+                "=== OBJECT LIST @ frame {} (OLP={:08X} VMODE={:04X} VDB={:X} VDE={:X} VBB={:X} HDB1={:X} HDE={:X}) ===",
+                frames, sys.bus.olp, sys.bus.vmode, sys.bus.vdb, sys.bus.vde, sys.bus.vbb, sys.bus.hdb1, sys.bus.hde
+            );
+            let mut a = sys.bus.olp & 0x00FF_FFF8;
+            for _ in 0..32 {
+                let p0 = sys.bus.read_phrase(a);
+                let t = p0 & 7;
+                let ypos = (p0 >> 3) & 0x7FF;
+                let h = (p0 >> 14) & 0x3FF;
+                let link = (((p0 >> 24) & 0x7_FFFF) as u32) << 3;
+                let data = (((p0 >> 43) & 0x1F_FFFF) as u32) << 3;
+                match t {
+                    0 | 1 => {
+                        let p1 = sys.bus.read_phrase(a + 8);
+                        let p2 = if t == 1 { sys.bus.read_phrase(a + 16) } else { 0 };
+                        let xpos = (p1 & 0xFFF) as u16;
+                        let depth = (p1 >> 12) & 7;
+                        let pitch = (p1 >> 15) & 7;
+                        let dw = (p1 >> 18) & 0x3FF;
+                        let iw = (p1 >> 28) & 0x3FF;
+                        let flags = (p1 >> 45) & 0xF;
+                        let fp = (p1 >> 49) & 0x3F;
+                        println!(
+                            "  {a:06X}: t={t} data={data:06X} y={ypos:3X} h={h:3} x={xpos:3X} dep={depth} pit={pitch} dw={dw} iw={iw} flg={flags:X} fp={fp} p2={p2:06X} -> {link:06X}"
+                        );
+                        a = link;
+                    }
+                    3 => {
+                        let cc = (p0 >> 14) & 7;
+                        println!("  {a:06X}: BRANCH cc={cc} y={ypos:3X} -> {link:06X}");
+                        a += 8;
+                    }
+                    2 => { println!("  {a:06X}: GPU_INT p0={p0:016X}"); a += 8; }
+                    4 => { println!("  {a:06X}: STOP p0={p0:016X}"); break; }
+                    _ => { println!("  {a:06X}: OTHER t={t}"); break; }
+                }
+                if a == 0 { break; }
+            }
+        }
+
 
         sys.op.write_ppm("jaguar.ppm").expect("failed to write jaguar.ppm");
         println!("Wrote {}x{} screenshot to jaguar.ppm", sys.op.width, sys.op.height);

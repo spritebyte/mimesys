@@ -197,13 +197,19 @@ impl GsDraw {
         let zr = (c.zte && !(c.zmsk && c.ztst == 1 && z_unused_on())).then(|| Target { bp: c.zbp, bw: c.fbw, psm: c.zpsm, pages: pages_of(c.zbp, c.fbw, c.zpsm, y0, y1) });
         let zalone = zr.as_ref().is_some_and(|z| z.pages.overlaps(&fr.pages));
         let mut alone = zalone;
+        // (frame and Z at one base on one page grid: a pixel's frame and Z words are in its
+        // own page, so pages can go to different threads as long as each page is one
+        // thread's, in order; GoW II writes CT24 colour + Z24 into one 64x416 buffer in
+        // 32-pixel columns, 32 a frame drawn on one thread)
+        let page_local = zalone && c.zbp == c.fbp && pw(c.zpsm) == pw(c.fpsm) && ph(c.zpsm) == ph(c.fpsm) && page_bands_on();
         // (pixels in order, one at a time: its frame, Z or texture share pages)
         let mut seq = zalone;
         let clash = |t: &Target, b: &Batch| b.targets.iter().any(|e| (e.bp, e.bw, e.psm) != (t.bp, t.bw, t.psm) && e.pages.overlaps(&t.pages));
-        if clash(&fr, &self.batch) || zr.as_ref().is_some_and(|z| clash(z, &self.batch)) { self.flush_for(WHY_LAYOUT); }
+        let single = self.batch.single;
+        if !single && (clash(&fr, &self.batch) || zr.as_ref().is_some_and(|z| clash(z, &self.batch))) { self.flush_for(WHY_LAYOUT); }
         // writing pages a row-local sprite read through another layout (rows would differ)
         if let Some((bp, bw, psm, p)) = self.batch.rl {
-            if [Some(&fr), zr.as_ref()].into_iter().flatten().any(|t| (t.bp, t.bw, t.psm) != (bp, bw, psm) && t.pages.overlaps(&p)) { self.flush_for(WHY_ROWLOCAL); }
+            if !single && [Some(&fr), zr.as_ref()].into_iter().flatten().any(|t| (t.bp, t.bw, t.psm) != (bp, bw, psm) && t.pages.overlaps(&p)) { self.flush_for(WHY_ROWLOCAL); }
         }
         // a sprite reading its own frame buffer, each pixel row only that row (DQ8's in-place
         // blur columns): not alone, and with others like it in a batch (`Batch::rl`)
@@ -211,15 +217,20 @@ impl GsDraw {
             Kind::Sprite(a, b) if c.tme && !zalone && (c.tbp, c.tbw, c.tpsm) == (c.fbp, c.fbw, c.fpsm) && row_local_on() => sprite_rows_local(&c, a, b, y0, y1) && sprite_cols_inside(&c, a, b, x0, x1),
             _ => false,
         };
-        if rowlocal && self.batch.rl.is_some_and(|(bp, bw, psm, _)| (bp, bw, psm) != (c.fbp, c.fbw, c.fpsm)) { self.flush_for(WHY_ROWLOCAL); }
+        if !single && rowlocal && self.batch.rl.is_some_and(|(bp, bw, psm, _)| (bp, bw, psm) != (c.fbp, c.fbw, c.fpsm)) { self.flush_for(WHY_ROWLOCAL); }
         let own = fr.pages | zr.as_ref().map_or(Pages::default(), |z| z.pages);
         // drawing over pages an earlier primitive of the batch reads as a texture: another
         // thread's band could overwrite texels before that primitive's band has read them
         // (Ico copies its draw buffer to the display buffer, then clears the draw buffer:
         // stray lines in the shown picture), so the batch goes first
-        if own.overlaps(&self.batch.read) { self.flush_for(WHY_OVER_READ); }
+        if !single && own.overlaps(&self.batch.read) { self.flush_for(WHY_OVER_READ); }
         let area = ((x1 - x0 + 1) as u64) * ((y1 - y0 + 1) as u64);
+        // a one-thread run ends before a primitive worth more threads (or when it's grown
+        // big); this one then starts a batch of its own as usual (the flushes skipped above
+        // were against the run)
+        if single && !zalone && (area >= 2 * split_area() || self.batch.area >= 64 * split_area()) { self.flush_why(WHY_ALONE); self.flush_with(1); }
         let mut snap = None;
+        let mut talone_any = false;
         if c.tme {
             // the texture rows it can read: a sprite's own (DQ8 copies a 512x448 picture from a
             // 512x512 texture in 16-pixel columns; rows 448+ are the frame's first pages, so
@@ -233,8 +244,8 @@ impl GsDraw {
                 // (its own buffer's earlier writes are by the same rows' threads: only other
                 // layouts' writes there flush)
                 let other = self.batch.targets.iter().filter(|e| (e.bp, e.bw, e.psm) != (c.fbp, c.fbw, c.fpsm)).fold(Pages::default(), |p, e| p | e.pages);
-                if tex.overlaps(&other) { self.flush_for(WHY_READ_WRITTEN); }
-            } else if tex.overlaps(&self.batch.written) { self.flush_for(WHY_READ_WRITTEN); }
+                if !self.batch.single && tex.overlaps(&other) { self.flush_for(WHY_READ_WRITTEN); }
+            } else if !self.batch.single && tex.overlaps(&self.batch.written) { self.flush_for(WHY_READ_WRITTEN); }
             let talone = tex.overlaps(&own);
             if rowlocal {
                 seq |= talone;
@@ -267,6 +278,7 @@ impl GsDraw {
             } else {
                 alone |= talone;
                 seq |= talone;
+                talone_any = talone;
             }
             // (debug, PS2_GS_ALONE_LOG=1: why a primitive is drawn alone)
             if (talone || zalone) && alone_log() {
@@ -280,6 +292,12 @@ impl GsDraw {
                     match k { Kind::Point(..) => 'P', Kind::Line(..) => 'L', Kind::Sprite(..) => 'S', Kind::Tri(..) => 'T' });
             }
             if !rowlocal { self.batch.read = self.batch.read | tex; }
+        }
+        // a lone primitive starting a run: what the batch holds so far goes first, with its
+        // own threads (else the whole batch was drawn on the run's one thread: KFP's
+        // 2.2 M-pixel batches ended by an 8x8 sprite over its own texture)
+        if alone && snap.is_none() && !(page_local && !talone_any) && alone_run_on() && lone_first_on() && !self.batch.single && !self.batch.cmds.is_empty() {
+            self.flush_for(WHY_ALONE);
         }
         self.batch.written = self.batch.written | own;
         for t in [Some(fr), zr].into_iter().flatten() {
@@ -302,7 +320,24 @@ impl GsDraw {
             self.batch.snap = Some(t);
             self.flush_for(WHY_SNAPSHOT);
             self.snaps += 1;
-        } else if alone || self.batch.cmds.len() >= 4096 { if alone { self.flush_why(WHY_ALONE); self.flush_with(1) } else { self.flush_for(WHY_FULL) } }
+        } else if alone && page_local && !talone_any && !self.batch.single {
+            // (all threads, whole page rows a band)
+            self.flush_why(WHY_ALONE);
+            self.batch.page_band = ph(c.fpsm);
+            self.flush_with(0);
+        } else if alone && alone_run_on() && self.batch.cmds.len() < 4096 {
+            // (later primitives join it: KFP's 8x8 sprites over their own texture pages,
+            // ~17600 a frame, each was a batch of its own)
+            self.batch.single = true;
+        } else if alone || self.batch.cmds.len() >= 4096 {
+            if alone || self.batch.single { self.flush_why(WHY_ALONE); self.flush_with(1) } else { self.flush_for(WHY_FULL) }
+        }
+    }
+
+    /// (tests) the last batch handed over: first band row, rows a band, drawn alone
+    #[cfg(test)]
+    pub(super) fn last_job_shape(&self) -> Option<(i32, i32, bool)> {
+        self.pend.jobs.last().map(|(_, j)| (j.lo, j.band, j.alone))
     }
 
     /// Draw everything queued and wait until it's drawn
@@ -396,12 +431,12 @@ impl GsDraw {
         let t0 = std::time::Instant::now();
         let batch = std::mem::take(&mut self.batch);
         // threads by the batch's size (a thread per `split_area` of bounding boxes)
-        let n = if threads != 0 { threads } else { ((batch.area / split_area()) as usize).clamp(1, draw_threads()) };
+        let n = if threads != 0 || batch.single { threads.max(1) } else { ((batch.area / split_area()) as usize).clamp(1, draw_threads()) };
         BATCH_THREADS[match n { 1 => 0, 2..=3 => 1, 4..=7 => 2, _ => 3 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 16-row bands handed out as threads finish; each band runs every primitive that
         // reaches it, in order, so every pixel sees the same sequence as one thread would
-        let (lo, hi) = batch.cmds.iter().fold((i32::MAX, i32::MIN), |(l, h), c| (l.min(c.y0), h.max(c.y1)));
-        let band = band_rows();
+        let (mut lo, hi) = batch.cmds.iter().fold((i32::MAX, i32::MIN), |(l, h), c| (l.min(c.y0), h.max(c.y1)));
+        let band = if batch.page_band > 0 { lo -= lo.rem_euclid(batch.page_band); batch.page_band } else { band_rows() };
         let nb = ((hi - lo) / band + 1) as usize;
         let single = n <= 1;
         let job = std::sync::Arc::new(Job {
@@ -410,7 +445,7 @@ impl GsDraw {
             threads: if single { 1 } else { n.min(nb) },
             next: Default::default(), total: Default::default(), busy: Default::default(),
             t_sub: Default::default(), lag: Default::default(),
-            area: batch.area, alone: threads == 1,
+            area: batch.area, alone: n == 1 && (threads == 1 || batch.single),
         });
         dispatcher().send(Op::Draw(job.clone(), self.pend.done.clone())).expect("GS dispatcher");
         self.pend.jobs.push((self.pend.submitted, job));
@@ -427,6 +462,41 @@ fn band_rows() -> i32 {
     static N: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("PS2_GS_BAND").ok().and_then(|v| v.parse::<i32>().ok()).unwrap_or(8).clamp(1, 2048))
 }
+
+/// `PS2_GS_PAGE_BANDS=0`: a primitive whose frame and Z are one buffer is drawn alone on
+/// one thread (before 0505)
+fn page_bands_on() -> bool {
+    #[cfg(test)]
+    if PAGE_BANDS_OFF.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_PAGE_BANDS").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `PS2_GS_ALONE_RUN=0`: every lone primitive is a batch of its own (before 0506)
+fn alone_run_on() -> bool {
+    #[cfg(test)]
+    if ALONE_RUN_OFF.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_ALONE_RUN").map_or(true, |v| v.trim() != "0"))
+}
+
+/// `PS2_GS_LONE_FIRST=0`: a run of lone primitives takes the batch it starts in along
+/// onto its one thread (before 0507)
+fn lone_first_on() -> bool {
+    #[cfg(test)]
+    if LONE_FIRST_OFF.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_LONE_FIRST").map_or(true, |v| v.trim() != "0"))
+}
+
+#[cfg(test)]
+pub static LONE_FIRST_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub static ALONE_RUN_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+pub static PAGE_BANDS_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// PS2_GS_CTX_CACHE=0: the drawing settings worked out for every primitive
 fn cache_on() -> bool {
@@ -463,7 +533,7 @@ fn snap_buf() -> &'static VramPtr {
 /// Bounding-box area a drawing thread gets per batch (PS2_GS_SPLIT=n overrides; 8000 before
 /// 0413, where Greg's DQ8 / Splinter Cell runs had 2000 and 500 a little better or the same;
 /// before 0340: batches under 40 000 ran on one thread, bigger ones on all)
-fn split_area() -> u64 {
+pub(super) fn split_area() -> u64 {
     static N: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *N.get_or_init(|| std::env::var("PS2_GS_SPLIT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1_000).max(1))
 }
@@ -855,7 +925,14 @@ pub struct Cmd { ci: u32, k: Kind, y0: i32, y1: i32, seq: bool }
 pub struct Batch { cmds: Vec<Cmd>, ctxs: Vec<Ctx>, last_gen: u64, area: u64, written: Pages, read: Pages, targets: Vec<Target>, snap: Option<Pages>,
     rl: Option<(u32, u32, u32, Pages)>,
     /// CLUT loads between its primitives (`Gs::load_clut`, `clut_in_batch_on`)
-    pub(super) cl: Vec<ClutLoad> }
+    pub(super) cl: Vec<ClutLoad>,
+    /// bands of whole page rows this high, from a page row's top (0: `band_rows`): a
+    /// primitive whose frame and Z buffer are one buffer (`page_local`) is drawn by many
+    /// threads, each page by one of them in order
+    page_band: i32,
+    /// one thread, primitives in order (`alone_run_on`): lone primitives and the small ones
+    /// between them share it, since in order on one thread nothing can clash
+    single: bool }
 
 /// A CLUT load (TEX0 CLD): `entries` from the buffer at `cbp` (CSM1) into the CLUT at CSA
 #[derive(Clone, Copy)]

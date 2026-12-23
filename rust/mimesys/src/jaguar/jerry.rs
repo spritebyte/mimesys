@@ -313,7 +313,7 @@ impl Jerry {
             while self.pit1_rem <= 0 {
                 self.pit1_rem += period;
                 dsp_irqs |= 1 << 2;
-                self.int_pending |= 1 << 2;
+                self.int_pending |= (1 << 2) & self.int_enable;
             }
         }
 
@@ -327,7 +327,7 @@ impl Jerry {
             while self.pit2_rem <= 0 {
                 self.pit2_rem += period;
                 dsp_irqs |= 1 << 3;
-                self.int_pending |= 1 << 3;
+                self.int_pending |= (1 << 3) & self.int_enable;
             }
         }
 
@@ -341,7 +341,7 @@ impl Jerry {
             while self.i2s_rem <= 0 {
                 self.i2s_rem += period;
                 dsp_irqs |= 1 << 1;
-                self.int_pending |= 1 << 1;
+                self.int_pending |= (1 << 1) & self.int_enable;
                 self.i2s_ticks += 1;
                 self.audio_samples.push(self.ltxd);
                 self.audio_samples.push(self.rtxd);

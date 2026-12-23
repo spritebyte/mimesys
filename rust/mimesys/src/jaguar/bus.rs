@@ -150,9 +150,12 @@ impl JaguarBus {
         (self.memcon1 & 1) != 0
     }
 
-    #[inline]
+  #[inline]
     pub fn raise_tom_irq(&mut self, bit: u16) {
-        self.int1_pending |= bit & 0x1F;
+        let b = bit & 0x1F;
+        if (self.int1_enable & b) != 0 {
+            self.int1_pending |= b;
+        }
     }
 
     /// 68k IPL level driven by Tom's INT1 (Level 2 when any enabled interrupt is pending).
@@ -189,7 +192,13 @@ impl JaguarBus {
             0x0020 => (self.olp & 0xFFFF) as u16, // OLP low word at F00020
             0x0022 => (self.olp >> 16) as u16,    // OLP high word at F00022
             0x0028 => self.vmode,
-            0x00E0 => self.int1_pending & 0x1F,   // INT1 read: pending interrupt bits
+            0x0050 => {
+                if self.pit0 == 0 { 0 } else { (self.tom_pit_rem.max(0) % ((self.pit0 as i64) + 1)) as u16 }
+            }
+            0x0052 => {
+                if self.pit0 == 0 { 0 } else { (self.tom_pit_rem.max(0) / ((self.pit0 as i64) + 1)) as u16 }
+            }
+            0x00E0 => self.int1_pending & self.int1_enable & 0x1F,
             0x0400..=0x05FE => self.clut[((off - 0x0400) >> 1) as usize],
             // GPU registers (32-bit big-endian accessed as two 16-bit words by 68k)
             0x2100..=0x211E => {
@@ -235,8 +244,16 @@ impl JaguarBus {
             0x0046 => self.vdb = v,
             0x0048 => self.vde = v,
             0x004E => self.vi = v,
-            0x0050 => self.pit0 = v,
-            0x0052 => self.pit1 = v,
+            0x0050 => {
+                self.pit0 = v;
+                self.tom_pit_rem = if v == 0 { 0 } else { ((self.pit0 as i64) + 1) * ((self.pit1 as i64) + 1) };
+            }
+            0x0052 => {
+                self.pit1 = v;
+                if self.pit0 != 0 {
+                    self.tom_pit_rem = ((self.pit0 as i64) + 1) * ((self.pit1 as i64) + 1);
+                }
+            }
             0x0058 => self.bg = v,
             0x00E0 => {
                 // Low 5 bits: enable mask; bits 8..12: write-1-to-clear pending
@@ -456,15 +473,15 @@ impl JaguarBus {
             self.tom_pit_rem -= risc_cycles as i64;
             while self.tom_pit_rem <= 0 {
                 self.tom_pit_rem += period;
-                self.gpu.raise_irq(4);
+                self.gpu.raise_irq(4, false);
                 self.raise_tom_irq(INT_PIT);
             }
         }
         // Jerry JPIT1/2 + I2S -> DSP IRQs 1..3 + INT_JERRY
         let dsp_irqs = self.jerry.tick(risc_cycles);
-        if (dsp_irqs & (1 << 1)) != 0 { self.dsp.raise_irq(1); }
-        if (dsp_irqs & (1 << 2)) != 0 { self.dsp.raise_irq(2); }
-        if (dsp_irqs & (1 << 3)) != 0 { self.dsp.raise_irq(3); }
+        if (dsp_irqs & (1 << 1)) != 0 { self.dsp.raise_irq(1, true); }
+        if (dsp_irqs & (1 << 2)) != 0 { self.dsp.raise_irq(2, true); }
+        if (dsp_irqs & (1 << 3)) != 0 { self.dsp.raise_irq(3, true); }
         if self.jerry.irq_to_68k() {
             self.raise_tom_irq(INT_JERRY);
         }
@@ -542,6 +559,10 @@ impl M68kBus for JaguarBus {
             0xF14800..=0xF14FFF => self.jerry.eeprom.clock_bit(v as u16),
             0xF15000..=0xF157FF => self.jerry.eeprom.reset_cs(),
             0xF1B000..=0xF1CFFF => self.dsp_ram[(a - 0xF1B000) as usize] = v,
+            0xF000E0 => self.int1_pending &= !((v as u16) & 0x1F), // INT1 high byte: clear pending only
+            0xF000E1 => self.int1_enable = (v as u16) & 0x1F,      // INT1 low byte: enable mask only
+            0xF10020 => self.jerry.int_pending &= !((v as u16) & 0x3F),
+            0xF10021 => self.jerry.int_enable = (v as u16) & 0x3F,
             0xF00000..=0xF0FFFF => {
                 let off = (a - 0xF00000) & !1;
                 let cur = self.read_tom_word(off);

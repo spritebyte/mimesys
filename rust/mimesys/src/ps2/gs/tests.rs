@@ -11,6 +11,9 @@ fn gif_tag(nloop: u64, eop: bool, prim: Option<u64>, flg: u64, regs: &[u64]) -> 
 fn ad(reg: usize, v: u64) -> u128 { v as u128 | (reg as u128) << 64 }
 
 /// A 64x64 PSMCT32 frame at block 0, scissor over it, no Z
+/// (tests that flip the drawing side's test switches take turns)
+static DRAW_FLAGS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn setup(gs: &mut Gs) {
     gs.write_reg(FRAME_1, 1 << 16);
     gs.write_reg(SCISSOR_1, 63 << 16 | 63 << 48);
@@ -409,7 +412,8 @@ fn gs_frame_replay() {
         let mut by: std::collections::BTreeMap<u64, (u64, u64, u64)> = Default::default();
         for &(area, al, nb, _, px, ns) in v.iter() {
             tot += ns;
-            let th = if al { 1 } else { (area / 8000).clamp(1, n).min(nb as u64) };
+            // (the drawing side's rule: a thread per `split_area` of bounding boxes)
+            let th = if al { 1 } else { (area / super::draw::split_area()).clamp(1, n).min(nb as u64) };
             if al { alone += ns; }
             ideal += ns as f64 / th as f64;
             let e = by.entry(th).or_default();
@@ -1024,6 +1028,129 @@ fn four_pixel_span_stages_draw_what_one_pixel_draws() {
     assert!(changed > 50_000, "the triangles drew ({changed} bytes)");
     let diff = on.iter().zip(&off).position(|(a, b)| a != b);
     assert!(diff.is_none(), "four at a time = one at a time (first difference at byte {diff:?})");
+}
+
+/// 0505: GoW II draws 32-pixel columns into a buffer that is its own Z buffer (FBP = ZBP,
+/// CT24 colour + Z24): every pixel's frame and Z words are in its own page, so the batch
+/// goes to all threads in bands of whole page rows (32 for CT24) instead of one thread,
+/// and the picture is the one drawn in order
+#[test]
+fn a_buffer_that_is_its_own_z_buffer_draws_in_page_row_bands() {
+    let draw = |off: bool| {
+        let _g = DRAW_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        super::draw::PAGE_BANDS_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+        super::draw::ALONE_RUN_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+        let mut gs = Gs::new();
+        for (i, b) in gs.vram.iter_mut().enumerate() { *b = (i * 7 + i / 4093) as u8; }
+        gs.write_reg(FRAME_1, 0x2800 / 32 | 1 << 16 | (PSMCT24 as u64) << 24);  // FBP 2800, 64 wide, CT24
+        gs.write_reg(ZBUF_1, 0x2800 / 32 | 1 << 24);                            // ZBP 2800, Z24
+        gs.write_reg(SCISSOR_1, 63 << 16 | 415 << 48);
+        gs.write_reg(TEST_1, 1 << 16 | 3 << 17);                                // Z test GREATER
+        let mut shapes = Vec::new();
+        for x in 0..2u64 {
+            gs.write_reg(PRIM, 6);                                              // sprite, flat
+            gs.write_reg(RGBAQ, 0x80000000 | x * 0x01_0305);
+            gs.write_reg(XYZ2, (x * 32 * 16) | 3 << 16 | (0x0080_0000 + x * 0x1111) << 32);
+            gs.write_reg(XYZ2, ((x + 1) * 32 * 16) | (416 * 16 + 5) << 16 | (0x0080_0000 + x * 0x1111) << 32);
+            shapes.push(gs.last_job_shape());
+        }
+        gs.flush();
+        super::draw::PAGE_BANDS_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        super::draw::ALONE_RUN_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        (shapes, gs.vram.to_vec())
+    };
+    let ((shapes, on), (old, off)) = (draw(false), draw(true));
+    for s in &shapes {
+        let (lo, band, alone) = s.expect("each column is its own batch");
+        assert_eq!((lo % 32, band, alone), (0, 32, false), "whole page rows on every thread");
+    }
+    assert!(old.iter().all(|s| s.is_some_and(|j| j.2)), "with the old rule each column is drawn alone");
+    let diff = on.iter().zip(&off).position(|(a, b)| a != b);
+    assert!(diff.is_none(), "the same picture (first difference at byte {diff:?})");
+}
+
+/// 0506: lone primitives one after another (each reads pages it draws to) share one batch
+/// drawn on one thread in order, with the small ones between them; a big one ends the run
+/// (KFP: ~17600 8x8 sprites over their own texture pages a frame, each a batch of its own)
+#[test]
+fn lone_primitives_in_a_row_share_a_one_thread_batch() {
+    let draw = |off: bool| {
+        let _g = DRAW_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        super::draw::ALONE_RUN_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+        let mut gs = Gs::new();
+        setup(&mut gs);
+        for y in 0..64 { for x in 0..64 { mem::write(&mut gs.vram, PSMCT32, x, y, 0, 1, 0x8000_0000 | (x * 3 + y * 640) << 1); } }
+        let before = gs.flushes;
+        // the frame is its own texture; each 8x8 block is copied one block up, from the
+        // bottom up, so the bottom block climbs to the top only in drawing order
+        gs.write_reg(TEX0_1, 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+        for i in 0..7u64 {
+            let (sy, dy) = (56 - 8 * i, 48 - 8 * i);
+            gs.write_reg(PRIM, 6 | 1 << 4 | 1 << 8);
+            gs.write_reg(UV, (sy * 16) << 16);
+            gs.write_reg(XYZ2, (dy * 16) << 16);
+            gs.write_reg(UV, 8 * 16 | ((sy + 8) * 16) << 16);
+            gs.write_reg(XYZ2, 8 * 16 | ((dy + 8) * 16) << 16);
+            // a small flat sprite between them, off to the side
+            gs.write_reg(PRIM, 6);
+            gs.write_reg(RGBAQ, 0x8000_0000 | i * 0x10);
+            gs.write_reg(XYZ2, (40 * 16) | (dy * 16) << 16);
+            gs.write_reg(XYZ2, (44 * 16) | ((dy + 4) * 16) << 16);
+        }
+        let run = gs.flushes - before;
+        // a big flat one ends the run and goes on its own batch
+        gs.write_reg(PRIM, 6);
+        gs.write_reg(RGBAQ, 0x8000_7777);
+        gs.write_reg(XYZ2, (16 * 16) | (8 * 16) << 16);
+        gs.write_reg(XYZ2, (64 * 16) | (56 * 16) << 16);
+        gs.flush();
+        super::draw::ALONE_RUN_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        (run, gs.flushes - before, gs.vram.to_vec())
+    };
+    let ((run, all, on), (run_off, _, off)) = (draw(false), draw(true));
+    assert!(run_off >= 7, "before: every lone sprite a batch of its own ({run_off})");
+    assert_eq!((run, all), (0, 2), "now the run is one batch, ended by the big sprite");
+    for y in 0..8 { for x in 0..8 {
+        assert_eq!(mem::read(&on, PSMCT32, x, y, 0, 1), 0x8000_0000 | (x * 3 + (y + 56) * 640) << 1, "the bottom block reached the top at {x},{y}");
+    } }
+    let diff = on.iter().zip(&off).position(|(a, b)| a != b);
+    assert!(diff.is_none(), "the same picture as one batch each (first difference at byte {diff:?})");
+}
+
+/// 0507: a lone primitive starting a run sends the batch so far off first with its own
+/// threads (KFP: 2.2 M-pixel batches ended by one 8x8 sprite over its own texture were all
+/// drawn on that sprite's one thread)
+#[test]
+fn a_lone_primitive_sends_the_batch_before_it_off_first() {
+    let draw = |off: bool| {
+        let _g = DRAW_FLAGS.lock().unwrap_or_else(|e| e.into_inner());
+        super::draw::LONE_FIRST_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+        let mut gs = Gs::new();
+        setup(&mut gs);
+        for y in 0..64 { for x in 0..64 { mem::write(&mut gs.vram, PSMCT32, x, y, 0, 1, 0x8000_0000 | (x * 5 + y * 300) << 2); } }
+        let before = gs.flushes;
+        // a big flat sprite over the frame's lower page (rows 32..63)
+        gs.write_reg(PRIM, 6);
+        gs.write_reg(RGBAQ, 0x8000_4321);
+        gs.write_reg(XYZ2, (32 * 16) << 16);
+        gs.write_reg(XYZ2, (64 * 16) | (64 * 16) << 16);
+        // then an 8x8 copy within the upper page: its texture is its own frame
+        gs.write_reg(TEX0_1, 1 << 14 | 6 << 26 | 6 << 30 | 1 << 34 | 1 << 35);
+        gs.write_reg(PRIM, 6 | 1 << 4 | 1 << 8);
+        gs.write_reg(UV, (8 * 16) << 16);
+        gs.write_reg(XYZ2, 0);
+        gs.write_reg(UV, 8 * 16 | (16 * 16) << 16);
+        gs.write_reg(XYZ2, 8 * 16 | (8 * 16) << 16);
+        let sent = (gs.flushes - before, gs.last_job_shape().map(|j| j.2));
+        gs.flush();
+        super::draw::LONE_FIRST_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        (sent, gs.vram.to_vec())
+    };
+    let ((sent, on), (sent_off, off)) = (draw(false), draw(true));
+    assert_eq!(sent, (1, Some(false)), "the big sprite went first, not drawn alone");
+    assert_eq!(sent_off, (0, None), "before: it waited for the lone sprite's batch");
+    let diff = on.iter().zip(&off).position(|(a, b)| a != b);
+    assert!(diff.is_none(), "the same picture (first difference at byte {diff:?})");
 }
 
 /// 0489: circuit 1 shown alone with PMODE MMOD = 1 blends over BGCOLOR by ALP (Jak hides

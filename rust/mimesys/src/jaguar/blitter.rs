@@ -37,6 +37,10 @@ pub struct Blitter {
 
     #[serde(skip)]
     pub cmds_executed: u32,
+    #[serde(skip)]
+    pub trace: bool,
+    #[serde(skip)]
+    pub trace_count: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -261,8 +265,19 @@ impl Blitter {
         if inner_init == 0 || outer_init == 0 {
             return;
         }
+        if self.trace && self.trace_count < 48 && (inner_init as u32 * outer_init as u32) >= 32 {
+    self.trace_count += 1;
+    println!(
+        "BLIT #{:02} cmd={:08X} cnt={:08X} patd={:016X}\n  A1 base={:06X} flg={:08X} px={:08X} fpx={:08X} step={:08X} fstep={:08X} inc={:08X} finc={:08X} clip={:08X}\n  A2 base={:06X} flg={:08X} px={:08X} step={:08X} mask={:08X}",
+        self.trace_count, self.b_cmd, self.b_count, self.b_patd,
+        self.a1_base, self.a1_flags, self.a1_pixel, self.a1_fpixel,
+        self.a1_step, self.a1_fstep, self.a1_inc, self.a1_finc, self.a1_clip,
+        self.a2_base, self.a2_flags, self.a2_pixel, self.a2_step, self.a2_mask,
+    );
+}
 
-                let cmd = self.b_cmd;
+
+        let cmd = self.b_cmd;
         let srcen    = (cmd & (1 << 0)) != 0;
         let srcenz   = (cmd & (1 << 1)) != 0;
         let dsten    = (cmd & (1 << 3)) != 0;
@@ -299,13 +314,12 @@ impl Blitter {
         let (dstp, srcp) = if dsta2 { (&a2p, &a1p) } else { (&a1p, &a2p) };
         let dst_mask = if dstp.bpp == 32 { 0xFFFF_FFFF } else { (1u32 << dstp.bpp) - 1 };
 
-        // Fixed-point 16.16 coordinates for A1 and integer coordinates for A2
-        let mut a1_x = ((self.a1_pixel & 0xFFFF) as i16 as i32) << 16 | ((self.a1_fpixel & 0xFFFF) as i32);
-        let mut a1_y = (((self.a1_pixel >> 16) as i16 as i32) << 16) | (((self.a1_fpixel >> 16) & 0xFFFF) as i32);
-        let a1_step_x = ((self.a1_step & 0xFFFF) as i16 as i32) << 16 | if upda1f { (self.a1_fstep & 0xFFFF) as i32 } else { 0 };
-        let a1_step_y = (((self.a1_step >> 16) as i16 as i32) << 16) | if upda1f { ((self.a1_fstep >> 16) & 0xFFFF) as i32 } else { 0 };
-        let a1_inc_x = ((self.a1_inc & 0xFFFF) as i16 as i32) << 16 | ((self.a1_finc & 0xFFFF) as i32);
-        let a1_inc_y = (((self.a1_inc >> 16) as i16 as i32) << 16) | (((self.a1_finc >> 16) & 0xFFFF) as i32);
+        let mut a1_x: i64 = (((self.a1_pixel & 0xFFFF) as i16 as i64) << 16) | ((self.a1_fpixel & 0xFFFF) as i64);
+        let mut a1_y: i64 = ((((self.a1_pixel >> 16) as i16 as i64) << 16)) | (((self.a1_fpixel >> 16) & 0xFFFF) as i64);
+        let a1_step_x: i64 = (((self.a1_step & 0xFFFF) as i16 as i64) << 16) | if upda1f { (self.a1_fstep & 0xFFFF) as i64 } else { 0 };
+        let a1_step_y: i64 = ((((self.a1_step >> 16) as i16 as i64) << 16)) | if upda1f { ((self.a1_fstep >> 16) & 0xFFFF) as i64 } else { 0 };
+        let a1_inc_x: i64 = (((self.a1_inc & 0xFFFF) as i16 as i64) << 16) | ((self.a1_finc & 0xFFFF) as i64);
+        let a1_inc_y: i64 = ((((self.a1_inc >> 16) as i16 as i64) << 16)) | (((self.a1_finc >> 16) & 0xFFFF) as i64);
 
         let mut a2_x = (self.a2_pixel & 0xFFFF) as i16 as i32;
         let mut a2_y = ((self.a2_pixel >> 16) & 0xFFFF) as i16 as i32;
@@ -331,8 +345,8 @@ impl Blitter {
 
         for _outer in 0..outer_init {
             for _inner in 0..inner_init {
-                let ix1 = a1_x >> 16;
-                let iy1 = a1_y >> 16;
+                let ix1 = (a1_x >> 16) as i32;
+                let iy1 = (a1_y >> 16) as i32;
                 let (dx, dy, sx, sy) = if dsta2 {
                     (a2_x, a2_y, ix1, iy1)
                 } else {
@@ -429,20 +443,6 @@ impl Blitter {
 
                     // 4. Compute output & write back
                     if !inhibit {
-                 /*
-                        let out = if adddsel {
-                            cry_add_sat(s_val, d_val, topben, topnen)
-                        } else {
-                            apply_lfu(lfu, s_val, d_val, dst_mask)
-                        };
-                        write_pixel(bus, dstp, dx, dy, out);
-                        if dstwrz {
-                            write_z(bus, dstp, dx, dy, src_z);
-                        }
-                    } else if bkgwren {
-                        write_pixel(bus, dstp, dx, dy, d_val);
-                    }
-                */
                         let out = if adddsel {
                             cry_add_sat(s_val, d_val, topben, topnen)
                         } else if patdsel || gourd {
@@ -483,16 +483,16 @@ impl Blitter {
                 // 6. Inner-loop pointer increments
                 match a1p.xadd {
                     0 | 1 => {
-                        let step = if a1p.xsign_sub { -0x1_0000 } else { 0x1_0000 };
+                        let step: i64 = if a1p.xsign_sub { -0x1_0000 } else { 0x1_0000 };
                         a1_x = a1_x.wrapping_add(step);
                         if a1p.yadd1 {
-                            let ystep = if a1p.ysign_sub { -0x1_0000 } else { 0x1_0000 };
+                            let ystep: i64 = if a1p.ysign_sub { -0x1_0000 } else { 0x1_0000 };
                             a1_y = a1_y.wrapping_add(ystep);
                         }
                     }
                     2 => {
                         if a1p.yadd1 {
-                            let ystep = if a1p.ysign_sub { -0x1_0000 } else { 0x1_0000 };
+                            let ystep: i64 = if a1p.ysign_sub { -0x1_0000 } else { 0x1_0000 };
                             a1_y = a1_y.wrapping_add(ystep);
                         }
                     }
@@ -502,6 +502,7 @@ impl Blitter {
                     }
                     _ => {}
                 }
+
                 match a2p.xadd {
                     0 | 1 => {
                         let step = if a2p.xsign_sub { -1 } else { 1 };
@@ -522,13 +523,14 @@ impl Blitter {
             // Phrase-mode end-of-span alignment before outer step
             if a1p.xadd == 0 {
                 let mut ix = a1_x >> 16;
-                let ppp = a1p.px_per_phrase as i32;
+                let ppp = a1p.px_per_phrase as i64;
                 let rem = ix.rem_euclid(ppp);
                 if rem != 0 {
                     ix = if a1p.xsign_sub { ix - rem } else { ix + (ppp - rem) };
                     a1_x = (ix << 16) | (a1_x & 0xFFFF);
                 }
             }
+
             if a2p.xadd == 0 {
                 let ppp = a2p.px_per_phrase as i32;
                 let rem = a2_x.rem_euclid(ppp);
