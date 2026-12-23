@@ -72,6 +72,7 @@ pub struct JaguarBus {
     #[serde(skip)]
     pub olp_writes: u32,
     pub vbb: u16,
+    pub op_waiting_obf: bool,
 }
 
 impl JaguarBus {
@@ -111,6 +112,7 @@ impl JaguarBus {
             gpu: JriscState::new(false),
             dsp: JriscState::new(true),
             vbb: 0,
+            op_waiting_obf: false,
         }
     }
 
@@ -140,6 +142,7 @@ impl JaguarBus {
         self.jerry.reset();
         self.tom_pit_rem = 0;
         self.vbb = 0;
+        self.op_waiting_obf = false;
     }
 
     #[inline]
@@ -217,7 +220,10 @@ impl JaguarBus {
             0x0022 => {
                 self.olp = (self.olp & 0x0000_FFFF) | ((v as u32) << 16);
             }
-            0x0026 => {} // OBF: Object Processor flag / GPU object resume (wired in Phase 3)
+            0x0026 => {
+                self.opflag = (v & 1) != 0;
+                self.op_waiting_obf = false;
+            }
             0x0028 => self.vmode = v,
             0x002A => self.bord1 = v,
             0x002C => self.bord2 = v,
@@ -244,13 +250,6 @@ impl JaguarBus {
             0x0400..=0x05FE => self.clut[((off - 0x0400) >> 1) as usize] = v,
             // GPU registers
             0x2100..=0x211E => {
-                let reg = (off - 0x2100) & !3;
-                let cur = self.gpu.read_reg32(reg, false);
-                let next = if (off & 2) == 0 {
-                    (cur & 0x0000_FFFF) | ((v as u32) << 16)
-                } else {
-                    (cur & 0xFFFF_0000) | (v as u32)
-                };
                 if let Some(irq) = self.gpu.write_reg16(off - 0x2100, v, false) {
                     self.raise_tom_irq(irq);
                 }
@@ -291,18 +290,6 @@ impl JaguarBus {
                 self.jerry.eeprom.reset_cs();
                 0
             }
-            0xA100..=0xA122 => {
-                let v = self.dsp.read_reg32(off - 0xA100, true);
-                if (off & 2) == 0 { (v >> 16) as u16 } else { v as u16 }
-            }
-            0xB000..=0xCFFE => {
-                let i = (off - 0xB000) as usize;
-                u16::from_be_bytes([self.dsp_ram[i], self.dsp_ram[i + 1]])
-            }
-            0xD000..=0xDFFE => {
-                let w = wave_rom()[((off - 0xD000) >> 2) as usize];
-                if (off & 2) == 0 { (w >> 16) as u16 } else { w as u16 }
-            }
             // DSP registers
             0xA100..=0xA122 => {
                 let v = self.dsp.read_reg32(off - 0xA100, true);
@@ -312,6 +299,10 @@ impl JaguarBus {
             0xB000..=0xCFFE => {
                 let i = (off - 0xB000) as usize;
                 u16::from_be_bytes([self.dsp_ram[i], self.dsp_ram[i + 1]])
+            }
+            0xD000..=0xDFFE => {
+                let w = wave_rom()[((off - 0xD000) >> 2) as usize];
+                if (off & 2) == 0 { (w >> 16) as u16 } else { w as u16 }
             }
             _ => 0,
         }
@@ -331,25 +322,14 @@ impl JaguarBus {
             0x4800..=0x4FFE => self.jerry.eeprom.clock_bit(v),
             0x5000..=0x57FE => self.jerry.eeprom.reset_cs(),
             0xA100..=0xA122 => {
-                let reg = (off - 0xA100) & !3;
-                let cur = self.dsp.read_reg32(reg, true);
-                let next = if (off & 2) == 0 {
-                    (cur & 0x0000_FFFF) | ((v as u32) << 16)
-                } else {
-                    (cur & 0xFFFF_0000) | (v as u32)
-                };
                 if let Some(irq) = self.dsp.write_reg16(off - 0xA100, v, true) {
                     self.raise_tom_irq(irq);
                 }
             }
             0xA148 | 0xA14A => self.jerry.ltxd = v as i16,
-            0xA14A => self.jerry.ltxd = v as i16,
             0xA14C | 0xA14E => self.jerry.rtxd = v as i16,
-            0xA14E => self.jerry.rtxd = v as i16,
             0xA150 | 0xA152 => self.jerry.sclk = (v & 0xFF) as u32,
-            0xA152 => self.jerry.sclk = (v & 0xFF) as u32,
             0xA154 | 0xA156 => self.jerry.smode = (v & 0x3F) as u32,
-            0xA156 => self.jerry.smode = (v & 0x3F) as u32,
             0xB000..=0xCFFE => {
                 let i = (off - 0xB000) as usize;
                 let b = v.to_be_bytes();

@@ -554,10 +554,10 @@ impl GsDraw {
         self.up_start = 0;
         match dir {
             // host -> local: the data is queued after what's queued now (no waiting)
-            0 => { self.flush_with(0); self.xfer.active = true; }
+            0 => { self.flush_for(draw::WHY_UPLOAD); self.xfer.active = true; }
             1 => self.local_to_host(),
             2 => {
-                self.flush_with(0);
+                self.flush_for(draw::WHY_COPY);
                 let (bb, pos, reg) = (self.regs[BITBLTBUF], self.regs[TRXPOS], self.regs[TRXREG]);
                 self.queue_task(draw::TASK_COPY, move |vram, _| local_to_local(vram, bb, pos, reg));
             }
@@ -686,7 +686,7 @@ impl GsDraw {
             return;
         }
         // queued: what's queued before draws with the old CLUT, what comes after with this
-        self.flush_with(0);
+        self.flush_for(draw::WHY_CLUT);
         self.queue_task(draw::TASK_CLUT, move |vram, clut| l.apply(vram, clut));
     }
 
@@ -700,7 +700,7 @@ impl GsDraw {
 
     /// The display readout joins the drawing queue (the readout itself: `display_queued_with`)
     pub(super) fn display_enqueue(&mut self, pregs: [u64; 15], k: Option<u64>, field: bool) {
-        self.flush_with(0);
+        self.flush_for(draw::WHY_DISPLAY);
         let shown = match k { Some(k) => self.shown_k[(k & 1) as usize].clone(), None => self.shown.clone() };
         let n = self.shown_n.clone();
         self.queue_task(draw::TASK_DISPLAY, move |vram, _| {

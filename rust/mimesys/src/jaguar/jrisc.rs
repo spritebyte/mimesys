@@ -225,20 +225,24 @@ fn eval_cond(cc: u32, flags: u32) -> bool {
     let z = (flags & FLAG_Z) != 0;
     let c = (flags & FLAG_C) != 0;
     let n = (flags & FLAG_N) != 0;
-    let z_ok = match cc & 3 {
-        0 => true,
-        1 => !z,
-        2 => z,
-        _ => false,
-    };
-    let flag = if (cc & 0x10) != 0 { n } else { c };
-    let f_ok = match (cc >> 2) & 3 {
-        0 => true,
-        1 => !flag,
-        2 => flag,
-        _ => false,
-    };
-    z_ok && f_ok
+    match cc & 0x1F {
+        0x00 | 0x10 => true,      // T  (always)
+        0x01 | 0x11 => !z,        // NE / NZ
+        0x02 | 0x12 => z,         // EQ / Z
+        0x04 => !c,               // CC / NC
+        0x05 => !c && !z,         // HI / NC_NZ
+        0x06 => !c || z,          // NC_Z
+        0x08 => c,                // CS / C
+        0x09 => c && !z,          // C_NZ
+        0x0A => c || z,           // LS / C_Z
+        0x14 => !n,               // PL / NN
+        0x15 => !n && !z,         // NN_NZ
+        0x16 => !n || z,          // NN_Z
+        0x18 => n,                // MI / N
+        0x19 => n && !z,          // N_NZ
+        0x1A => n || z,           // N_Z
+        _ => false,               // F / unused
+    }
 }
 
 #[inline]
@@ -519,10 +523,10 @@ pub fn step<const IS_DSP: bool>(bus: &mut JaguarBus) -> u32 {
             let v = s.regs[bank][r2];
             let sh = s.regs[bank][r1] as i32;
             let (res, c) = if sh > 0 {
-                if sh >= 32 { (0, false) } else { (v >> sh, ((v >> (sh - 1)) & 1) != 0) }
+                (if sh >= 32 { 0 } else { v >> sh }, (v & 1) != 0)
             } else if sh < 0 {
-                let n = sh.wrapping_neg();
-                if n >= 32 { (0, false) } else { (v << n, ((v >> (32 - n)) & 1) != 0) }
+                let n = sh.unsigned_abs();
+                (if n >= 32 { 0 } else { v << n }, (v & 0x8000_0000) != 0)
             } else {
                 (v, false)
             };
@@ -534,11 +538,8 @@ pub fn step<const IS_DSP: bool>(bus: &mut JaguarBus) -> u32 {
             let s = cpu_mut::<IS_DSP>(bus);
             let v = s.regs[bank][r2];
             let n = 32 - (r1 as u32);
-            let (res, c) = if n >= 32 {
-                (0, (v & 1) != 0)
-            } else {
-                (v << n, ((v >> (32 - n)) & 1) != 0)
-            };
+            let res = if n >= 32 { 0 } else { v << n };
+            let c = (v & 0x8000_0000) != 0;
             s.regs[bank][r2] = res;
             s.set_zcn(res, c);
         }
@@ -547,11 +548,8 @@ pub fn step<const IS_DSP: bool>(bus: &mut JaguarBus) -> u32 {
             let s = cpu_mut::<IS_DSP>(bus);
             let v = s.regs[bank][r2];
             let n = quick32(r1 as u32);
-            let (res, c) = if n >= 32 {
-                (0, (v & 0x8000_0000) != 0)
-            } else {
-                (v >> n, ((v >> (n - 1)) & 1) != 0)
-            };
+            let res = if n >= 32 { 0 } else { v >> n };
+            let c = (v & 1) != 0;
             s.regs[bank][r2] = res;
             s.set_zcn(res, c);
         }
@@ -560,18 +558,16 @@ pub fn step<const IS_DSP: bool>(bus: &mut JaguarBus) -> u32 {
             let s = cpu_mut::<IS_DSP>(bus);
             let v = s.regs[bank][r2];
             let sh = s.regs[bank][r1] as i32;
-            let (res, c) = if sh > 0 {
-                if sh >= 32 {
-                    let sign = (v as i32) >> 31;
-                    (sign as u32, sign < 0)
-                } else {
-                    (((v as i32) >> sh) as u32, ((v >> (sh - 1)) & 1) != 0)
-                }
-            } else if sh < 0 {
-                let n = sh.wrapping_neg();
-                if n >= 32 { (0, false) } else { (v << n, ((v >> (32 - n)) & 1) != 0) }
+            let (res, c) = if sh < 0 {
+                let n = sh.unsigned_abs();
+                (if n >= 32 { 0 } else { v << n }, (v & 0x8000_0000) != 0)
             } else {
-                (v, false)
+                let res = if sh >= 32 {
+                    ((v as i32) >> 31) as u32
+                } else {
+                    ((v as i32) >> sh) as u32
+                };
+                (res, (v & 1) != 0)
             };
             s.regs[bank][r2] = res;
             s.set_zcn(res, c);
@@ -581,12 +577,12 @@ pub fn step<const IS_DSP: bool>(bus: &mut JaguarBus) -> u32 {
             let s = cpu_mut::<IS_DSP>(bus);
             let v = s.regs[bank][r2];
             let n = quick32(r1 as u32);
-            let (res, c) = if n >= 32 {
-                let sign = (v as i32) >> 31;
-                (sign as u32, sign < 0)
+            let res = if n >= 32 {
+                ((v as i32) >> 31) as u32
             } else {
-                (((v as i32) >> n) as u32, ((v >> (n - 1)) & 1) != 0)
+                ((v as i32) >> n) as u32
             };
+            let c = (v & 1) != 0;
             s.regs[bank][r2] = res;
             s.set_zcn(res, c);
         }

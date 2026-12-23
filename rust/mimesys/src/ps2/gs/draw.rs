@@ -190,20 +190,20 @@ impl GsDraw {
         // the buffers it draws to; a different buffer sharing pages with one the batch
         // already draws to (or this frame sharing pages with this Z buffer) could put one
         // byte in two threads' rows, so that flushes / draws alone
-        let fr = Target { bp: c.fbp, bw: c.fbw, psm: c.fpsm, pages: pages_of(c.fbp, c.fbw, ph(c.fpsm), y0, y1) };
+        let fr = Target { bp: c.fbp, bw: c.fbw, psm: c.fpsm, pages: pages_of(c.fbp, c.fbw, c.fpsm, y0, y1) };
         // (a Z buffer it neither tests (ALWAYS) nor writes (ZMSK) isn't touched: The Simpsons
         // Hit & Run's loading screen copies to a CT16 frame at 0 with ZBUF 0 masked, so 660
         // full-height columns a frame were drawn alone)
-        let zr = (c.zte && !(c.zmsk && c.ztst == 1 && z_unused_on())).then(|| Target { bp: c.zbp, bw: c.fbw, psm: c.zpsm, pages: pages_of(c.zbp, c.fbw, ph(c.zpsm), y0, y1) });
+        let zr = (c.zte && !(c.zmsk && c.ztst == 1 && z_unused_on())).then(|| Target { bp: c.zbp, bw: c.fbw, psm: c.zpsm, pages: pages_of(c.zbp, c.fbw, c.zpsm, y0, y1) });
         let zalone = zr.as_ref().is_some_and(|z| z.pages.overlaps(&fr.pages));
         let mut alone = zalone;
         // (pixels in order, one at a time: its frame, Z or texture share pages)
         let mut seq = zalone;
         let clash = |t: &Target, b: &Batch| b.targets.iter().any(|e| (e.bp, e.bw, e.psm) != (t.bp, t.bw, t.psm) && e.pages.overlaps(&t.pages));
-        if clash(&fr, &self.batch) || zr.as_ref().is_some_and(|z| clash(z, &self.batch)) { self.flush_with(0); }
+        if clash(&fr, &self.batch) || zr.as_ref().is_some_and(|z| clash(z, &self.batch)) { self.flush_for(WHY_LAYOUT); }
         // writing pages a row-local sprite read through another layout (rows would differ)
         if let Some((bp, bw, psm, p)) = self.batch.rl {
-            if [Some(&fr), zr.as_ref()].into_iter().flatten().any(|t| (t.bp, t.bw, t.psm) != (bp, bw, psm) && t.pages.overlaps(&p)) { self.flush_with(0); }
+            if [Some(&fr), zr.as_ref()].into_iter().flatten().any(|t| (t.bp, t.bw, t.psm) != (bp, bw, psm) && t.pages.overlaps(&p)) { self.flush_for(WHY_ROWLOCAL); }
         }
         // a sprite reading its own frame buffer, each pixel row only that row (DQ8's in-place
         // blur columns): not alone, and with others like it in a batch (`Batch::rl`)
@@ -211,13 +211,13 @@ impl GsDraw {
             Kind::Sprite(a, b) if c.tme && !zalone && (c.tbp, c.tbw, c.tpsm) == (c.fbp, c.fbw, c.fpsm) && row_local_on() => sprite_rows_local(&c, a, b, y0, y1) && sprite_cols_inside(&c, a, b, x0, x1),
             _ => false,
         };
-        if rowlocal && self.batch.rl.is_some_and(|(bp, bw, psm, _)| (bp, bw, psm) != (c.fbp, c.fbw, c.fpsm)) { self.flush_with(0); }
+        if rowlocal && self.batch.rl.is_some_and(|(bp, bw, psm, _)| (bp, bw, psm) != (c.fbp, c.fbw, c.fpsm)) { self.flush_for(WHY_ROWLOCAL); }
         let own = fr.pages | zr.as_ref().map_or(Pages::default(), |z| z.pages);
         // drawing over pages an earlier primitive of the batch reads as a texture: another
         // thread's band could overwrite texels before that primitive's band has read them
         // (Ico copies its draw buffer to the display buffer, then clears the draw buffer:
         // stray lines in the shown picture), so the batch goes first
-        if own.overlaps(&self.batch.read) { self.flush_with(0); }
+        if own.overlaps(&self.batch.read) { self.flush_for(WHY_OVER_READ); }
         let area = ((x1 - x0 + 1) as u64) * ((y1 - y0 + 1) as u64);
         let mut snap = None;
         if c.tme {
@@ -228,13 +228,13 @@ impl GsDraw {
                 Kind::Sprite(a, b) if exact_bounds() && tex_rows_on() => sprite_tex_rows(&c, a, b, y0, y1).unwrap_or_else(|| tex_rows_all(&c)),
                 _ => tex_rows_all(&c),
             };
-            let tex = pages_of(c.tbp, c.tbw, ph(c.tpsm), r0, r1);
+            let tex = pages_of(c.tbp, c.tbw, c.tpsm, r0, r1);
             if rowlocal {
                 // (its own buffer's earlier writes are by the same rows' threads: only other
                 // layouts' writes there flush)
                 let other = self.batch.targets.iter().filter(|e| (e.bp, e.bw, e.psm) != (c.fbp, c.fbw, c.fpsm)).fold(Pages::default(), |p, e| p | e.pages);
-                if tex.overlaps(&other) { self.flush_with(0); }
-            } else if tex.overlaps(&self.batch.written) { self.flush_with(0); }
+                if tex.overlaps(&other) { self.flush_for(WHY_READ_WRITTEN); }
+            } else if tex.overlaps(&self.batch.written) { self.flush_for(WHY_READ_WRITTEN); }
             let talone = tex.overlaps(&own);
             if rowlocal {
                 seq |= talone;
@@ -245,7 +245,7 @@ impl GsDraw {
                 // own, every texel read from a copy of the texture taken at its turn (a
                 // sprite's copy only the pages its texel rows and columns are on: GoW's
                 // 8-32 pixel columns took the buffer's whole width each)
-                self.flush_with(0);
+                self.flush_for(WHY_SNAPSHOT);
                 // (undefined formats (Iron Man's 3F) don't follow a page layout, so even whole
                 // rows miss pages: all of VRAM)
                 let laid_out = matches!(c.tpsm, PSMCT32 | PSMCT24 | PSMCT16 | PSMCT16S | PSMT8 | PSMT4 | PSMT8H | PSMT4HL | PSMT4HH | PSMZ32 | PSMZ24 | PSMZ16 | PSMZ16S);
@@ -300,13 +300,24 @@ impl GsDraw {
         self.batch.cmds.push(Cmd { ci, k, y0, y1, seq });
         if let Some(t) = snap {
             self.batch.snap = Some(t);
-            self.flush_with(0);
+            self.flush_for(WHY_SNAPSHOT);
             self.snaps += 1;
-        } else if alone || self.batch.cmds.len() >= 4096 { self.flush_with(if alone { 1 } else { 0 }); }
+        } else if alone || self.batch.cmds.len() >= 4096 { if alone { self.flush_why(WHY_ALONE); self.flush_with(1) } else { self.flush_for(WHY_FULL) } }
     }
 
     /// Draw everything queued and wait until it's drawn
-    pub fn flush(&mut self) { self.flush_with(0); self.sync(); }
+    pub fn flush(&mut self) { self.flush_for(WHY_WAIT); self.sync(); }
+
+    /// Counts why a batch ends (`FLUSH_WHY`), if there is one
+    pub(super) fn flush_why(&mut self, why: usize) {
+        if !self.batch.cmds.is_empty() { FLUSH_WHY[why].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
+    }
+
+    /// `flush_with(0)` for a reason (`WHY_*`)
+    pub(super) fn flush_for(&mut self, why: usize) {
+        self.flush_why(why);
+        self.flush_with(0);
+    }
 
     /// Wait until everything handed to the drawing side (batches, uploads, copies, CLUT
     /// loads) is done; the CLUT comes back from there
@@ -386,6 +397,7 @@ impl GsDraw {
         let batch = std::mem::take(&mut self.batch);
         // threads by the batch's size (a thread per `split_area` of bounding boxes)
         let n = if threads != 0 { threads } else { ((batch.area / split_area()) as usize).clamp(1, draw_threads()) };
+        BATCH_THREADS[match n { 1 => 0, 2..=3 => 1, 4..=7 => 2, _ => 3 }].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 16-row bands handed out as threads finish; each band runs every primitive that
         // reaches it, in order, so every pixel sees the same sequence as one thread would
         let (lo, hi) = batch.cmds.iter().fold((i32::MAX, i32::MIN), |(l, h), c| (l.min(c.y0), h.max(c.y1)));
@@ -572,6 +584,29 @@ pub struct DispatchStats {
     pub task_k: [std::sync::atomic::AtomicU64; 4],
     pub task_n: [std::sync::atomic::AtomicU64; 4],
 }
+
+/// Why batches end (debug report): a frame / Z buffer of another layout on the batch's
+/// pages, a row-local sprite's layout, drawing over pages the batch reads as a texture,
+/// a texture on pages the batch wrote, a snapshot primitive, a primitive drawn alone,
+/// 4096 primitives, an upload, a local copy, a CLUT load, the display readout, a wait
+pub const WHY_LAYOUT: usize = 0;
+pub const WHY_ROWLOCAL: usize = 1;
+pub const WHY_OVER_READ: usize = 2;
+pub const WHY_READ_WRITTEN: usize = 3;
+pub const WHY_SNAPSHOT: usize = 4;
+pub const WHY_ALONE: usize = 5;
+pub const WHY_FULL: usize = 6;
+pub const WHY_UPLOAD: usize = 7;
+pub const WHY_COPY: usize = 8;
+pub const WHY_CLUT: usize = 9;
+pub const WHY_DISPLAY: usize = 10;
+pub const WHY_WAIT: usize = 11;
+pub const WHY_N: usize = 12;
+pub const WHY_NAMES: [&str; WHY_N] = ["other layout", "row-local layout", "drawing over its texture", "texture just drawn",
+    "snapshot", "alone", "full", "upload", "copy", "CLUT load", "display", "wait"];
+/// Batches by the threads they got: 1, 2-3, 4-7, 8+
+pub static BATCH_THREADS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub static FLUSH_WHY: [std::sync::atomic::AtomicU64; WHY_N] = [const { std::sync::atomic::AtomicU64::new(0) }; WHY_N];
 
 /// Dispatcher task kinds: local -> local copy, host -> local upload, CLUT load, display readout
 pub const TASK_COPY: usize = 0;
@@ -778,11 +813,27 @@ pub fn draw_threads() -> usize {
     *N.get_or_init(|| {
         // PS2_GS_THREADS=n overrides (testing)
         if let Some(n) = std::env::var("PS2_GS_THREADS").ok().and_then(|v| v.parse::<usize>().ok()) { return n.clamp(1, 32); }
-        // half the logical CPUs (about one a core): Splinter Cell's level on a 16-thread
-        // Ryzen ran the same speed with 6, 8, 10 or 12 (27 / 30 / 35 / 38 ns a pixel: SMT
-        // siblings share a core) while fewer left the EE more room (0402)
-        (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).clamp(1, 12)
+        default_draw_threads(std::thread::available_parallelism().map_or(1, |n| n.get()))
     })
+}
+
+/// Drawing threads for a machine with `cpus` logical CPUs: three quarters of them, at
+/// most 12. GoW II gameplay on a 16-thread Ryzen (GS-bound since 0502) ran 38.7-39.6 fps
+/// with 8, 42.2-42.8 with 12, 42.3-44.2 with 16 (more thread time a pixel: SMT siblings
+/// share a core); Splinter Cell's EE-bound level ran the same with 6-12 (0402).
+/// `PS2_GS_THREADS_HALF=1`: half of them (before 0504)
+fn default_draw_threads(cpus: usize) -> usize {
+    static HALF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let half = *HALF.get_or_init(|| std::env::var("PS2_GS_THREADS_HALF").is_ok_and(|v| v.trim() == "1"));
+    if half { return (cpus / 2).clamp(1, 12); }
+    (cpus * 3 / 4).clamp(1, 12)
+}
+
+#[cfg(test)]
+#[test]
+fn drawing_threads_are_three_quarters_of_the_cpus() {
+    let n: Vec<usize> = [1, 2, 4, 8, 12, 16, 24, 32].iter().map(|&c| default_draw_threads(c)).collect();
+    assert_eq!(n, [1, 1, 3, 6, 9, 12, 12, 12]);
 }
 
 /// A primitive waiting to be drawn
@@ -994,8 +1045,12 @@ fn ph(psm: u32) -> i32 {
 
 /// The pages rows y0..=y1 of a buffer at block `bp` with width `bw` cover (whole rows of
 /// pages: an overestimate is only a needless flush)
-fn pages_of(bp: u32, bw: u32, ph: i32, y0: i32, y1: i32) -> Pages {
-    let w = bw.max(1);
+fn pages_of(bp: u32, bw: u32, psm: u32, y0: i32, y1: i32) -> Pages {
+    let ph = ph(psm);
+    // (pages a page row: BW counts 64 pixels, 8 / 4-bit pages are 128 wide; counting BW
+    // pages ran GoW II's T8 textures near the top of VRAM round onto the frame at page 0,
+    // so ~800 tiny particle triangles a frame were drawn alone)
+    let w = if page_width_on() { (bw.max(1) * 64).div_ceil(pw(psm) as u32).max(1) } else { bw.max(1) };
     let (r0, r1) = ((y0.max(0) / ph) as u32, (y1.max(0) / ph) as u32);
     let r1 = r1.min(r0 + 64);
     if !pages_run_on() {
@@ -1014,6 +1069,13 @@ fn pages_of(bp: u32, bw: u32, ph: i32, y0: i32, y1: i32) -> Pages {
     let first = bp / 32 + r0 * w;
     let count = (r1 - r0 + 1) * w + (bp % 32 != 0 && misaligned_on()) as u32;
     Pages::run(first & 511, count)
+}
+
+/// `PS2_GS_PAGE_WIDTH=0`: whole-row page sets count BW pages a row for 8 / 4-bit formats
+/// too (twice too many, before 0502)
+fn page_width_on() -> bool {
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_PAGE_WIDTH").map_or(true, |v| v.trim() != "0"))
 }
 
 /// `pages_of` as one run of pages (PS2_GS_PAGES_RUN=0: page by page, as before)
@@ -1084,10 +1146,92 @@ impl Span {
     }
 }
 
-/// The texture function over a span
+/// The texture function over a span (four pixels at a time: `tfx4`)
 #[inline(always)]
 fn tfx_span<const TFX: u8, const TCC: bool>(sp: &mut Span) {
+    #[cfg(target_arch = "x86_64")]
+    if span4_on() {
+        // (SPAN is a multiple of 4: lanes past n work on leftovers nobody reads)
+        // (a plain loop: `step_by` cost more than the work)
+        let (n, mut k) = (sp.n.min(SPAN), 0);
+        while k < n {
+            // SAFETY: k + 4 <= SPAN; unaligned loads / stores of the span's arrays
+            unsafe {
+                use std::arch::x86_64::*;
+                let t = _mm_loadu_si128(sp.tx.as_ptr().add(k) as *const __m128i);
+                let f = _mm_loadu_si128(sp.col.as_ptr().add(k) as *const __m128i);
+                _mm_storeu_si128(sp.col.as_mut_ptr().add(k) as *mut __m128i, tfx4::<TFX, TCC>(t, f));
+            }
+            k += 4;
+        }
+        return;
+    }
     for k in 0..sp.n.min(SPAN) { sp.col[k] = tfx_px::<TFX, TCC>(sp.tx[k], sp.col[k]); }
+}
+
+/// `PS2_GS_SPAN4=0`: the span stages a pixel at a time (texture function, blending; before 0503)
+fn span4_on() -> bool {
+    #[cfg(test)]
+    if SPAN4_OFF.load(std::sync::atomic::Ordering::Relaxed) { return false; }
+    static S: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *S.get_or_init(|| std::env::var("PS2_GS_SPAN4").map_or(true, |v| v.trim() != "0"))
+}
+#[cfg(test)]
+pub static SPAN4_OFF: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `tfx_px` for four pixels (texels `t`, colours `f`: RGBA8 in 32-bit lanes)
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn tfx4<const TFX: u8, const TCC: bool>(t: std::arch::x86_64::__m128i, f: std::arch::x86_64::__m128i) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let z = _mm_setzero_si128();
+    let c255 = _mm_set1_epi16(255);
+    let rgb_mask = _mm_set1_epi32(0xFF_FFFF);
+    // per channel, two pixels a register: m = min((t f) >> 7, 255) (t f <= 65025)
+    let mul = |tv: __m128i, fv: __m128i| _mm_min_epi16(_mm_srli_epi16(_mm_mullo_epi16(tv, fv), 7), c255);
+    let (tl, th) = (_mm_unpacklo_epi8(t, z), _mm_unpackhi_epi8(t, z));
+    let (fl, fh) = (_mm_unpacklo_epi8(f, z), _mm_unpackhi_epi8(f, z));
+    let (ml, mh) = (mul(tl, fl), mul(th, fh));
+    let pick = |rgb: __m128i, a: __m128i| _mm_or_si128(_mm_and_si128(rgb, rgb_mask), _mm_andnot_si128(rgb_mask, a));
+    match TFX {
+        // MODULATE: alpha m(ta, fa) is the alpha lane of the product
+        0 => { let m = _mm_packus_epi16(ml, mh); pick(m, if TCC { m } else { f }) }
+        1 => pick(t, if TCC { t } else { f }),
+        _ => {
+            // HIGHLIGHT (2) / HIGHLIGHT2 (3): m + fa, fa = the colour's alpha in each lane of its pixel
+            let fal = _mm_shufflehi_epi16(_mm_shufflelo_epi16(fl, 0xFF), 0xFF);
+            let fah = _mm_shufflehi_epi16(_mm_shufflelo_epi16(fh, 0xFF), 0xFF);
+            let add = _mm_packus_epi16(_mm_min_epi16(_mm_add_epi16(ml, fal), c255), _mm_min_epi16(_mm_add_epi16(mh, fah), c255));
+            pick(add, if !TCC { f } else if TFX == 2 { _mm_adds_epu8(t, f) } else { t })
+        }
+    }
+}
+
+/// `blend_px` for four pixels (`cs`, `cd`: RGBA8 in 32-bit lanes; `cc`: each pixel's C in
+/// its 32-bit lane)
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn blend4(cs: std::arch::x86_64::__m128i, cd: std::arch::x86_64::__m128i, cc: std::arch::x86_64::__m128i, sel: &BlendSel, clamp: bool) -> std::arch::x86_64::__m128i {
+    use std::arch::x86_64::*;
+    let z = _mm_setzero_si128();
+    let m = |x: u64| _mm_set1_epi64x(x as i64);
+    // C into the 16-bit lanes of its pixel: c0 c0 c0 c0 c1 c1 c1 c1 / c2 .. c3
+    let c16 = _mm_packs_epi32(cc, cc);
+    let c16 = _mm_unpacklo_epi16(c16, c16);
+    let (cl, ch) = (_mm_unpacklo_epi32(c16, c16), _mm_unpackhi_epi32(c16, c16));
+    let half = |sv: __m128i, dv: __m128i, c: __m128i| {
+        let pick = |s: (u64, u64)| _mm_or_si128(_mm_and_si128(sv, m(s.0)), _mm_and_si128(dv, m(s.1)));
+        let (a, b, d) = (pick(sel.a), pick(sel.b), pick(sel.d));
+        let diff = _mm_sub_epi16(a, b);
+        let (lo, hi) = (_mm_mullo_epi16(diff, c), _mm_mulhi_epi16(diff, c));
+        let mut r0 = _mm_add_epi32(_mm_srai_epi32(_mm_unpacklo_epi16(lo, hi), 7), _mm_unpacklo_epi16(d, z));
+        let mut r1 = _mm_add_epi32(_mm_srai_epi32(_mm_unpackhi_epi16(lo, hi), 7), _mm_unpackhi_epi16(d, z));
+        if !clamp { r0 = _mm_and_si128(r0, _mm_set1_epi32(255)); r1 = _mm_and_si128(r1, _mm_set1_epi32(255)); }
+        _mm_packs_epi32(r0, r1)
+    };
+    let lo = half(_mm_unpacklo_epi8(cs, z), _mm_unpacklo_epi8(cd, z), cl);
+    let hi = half(_mm_unpackhi_epi8(cs, z), _mm_unpackhi_epi8(cd, z), ch);
+    _mm_packus_epi16(lo, hi)
 }
 
 /// The texture function for one pixel (texel `t`, colour `f`; RGBA8 both):
@@ -1856,12 +2000,35 @@ impl Raster<'_> {
         let (fpsm, f16, zpsm) = (fpsm_of::<F>(c), f16_of::<F>(c), zpsm_of::<Z>(c));
         let sel = BlendSel::new(c.asel);
         let mut px = 0;
+        // (32 / 24-bit frames: blended four pixels at a time first)
+        let mut rgbv = [0u32; SPAN];
+        let vec = cfg!(target_arch = "x86_64") && c.abe && matches!(F, F_32 | F_24) && span4_on();
+        #[cfg(target_arch = "x86_64")]
+        if vec {
+            let (n, mut k) = (sp.n.min(SPAN), 0);
+            while k < n {
+                // SAFETY: k + 4 <= SPAN; unaligned loads / stores of the span's arrays
+                unsafe {
+                    use std::arch::x86_64::*;
+                    let col = _mm_loadu_si128(sp.col.as_ptr().add(k) as *const __m128i);
+                    let dst = _mm_loadu_si128(sp.dst.as_ptr().add(k) as *const __m128i);
+                    let sa = _mm_srli_epi32(col, 24);
+                    let cc = match c.csel { 0 => sa, 1 => if F == F_32 { _mm_srli_epi32(dst, 24) } else { _mm_set1_epi32(0x80) }, _ => _mm_set1_epi32(c.fix) };
+                    let b = blend4(col, dst, cc, &sel, c.clamp_col);
+                    // (PABE: a source alpha under 80 isn't blended)
+                    let keep = if c.pabe { _mm_cmplt_epi32(sa, _mm_set1_epi32(0x80)) } else { _mm_setzero_si128() };
+                    let r = _mm_or_si128(_mm_and_si128(keep, col), _mm_andnot_si128(keep, b));
+                    _mm_storeu_si128(rgbv.as_mut_ptr().add(k) as *mut __m128i, r);
+                }
+                k += 4;
+            }
+        }
         for k in 0..sp.n.min(SPAN) {
             let f = sp.flags[k];
             if f & 3 == 0 { continue; }
             let (dst, col) = (sp.dst[k], sp.col[k]);
             let sa = col >> 24;
-            let rgb = if c.abe && !(c.pabe && sa < 0x80) {
+            let rgb = if vec { rgbv[k] } else if c.abe && !(c.pabe && sa < 0x80) {
                 let (cd, da) = match F {
                     F_32 => (dst, dst >> 24),
                     F_24 => (dst, 0x80),
@@ -2195,5 +2362,37 @@ mod page_tests {
         assert_eq!(tex_rows_reach(1024, 16, 0, PSMZ16, &plain(1024), &plain(16)), (0, 15 + 15 * 64));
         // inside the width: TH - 1
         assert_eq!(tex_rows_reach(256, 128, 4, PSMCT32, &plain(256), &plain(128)), (0, 127));
+    }
+
+    /// The four-pixel texture function and blend give `tfx_px` / `blend_px` for every lane
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn four_pixel_stages_match_one_pixel() {
+        use std::arch::x86_64::*;
+        let mut r = 0x1234_5678_9ABC_DEF1u64;
+        let mut rnd = || { r ^= r << 13; r ^= r >> 7; r ^= r << 17; r as u32 };
+        // edge-heavy values: 0, 1, 7F, 80, 81, FF bytes mixed with random ones
+        let edges = [0u32, 1, 0x7F, 0x80, 0x81, 0xFE, 0xFF];
+        let mut word = |rnd: &mut dyn FnMut() -> u32| (0..4).fold(0u32, |w, k| { let b = if rnd() & 1 == 0 { edges[(rnd() % 7) as usize] } else { rnd() & 255 }; w | b << (8 * k) });
+        let ld = |a: &[u32; 4]| unsafe { _mm_loadu_si128(a.as_ptr() as *const __m128i) };
+        let st = |v: __m128i| { let mut a = [0u32; 4]; unsafe { _mm_storeu_si128(a.as_mut_ptr() as *mut __m128i, v) }; a };
+        for _ in 0..20_000 {
+            let t: [u32; 4] = std::array::from_fn(|_| word(&mut rnd));
+            let f: [u32; 4] = std::array::from_fn(|_| word(&mut rnd));
+            macro_rules! tf { ($x:literal, $c:literal) => {{
+                let v = st(unsafe { tfx4::<$x, $c>(ld(&t), ld(&f)) });
+                for k in 0..4 { assert_eq!(v[k], tfx_px::<$x, $c>(t[k], f[k]), "tfx {} tcc {} t {:08X} f {:08X}", $x, $c, t[k], f[k]); }
+            }} }
+            tf!(0, false); tf!(0, true); tf!(1, false); tf!(1, true); tf!(2, false); tf!(2, true); tf!(3, false); tf!(3, true);
+            let asel = [rnd() % 3, rnd() % 3, rnd() % 3];
+            let sel = BlendSel::new(asel);
+            let cc: [u32; 4] = std::array::from_fn(|_| if rnd() & 1 == 0 { edges[(rnd() % 7) as usize] } else { rnd() & 255 });
+            for clamp in [false, true] {
+                let v = st(unsafe { blend4(ld(&t), ld(&f), ld(&cc), &sel, clamp) });
+                for k in 0..4 {
+                    assert_eq!(v[k] & 0xFF_FFFF, blend_px(t[k], f[k], cc[k] as i32, &sel, clamp) & 0xFF_FFFF, "asel {asel:?} clamp {clamp} cs {:08X} cd {:08X} c {:X}", t[k], f[k], cc[k]);
+                }
+            }
+        }
     }
 }

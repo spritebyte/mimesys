@@ -300,7 +300,13 @@ impl System for JaguarSystem {
             total_68k_cycles: self.total_68k_cycles,
         };
         let config = bincode::config::standard().with_fixed_int_encoding();
-        bincode::serde::encode_to_vec(&snap, config).unwrap_or_default()
+        let mut out = STATE_MAGIC.to_vec();
+        if let Ok(bytes) = bincode::serde::encode_to_vec(&snap, config) {
+            out.extend_from_slice(&bytes);
+            out
+        } else {
+            Vec::new()
+        }
     }
 
     fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
@@ -308,7 +314,7 @@ impl System for JaguarSystem {
             return Err("Invalid Atari Jaguar save state".into());
         }
         let config = bincode::config::standard().with_fixed_int_encoding();
-        let (mut snap, _): (JaguarSaveState, usize) = bincode::serde::decode_from_slice(data, config)
+        let (mut snap, _): (JaguarSaveState, usize) = bincode::serde::decode_from_slice(&data[4..], config)
             .map_err(|e| format!("Failed to decode Jaguar save state: {e:?}"))?;
         // Preserve skipped ROM buffers across state load
         snap.bus.boot_rom = std::mem::take(&mut self.bus.boot_rom);
@@ -447,6 +453,48 @@ mod tests {
                 );
             }
         }
+
+        if std::env::var_os("JAG_DIAG").is_some() {
+            let pc68 = sys.cpu.instruction_pc();
+            println!("=== 68K @ {pc68:06X} ===");
+            let base68 = pc68.saturating_sub(0x18);
+            for a in (base68..base68 + 0x40).step_by(16) {
+                print!("  {a:06X}:");
+                for o in (0..16u32).step_by(2) {
+                    print!(" {:04X}", sys.bus.read16(a + o));
+                }
+                println!();
+            }
+            println!("  D={:08X?}", &sys.cpu.r[0..8]);
+            println!("  A={:08X?}", &sys.cpu.r[8..16]);
+
+            println!(
+                "=== GPU @ {:06X} flags={:08X} ctrl={:08X} ===",
+                sys.bus.gpu.pc, sys.bus.gpu.flags, sys.bus.gpu.ctrl
+            );
+            let gb = sys.bus.gpu.bank();
+            println!("  R[0..16] ={:08X?}", &sys.bus.gpu.regs[gb][0..16]);
+            println!("  R[16..32]={:08X?}", &sys.bus.gpu.regs[gb][16..32]);
+
+            // Trace 48 GPU instructions to capture the exact loop
+            println!("=== GPU TRACE (48 steps) ===");
+            for _ in 0..48 {
+                let pc = sys.bus.gpu.pc;
+                let ins = sys.bus.read16(pc);
+                let b = sys.bus.gpu.bank();
+                let r1 = ((ins >> 5) & 0x1F) as usize;
+                let r2 = (ins & 0x1F) as usize;
+                println!(
+                    "  {pc:06X}: {ins:04X} (op={:2} r1={:2}[{:08X}] r2={:2}[{:08X}] flg={:X})",
+                    ins >> 10, r1, sys.bus.gpu.regs[b][r1], r2, sys.bus.gpu.regs[b][r2],
+                    sys.bus.gpu.flags & 0xF
+                );
+                if jrisc::step::<false>(&mut sys.bus) == 0 {
+                    break;
+                }
+            }
+        }
+
         sys.op.write_ppm("jaguar.ppm").expect("failed to write jaguar.ppm");
         println!("Wrote {}x{} screenshot to jaguar.ppm", sys.op.width, sys.op.height);
     }

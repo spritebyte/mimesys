@@ -384,6 +384,12 @@ fn gs_frame_replay() {
     println!("snapshot pages copied so far: {}", super::draw::SNAP_PAGES.load(std::sync::atomic::Ordering::Relaxed));
     {
         use std::sync::atomic::Ordering::Relaxed;
+        let why: Vec<String> = (0..super::draw::WHY_N).filter_map(|i| { let n = super::draw::FLUSH_WHY[i].load(Relaxed); (n > 0).then(|| format!("{} {n}", super::draw::WHY_NAMES[i])) }).collect();
+        let th: Vec<u64> = super::draw::BATCH_THREADS.iter().map(|a| a.load(Relaxed)).collect();
+        println!("batches end: {} | by threads 1 / 2-3 / 4-7 / 8+: {:?}", why.join(", "), th);
+    }
+    {
+        use std::sync::atomic::Ordering::Relaxed;
         let d = &super::draw::DSTAT;
         eprintln!("dispatcher: batches {:.1} ms (busy {:.0}%), tasks {:.1} ms: copy {:.2} ms / {}, upload {:.2} ms / {}, clut {:.2} ms / {}, display {:.2} ms / {}",
             d.batch_ns.load(Relaxed) as f64 / 1e6, 100.0 * d.batch_busy.load(Relaxed) as f64 / d.batch_slots.load(Relaxed).max(1) as f64, d.task_ns.load(Relaxed) as f64 / 1e6,
@@ -550,6 +556,31 @@ fn an_untouched_z_buffer_on_the_frame_shares_the_batch() {
     gs.flush();
     assert_eq!(gs.flushes - f0, 1, "the 20 columns share one batch");
     assert_eq!(mem::read(&gs.vram, PSMCT16, 0, 447, 0, 10) & 0x1F, 0x1F, "drawn");
+}
+
+/// GoW II's particles: an 8-bit texture high in VRAM (TBP 3AC0, TBW 8) is 4 pages a row,
+/// not 8; counted as 8 its page set ran past VRAM's end onto the frame at page 0, so every
+/// small triangle reading it was drawn alone
+#[test]
+fn an_eight_bit_texture_near_the_top_of_vram_shares_the_batch() {
+    let mut gs = Gs::new();
+    gs.write_reg(FRAME_1, 8 << 16);                             // FBP 0, 512 wide, CT32
+    gs.write_reg(SCISSOR_1, 511 << 16 | 447 << 48);
+    gs.write_reg(TEST_1, 0);
+    // TBP 3AC0, TBW 8, PSMT8, 512x512, CBP 3000 CT32, no CLUT load
+    gs.write_reg(TEX0_1, 0x3AC0 | 8 << 14 | 0x13 << 20 | 9 << 26 | 9 << 30 | 0x3000 << 37);
+    gs.flush();
+    let f0 = gs.flushes;
+    for k in 0..20u64 {
+        gs.write_reg(PRIM, 3 | 1 << 4 | 1 << 8);               // textured triangles, UV
+        gs.write_reg(RGBAQ, 0x80808080);
+        for (dx, dy) in [(0, 0), (8, 0), (0, 8)] {
+            gs.write_reg(UV, (dx * 16) | (dy * 16) << 16);
+            gs.write_reg(XYZ2, ((k * 16 + dx) * 16) | ((k * 8 + dy) * 16) << 16);
+        }
+    }
+    gs.flush();
+    assert_eq!(gs.flushes - f0, 1, "the 20 triangles share one batch");
 }
 
 /// Persona 3 FES draws its text twice at Z FFFF with ZTST GEQUAL: a Z equal at all three
@@ -946,6 +977,53 @@ fn cached_texel_squares_draw_what_fetching_draws() {
     assert!(changed > 50_000, "the triangles drew ({changed} bytes)");
     let diff = on.iter().zip(&off).position(|(a, b)| a != b);
     assert!(diff.is_none(), "cached = fetched (first difference at byte {diff:?})");
+}
+
+/// 0503: the span stages four pixels at a time (texture function, blending) draw exactly
+/// what one pixel at a time draws: every blend selection, C from source / frame alpha or
+/// FIX, PABE, COLCLAMP, all four texture functions, 32- and 24-bit frames
+#[test]
+fn four_pixel_span_stages_draw_what_one_pixel_draws() {
+    let mut seed = 0xD1B5_4A32_D192_ED03u64;
+    let mut rnd = move || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    let mut vram = vec![0u8; mem::VRAM_SIZE];
+    for b in vram.iter_mut() { *b = rnd() as u8; }
+    let mut prims = Vec::new();
+    for _ in 0..600u64 {
+        let alpha = rnd() % 3 | (rnd() % 3) << 2 | (rnd() % 3) << 4 | (rnd() % 3) << 6 | (rnd() % 256) << 32;
+        let other = (rnd() & 1, rnd() & 1, rnd() % 4, rnd() & 1, rnd() & 1);   // PABE, COLCLAMP, TFX, TCC, 24-bit
+        let v: Vec<(u64, u64, u64, u64, u32)> = (0..3).map(|_| (rnd() % (256 * 16), rnd() % (128 * 16), rnd() % (64 * 16), rnd() % (64 * 16), rnd() as u32)).collect();
+        prims.push((alpha, other, v));
+    }
+    let draw = |off: bool| {
+        super::draw::SPAN4_OFF.store(off, std::sync::atomic::Ordering::Relaxed);
+        let mut gs = Gs::new();
+        gs.vram.copy_from_slice(&vram);
+        gs.write_reg(SCISSOR_1, 255 << 16 | 127 << 48);
+        gs.write_reg(TEST_1, 0);
+        for &(alpha, (pabe, clamp, tfx, tcc, f24), ref v) in &prims {
+            gs.write_reg(FRAME_1, 4 << 16 | f24 << 24);                       // FBP 0, 256 wide, CT32 / CT24
+            gs.write_reg(ALPHA_1, alpha);
+            gs.write_reg(PABE, pabe);
+            gs.write_reg(COLCLAMP, clamp);
+            // TBP 4096, TBW 2, CT32, 64 x 64
+            gs.write_reg(TEX0_1, 4096 | 2 << 14 | 6 << 26 | 6 << 30 | tcc << 34 | tfx << 35);
+            gs.write_reg(PRIM, 3 | 1 << 3 | 1 << 4 | 1 << 6 | 1 << 8);       // Gouraud, textured, ABE, UV
+            for &(x, y, u, t, rgba) in v {
+                gs.write_reg(RGBAQ, rgba as u64);
+                gs.write_reg(UV, u | t << 16);
+                gs.write_reg(XYZ2, x | y << 16);
+            }
+        }
+        gs.flush();
+        super::draw::SPAN4_OFF.store(false, std::sync::atomic::Ordering::Relaxed);
+        gs.vram.to_vec()
+    };
+    let (on, off) = (draw(false), draw(true));
+    let changed = on.iter().zip(&vram).filter(|(a, b)| a != b).count();
+    assert!(changed > 50_000, "the triangles drew ({changed} bytes)");
+    let diff = on.iter().zip(&off).position(|(a, b)| a != b);
+    assert!(diff.is_none(), "four at a time = one at a time (first difference at byte {diff:?})");
 }
 
 /// 0489: circuit 1 shown alone with PMODE MMOD = 1 blends over BGCOLOR by ALP (Jak hides

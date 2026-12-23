@@ -131,16 +131,7 @@ impl ObjectProcessor {
 
     /// Execute the Object List for one scanline at half-line counter `vc`.
     pub fn process_scanline(&mut self, bus: &mut JaguarBus, vc: u16) {
-        let vmode = bus.vmode;
-        let viden = (vmode & 1) != 0;
-        let mode = (vmode >> 1) & 3; // 0=CRY16, 1=RGB24, 2=DIRECT16, 3=RGB16
-        let bgen = (vmode & 0x0080) != 0;
-        let varmod = (vmode & 0x0100) != 0;
-
-        // Horizontal width derived from PWIDTH (bits 9..11): 3 => 320px, 1 => 640px
-        let pwidth = (((vmode >> 9) & 7) + 1) as usize;
-        let active_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
-
+        // Compute vertical display window (VDE >= 0x400 falls back to VBB)
         let eff_vde = if bus.vde >= 0x0400 {
             if bus.vbb > bus.vdb { bus.vbb } else { bus.vdb.saturating_add(480) }
         } else {
@@ -151,22 +142,42 @@ impl ObjectProcessor {
         } else {
             240
         };
-        if self.width != active_w || self.height != active_h {
-            self.width = active_w;
-            self.height = active_h;
-            self.framebuffer.resize(active_w * active_h, 0xFF00_0000);
-        }
 
         // Real Tom hardware only runs the Object Processor during active display (VDB..VDE)
         if !(eff_vde > bus.vdb && vc >= bus.vdb && vc < eff_vde) {
             return;
         }
+        let y = ((vc - bus.vdb) / 2) as usize;
+        if y >= active_h {
+            return;
+        }
 
-        // Clear linebuffer to BG color (if BGEN) or black
+        let mut vmode = bus.vmode;
+        let mut viden = (vmode & 1) != 0;
+        let mut mode = (vmode >> 1) & 3; // 0=CRY16, 1=RGB24, 2=DIRECT16, 3=RGB16
+        let bgen = (vmode & 0x0080) != 0;
+        let mut varmod = (vmode & 0x0100) != 0;
+        let mut pwidth = (((vmode >> 9) & 7) + 1) as usize;
+        let mut line_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
+
+        // At top of frame, establish baseline framebuffer width (>= 320) and height
+        if y == 0 {
+            let target_w = line_w.max(320);
+            if self.width != target_w || self.height != active_h {
+                self.width = target_w;
+                self.height = active_h;
+                self.framebuffer.resize(self.width * self.height, 0xFF00_0000);
+            }
+        } else if self.height != active_h {
+            self.height = active_h;
+            self.framebuffer.resize(self.width * self.height, 0xFF00_0000);
+        }
+
+        // Clear full linebuffer to BG color (if BGEN) or black
         let bg = if bgen { bus.bg } else { 0 };
-        self.linebuf16[..active_w].fill(bg);
+        self.linebuf16[..MAX_LINE_WIDTH].fill(bg);
         if mode == 1 {
-            self.linebuf24[..active_w].fill(0xFF00_0000);
+            self.linebuf24[..MAX_LINE_WIDTH].fill(0xFF00_0000);
         }
 
         // Walk the Object List starting at OLP (64-bit phrase aligned)
@@ -190,7 +201,7 @@ impl ObjectProcessor {
                         if height > 0 && (ypos >> 1) <= (vc >> 1) {
                             let p1 = bus.read_phrase(addr + 8);
                             let p2 = if scaled { bus.read_phrase(addr + 16) } else { 0 };
-                            self.draw_bitmap(bus, addr, p0, p1, p2, data, height, scaled, mode);
+                            self.draw_bitmap(bus, addr, p0, p1, p2, data, height, scaled, mode, line_w);
                             if scaled {
                                 self.scaled_drawn += 1;
                             } else {
@@ -203,14 +214,33 @@ impl ObjectProcessor {
                         addr = link;
                     }
                     2 => {
-                        // GPU Interrupt Object: latch into OB0..OB3 (hooked to GPU IRQ in Phase 3)
+                        // GPU Interrupt Object: latch OB0..OB3 and pause OP until GPU writes OBF
                         bus.ob[0] = (p0 >> 48) as u16;
                         bus.ob[1] = (p0 >> 32) as u16;
                         bus.ob[2] = (p0 >> 16) as u16;
                         bus.ob[3] = p0 as u16;
                         self.gpu_objs += 1;
-                        addr = (addr + 8) & 0x00FF_FFF8;
+                        bus.op_waiting_obf = true;
                         bus.gpu.raise_irq(3);
+                        let mut budget = 512u32;
+                        while bus.op_waiting_obf && bus.gpu.running() && budget > 0 {
+                            let c = crate::jaguar::jrisc::step::<false>(bus);
+                            if c == 0 {
+                                break;
+                            }
+                            budget = budget.saturating_sub(c);
+                        }
+                        bus.op_waiting_obf = false;
+
+                        // Refresh VMODE in case the GPU handler changed PWIDTH/mode mid-line
+                        vmode = bus.vmode;
+                        viden = (vmode & 1) != 0;
+                        mode = (vmode >> 1) & 3;
+                        varmod = (vmode & 0x0100) != 0;
+                        pwidth = (((vmode >> 9) & 7) + 1) as usize;
+                        line_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
+
+                        addr = (addr + 8) & 0x00FF_FFF8;
                     }
                     3 => {
                         // Branch Object
@@ -252,40 +282,50 @@ impl ObjectProcessor {
             }
         }
 
-        // Convert active scanline into ARGB8888 framebuffer
-        if bus.vde > bus.vdb && vc >= bus.vdb && vc < bus.vde {
-            let y = ((vc - bus.vdb) / 2) as usize;
-            if y < self.height {
-                let row = &mut self.framebuffer[y * self.width..(y + 1) * self.width];
-                if !viden {
-                    row.fill(0xFF00_0000);
-                    return;
-                }
-                match mode {
-                    0 => {
-                        if varmod {
-                            for x in 0..self.width {
-                                let px = self.linebuf16[x];
-                                row[x] = if (px & 1) != 0 {
-                                    rgb16_to_rgba(px)
-                                } else {
-                                    cry16_to_rgba(px)
-                                };
-                            }
-                        } else {
-                            for x in 0..self.width {
-                                row[x] = cry16_to_rgba(self.linebuf16[x]);
-                            }
-                        }
-                    }
-                    1 => row.copy_from_slice(&self.linebuf24[..self.width]),
-                    _ => {
-                        for x in 0..self.width {
-                            row[x] = rgb16_to_rgba(self.linebuf16[x]);
-                        }
-                    }
+        // Re-latch VMODE before outputting the scanline
+        vmode = bus.vmode;
+        viden = (vmode & 1) != 0;
+        mode = (vmode >> 1) & 3;
+        varmod = (vmode & 0x0100) != 0;
+        pwidth = (((vmode >> 9) & 7) + 1) as usize;
+        line_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
+
+        // If a scanline is wider than current framebuffer width (e.g. 640px), re-stride prior rows
+        if line_w > self.width {
+            let old_w = self.width;
+            let new_w = line_w;
+            let mut next_fb = vec![0xFF00_0000u32; new_w * self.height];
+            for py in 0..y {
+                let src_row = &self.framebuffer[py * old_w..(py + 1) * old_w];
+                let dst_row = &mut next_fb[py * new_w..(py + 1) * new_w];
+                for x in 0..new_w {
+                    dst_row[x] = src_row[(x * old_w) / new_w];
                 }
             }
+            self.width = new_w;
+            self.framebuffer = next_fb;
+        }
+
+        // Convert active scanline into ARGB8888 framebuffer, stretching line_w -> self.width
+        let row = &mut self.framebuffer[y * self.width..(y + 1) * self.width];
+        if !viden {
+            row.fill(0xFF00_0000);
+            return;
+        }
+        for x in 0..self.width {
+            let sx = if line_w == self.width { x } else { (x * line_w) / self.width };
+            row[x] = match mode {
+                0 => {
+                    let px = self.linebuf16[sx];
+                    if varmod && (px & 1) != 0 {
+                        rgb16_to_rgba(px)
+                    } else {
+                        cry16_to_rgba(px)
+                    }
+                }
+                1 => self.linebuf24[sx],
+                _ => rgb16_to_rgba(self.linebuf16[sx]),
+            };
         }
     }
 
@@ -301,6 +341,7 @@ impl ObjectProcessor {
         mut height: u16,
         scaled: bool,
         vmode_type: u16,
+        line_w: usize,
     ) {
         // Sign-extend 12-bit XPOS
         let raw_x = (p1 & 0xFFF) as u16;
@@ -324,7 +365,7 @@ impl ObjectProcessor {
         let mut rem = if scaled { ((p2 >> 16) & 0xFF) as i32 } else { 0x20 };
 
         let x_step = if reflect { -1 } else { 1 };
-        let w = self.width as i32;
+        let w = line_w as i32;
 
         if iwidth > 0 && hscale > 0 {
             let bpp: u32 = match depth {

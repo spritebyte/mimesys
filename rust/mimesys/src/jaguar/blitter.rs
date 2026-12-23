@@ -67,9 +67,7 @@ impl AddrParams {
         let px_per_phrase = (64 / bpp).max(1);
         let zoffs = (flags >> 6) & 7;
         let w_code = (flags >> 9) & 0x3F;
-        let width = if w_code == 0 {
-            0
-        } else {
+        let width = {
             let exp = w_code >> 2;
             let mant = (w_code & 3) | 4;
             if exp >= 2 { mant << (exp - 2) } else { mant >> (2 - exp) }
@@ -431,8 +429,24 @@ impl Blitter {
 
                     // 4. Compute output & write back
                     if !inhibit {
+                 /*
                         let out = if adddsel {
                             cry_add_sat(s_val, d_val, topben, topnen)
+                        } else {
+                            apply_lfu(lfu, s_val, d_val, dst_mask)
+                        };
+                        write_pixel(bus, dstp, dx, dy, out);
+                        if dstwrz {
+                            write_z(bus, dstp, dx, dy, src_z);
+                        }
+                    } else if bkgwren {
+                        write_pixel(bus, dstp, dx, dy, d_val);
+                    }
+                */
+                        let out = if adddsel {
+                            cry_add_sat(s_val, d_val, topben, topnen)
+                        } else if patdsel || gourd {
+                            s_val & dst_mask
                         } else {
                             apply_lfu(lfu, s_val, d_val, dst_mask)
                         };
@@ -495,7 +509,7 @@ impl Blitter {
                     }
                     _ => {}
                 }
-                if a2p.yadd1 {
+                if a1p.yadd1 {
                     let ystep = if a2p.ysign_sub { -1 } else { 1 };
                     a2_y = a2_y.wrapping_add(ystep);
                 }

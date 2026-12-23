@@ -49,7 +49,7 @@ pub fn debug() -> bool { DEBUG.load(std::sync::atomic::Ordering::Relaxed) }
 
 const STATE_VERSION: u32 = 1;
 /// Printed at the top of the debug log so a log says which build made it
-const PATCH: &str = "0500";
+const PATCH: &str = "0504";
 
 pub const EE_HZ: u64 = 294_912_000;
 const LINES: u32 = 262;
@@ -124,6 +124,8 @@ pub struct Ps2System {
     gs_syncs_last: u64,
     /// GS dispatcher counters at the last report (`gs::draw::DSTAT`)
     gs_disp_last: [u64; 12],
+    /// batch end reasons + thread counts at the last report (`gs::draw::FLUSH_WHY`, `BATCH_THREADS`)
+    gs_why_last: [u64; 16],
     /// `ipu::IPU_NS` at the last report
     ipu_ns_last: u64,
     /// VU1's thread at the last report: (wait ns, waits), the same by reason, programs by line
@@ -290,6 +292,7 @@ impl Ps2System {
             gs_thr_last: (0, 0),
             gs_syncs_last: 0,
             gs_disp_last: [0; 12],
+            gs_why_last: [0; 16],
             ipu_ns_last: 0,
             mt_last: (0, 0),
             mt_why_last: [(0, 0); 10],
@@ -684,6 +687,19 @@ impl Ps2System {
                     k[8] / frames / 1e6, k[11] / frames, k[9] / frames / 1e6, k[10] / frames / 1e6, k[7] / frames / 1e6,
                     if k[6] > 0.0 { k[5] / k[6] / 1e3 } else { 0.0 });
                 self.gs_disp_last = now;
+            }
+            {
+                use std::sync::atomic::Ordering::Relaxed;
+                let mut now = [0u64; 16];
+                for i in 0..gs::draw::WHY_N { now[i] = gs::draw::FLUSH_WHY[i].load(Relaxed); }
+                for i in 0..4 { now[12 + i] = gs::draw::BATCH_THREADS[i].load(Relaxed); }
+                let d: Vec<f64> = (0..16).map(|i| (now[i] - self.gs_why_last[i]) as f64 / frames).collect();
+                let mut why: Vec<(f64, &str)> = (0..gs::draw::WHY_N).map(|i| (d[i], gs::draw::WHY_NAMES[i])).filter(|x| x.0 > 0.0).collect();
+                why.sort_by(|a, b| b.0.total_cmp(&a.0));
+                let why: Vec<String> = why.iter().map(|(n, s)| format!("{s} {n:.0}")).collect();
+                crate::dlog!("PS2:   GS batches end a frame: {} | batches by threads: 1: {:.0}, 2-3: {:.0}, 4-7: {:.0}, 8+: {:.0}",
+                    if why.is_empty() { "none".to_string() } else { why.join(", ") }, d[12], d[13], d[14], d[15]);
+                self.gs_why_last = now;
             }
             if let Some(mt) = self.hw.mt.as_deref() {
                 crate::dlog!("PS2:   VU1 thread: emulation waited for it {:.1} ms a frame ({:.0} waits a frame; its VU time below is on its own thread)",
