@@ -9,6 +9,7 @@ pub mod m6801;
 pub mod mb88;
 pub mod t11;
 pub mod m6809;
+pub mod gekko;
 pub mod hd6309;
 pub mod konami;
 pub mod arm;

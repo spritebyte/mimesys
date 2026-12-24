@@ -22,6 +22,7 @@ pub mod c1942;
 pub mod gunsmoke;
 pub mod bionicc;
 pub mod dec0;
+pub mod neogeo;
 pub mod state;
 pub mod hiscore;
 
@@ -59,6 +60,12 @@ pub fn load_arcade(driver: &str, set_name: &str, mut regions: HashMap<String, Ve
         }
         "cps2" => Ok(Box::new(cps2::cps2_system::Cps2System::new(set_name, regions)?)),
         "cps1" => Ok(Box::new(cps1::cps1_system::Cps1System::new(set_name, regions)?)),
+        // settings, bookkeeping and high scores live in the MVS's backup RAM (battery save)
+        // "neogeo:<MAME cartridge type>" for encrypted / protected cartridges
+        d if d == "neogeo" || d.starts_with("neogeo:") => {
+            let cart = d.strip_prefix("neogeo").unwrap_or("").trim_start_matches(':');
+            Ok(Box::new(neogeo::ng_system::NgSystem::new(set_name, cart, regions)?))
+        }
         "jedi" => Ok(Box::new(jedi::jedi_system::JediSystem::new(set_name, regions)?)),
         "rastan" => Ok(Box::new(rastan::rastan_system::RastanSystem::new(set_name, regions)?)),
         "robocop" => Ok(wrap(dec0::dec0_system::Dec0System::new(set_name, regions)?, hs, "Robocop")),

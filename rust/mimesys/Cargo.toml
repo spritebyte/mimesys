@@ -23,6 +23,11 @@ cranelift-frontend = "0.137"
 cranelift-jit = "0.137"
 cranelift-module = "0.137"
 region = "3"
+# GameCube disc images (RVZ / WIA / GCZ), all pure Rust
+ruzstd = "0.9"
+miniz_oxide = "0.9"
+bzip2-rs = "0.1"
+lzma-rust2 = { version = "0.22", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 chd = { version = "0.4", features = ["encode"] }

@@ -96,7 +96,7 @@ impl JaguarSystem {
         for half_line in 0..NTSC_HALF_LINES {
             self.bus.vc = half_line;
 //            if (half_line & 1) == 0 {
-            if (half_line & 1) == (self.bus.vdb & 1) {
+            if (half_line & 1) == 0 {
                 self.op.process_scanline(&mut self.bus, half_line);
             }
             if half_line == self.bus.vi {

@@ -18,6 +18,8 @@
 //      PlayStation: a .cue / .iso / .chd path whose sector 16 names PLAYSTATION
 //      Sega CD: a .cue / .iso path ("MCDP" + path) whose sector 0 starts SEGADISCSYSTEM
 //      Dreamcast: a .gdi / .chd / .cdi path, or the 2 MB BIOS (dc_boot.bin) to start with no disc
+//      GameCube: an .iso / .gcm / .rvz / .wia / .gcz / .ciso path whose disc header has the
+//            GameCube magic (C2339F3D at 0x1C), or a PowerPC DOL / ELF
 //      Genesis "SEGA" at 0x100 (or an interleaved .smd dump)
 
 #[derive(Debug, Clone, PartialEq)]
@@ -29,7 +31,7 @@ pub struct Guess {
 
 const GB_LOGO: [u8; 16] = [0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B, 0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D];
 
-pub const SYSTEMS: [&str; 21] = ["nes", "gb", "gbc", "gba", "nds", "sms", "gg", "md", "coleco", "pce", "a2600", "a7800", "a5200", "lynx", "snes", "mcd", "32x", "dc", "3do", "n64", "jaguar"];
+pub const SYSTEMS: [&str; 22] = ["nes", "gb", "gbc", "gba", "nds", "sms", "gg", "md", "coleco", "pce", "a2600", "a7800", "a5200", "lynx", "snes", "mcd", "32x", "dc", "3do", "n64", "jaguar", "gc"];
 
 fn count(data: &[u8], pattern: &[u8]) -> usize {
     data.windows(pattern.len()).filter(|w| *w == pattern).count()
@@ -60,6 +62,13 @@ pub fn detect(data: &[u8], path: &str) -> Vec<Guess> {
     // ---- 1. headers ----
     // a disc image: the frontend sends its path ("MCDP" + path), the disc is read here
     if data.starts_with(crate::segacd::PATH_MAGIC) {
+        // GameCube: any of its image formats, by the disc header (an .iso could be anything)
+        if matches!(ext.as_str(), "iso" | "gcm" | "rvz" | "wia" | "gcz" | "ciso") {
+            if let Some((id, title)) = crate::segacd::disc_path(data).and_then(|p| crate::gamecube::disc::probe(&p)) {
+                return vec![Guess { system: "gc", score: 100, why: format!("GameCube disc {id} \"{title}\" (.{ext})") }];
+            }
+            if ext != "iso" { println!("detect: .{ext} isn't a GameCube disc"); }
+        }
         // PlayStation 2: SYSTEM.CNF says BOOT2 (checked first: a PS2 disc's volume
         // descriptor says PLAYSTATION too)
         if matches!(ext.as_str(), "cue" | "iso" | "chd") && crate::ps2::iso::is_ps2_disc(data) {
@@ -114,6 +123,10 @@ pub fn detect(data: &[u8], path: &str) -> Vec<Guess> {
     // the Saturn BIOS alone: start the console with no disc
     if crate::saturn::is_bios(data, &file) {
         return vec![Guess { system: "saturn", score: 100, why: "Saturn BIOS (no disc)".into() }];
+    }
+    // GameCube homebrew: a DOL, or a big-endian PowerPC ELF
+    if (ext == "dol" || data.starts_with(b"\x7FELF")) && crate::gamecube::is_executable(data) {
+        return vec![Guess { system: "gc", score: 100, why: "GameCube executable".into() }];
     }
     if data.len() >= 0x800 && data.starts_with(b"PS-X EXE") {
         return vec![Guess { system: "ps1", score: 100, why: "PlayStation executable (PS-EXE)".into() }];

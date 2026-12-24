@@ -73,6 +73,7 @@ pub struct JaguarBus {
     pub olp_writes: u32,
     pub vbb: u16,
     pub op_waiting_obf: bool,
+    pub hp: u16,
 }
 
 impl JaguarBus {
@@ -113,6 +114,7 @@ impl JaguarBus {
             dsp: JriscState::new(true),
             vbb: 0,
             op_waiting_obf: false,
+            hp: 0,
         }
     }
 
@@ -143,6 +145,7 @@ impl JaguarBus {
         self.tom_pit_rem = 0;
         self.vbb = 0;
         self.op_waiting_obf = false;
+        self.hp = 0;
     }
 
     #[inline]
@@ -236,6 +239,7 @@ impl JaguarBus {
             0x0028 => self.vmode = v,
             0x002A => self.bord1 = v,
             0x002C => self.bord2 = v,
+            0x002E => self.hp = v,
             0x0038 => self.hdb1 = v,
             0x003A => self.hdb2 = v,
             0x003C => self.hde = v,

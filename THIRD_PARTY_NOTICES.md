@@ -97,7 +97,7 @@ code. ares is (c) 2004-2025 Near and the ares team, under the ISC license:
 | SNES test cartridge | `rust/mimesys/src/snes/test_rom/` (`test.s` → `test.sfc`, ca65) | written for mimesys | MIT (this project) |
 
 ## Code ported from ymfm
-`common/audio/ym2151.rs`, `common/audio/ym2612.rs`, `common/audio/ym2203.rs`, `common/audio/ym3812.rs`: ports of Aaron Giles' ymfm.
+`common/audio/ym2151.rs`, `common/audio/ym2612.rs`, `common/audio/ym2203.rs`, `common/audio/ym2610.rs`, `common/audio/ym3812.rs`: ports of Aaron Giles' ymfm.
 Copyright (c) 2021, Aaron Giles. BSD-3-Clause (`licenses/ymfm-BSD-3-Clause.txt`).
 
 ## Code ported from or modelled on MAME
@@ -153,6 +153,8 @@ and MAME's `src/devices/` or `src/mame/`.
 | `arcade/cps2/*` (incl. generated `cps2_sets.rs`) | `capcom/cps2.cpp` | Paul Leaman, Andreas Naive, Nicola Salmoria, Charles MacDonald, David Haywood, Phil Stroffolino and others |
 | `arcade/cps1/cps_input*.rs` (generated `cps_input_tables.rs`: the input port definitions) | `capcom/cps1.cpp, capcom/cps2.cpp` | Paul Leaman and the MAME team |
 | `arcade/cps2/cps2_crypt*.rs`, `testdata/crypt_vectors.txt` | `capcom/cps2crypt.cpp` | Andreas Naive, Nicola Salmoria, Charles MacDonald |
+| `arcade/neogeo/*`, `tools/neogeo_json.py` (and the Neo Geo sets it writes into `files/arcade_games.json`) | `snk/neogeo.cpp`, `snk/neogeo_spr.cpp`, `snk/neogeo_v.cpp`, `machine/upd1990a.cpp` | Bryan McPhail, Ernesto Corvi, Andrew Prime, Zsolt Vasvari (uPD1990A: Curt Coder, hap) |
+| `arcade/neogeo/ng_prot.rs`, `arcade/neogeo/ng_prot_tables.rs` (cartridge encryption and protection) | `devices/bus/neogeo/prot_cmc.cpp`, `prot_sma.cpp`, `prot_pcm2.cpp`, `prot_pvc.cpp`, `prot_kof98.cpp`, `prot_fatfury2.cpp`, `prot_mslugx.cpp`, `prot_kof2k2.cpp`, `sbp.cpp`, `machine/alpha_8921.cpp` | S. Smith, David Haywood, Fabio Priuli, Razoola, Mr.K (ALPHA-8921: cam900) |
 | `common/audio/k007232.rs` | `sound/k007232.cpp` | Nicola Salmoria, Hiromitsu Shioya |
 | `common/audio/upd7759.rs` | `sound/upd7759.cpp` (stand-alone mode only); `ymfm` `decode_fp` for the TMNT title music | Juergen Buchmueller, Mike Balfour, Howie Cohen, Olivier Galibert, Aaron Giles |
 | `arcade/hiscore.rs` | `bus/a7800/hiscore.cpp` | Fabio Priuli |
@@ -208,3 +210,23 @@ OpenPS2BIOS (MIT, Tamariba Devs) is used as a test BIOS and is not bundled.
 The GS memory layouts (`ps2/gs/mem.rs`) are the GS manual's block / column arrangements
 written as bit formulas; they were checked against the tables in PCSX2's GSTables.cpp in a
 local test, and no table or code from it is included.
+
+## GameCube and Dolphin
+The Gekko CPU core (`rust/mimesys/src/common/cpu/gekko/`) is ported from Dolphin's
+PowerPC interpreter and its helpers (Source/Core/Core/PowerPC/Interpreter/*,
+PowerPC.cpp, MMU.cpp, Gekko.h; Source/Core/Common/FloatUtils.cpp), Copyright Dolphin
+Emulator Project, GPL-2.0-or-later, used here under GPL-3.0 (this project's licence). The
+estimate tables of fres / frsqrte and the single-precision rounding fix-ups come from
+there. Its tests compare against Dolphin's own functions compiled in a throwaway harness
+(not part of this repository).
+
+The GameCube hardware (`rust/mimesys/src/gamecube/`) follows Dolphin's
+Source/Core/Core/HW (ProcessorInterface, VideoInterface, DVDInterface, EXI_Channel,
+EXI_DeviceIPL including its IPL descrambler, Sram, SI and SI_DeviceGCController, DSP,
+AudioInterface, GPFifo), Source/Core/VideoCommon (CommandProcessor, PixelEngine,
+OpcodeDecoding, VertexLoaderBase), Source/Core/Core/Boot (Boot_BS2Emu, DolReader,
+ElfReader) and Source/Core/DiscIO (CISOBlob, CompressedBlob, WIABlob, WIACompression,
+LaggedFibonacciGenerator; the last is CC0-1.0), Copyright Dolphin Emulator Project,
+GPL-2.0-or-later, used here under GPL-3.0. Disc images are decompressed with the pure-Rust
+crates miniz_oxide (MIT / Zlib / Apache-2.0), ruzstd (MIT), bzip2-rs (MIT / Apache-2.0)
+and lzma-rust2 (Apache-2.0).

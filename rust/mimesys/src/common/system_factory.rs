@@ -9,7 +9,7 @@ use crate::pce::pce_system::PceSystem;
 use std::collections::HashMap;
  
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CartSystem { GameBoy, GameBoyColor, Gba, Coleco, Nes, Sms, GameGear, Atari2600, Pce, A7800, A5200, Genesis, Nds, Lynx, Snes, SegaCd, M32x, Dreamcast, Ps1, Ps2, Saturn, ThreeDo, N64, Jaguar}
+pub enum CartSystem { GameBoy, GameBoyColor, Gba, Coleco, Nes, Sms, GameGear, Atari2600, Pce, A7800, A5200, Genesis, Nds, Lynx, Snes, SegaCd, M32x, Dreamcast, Ps1, Ps2, Saturn, ThreeDo, N64, Jaguar, GameCube}
 
 impl CartSystem {
     pub fn from_id(id: &str) -> Result<Self, String> {
@@ -38,6 +38,7 @@ impl CartSystem {
             "3do"    => Ok(Self::ThreeDo),
             "n64"    => Ok(Self::N64),
             "jaguar" => Ok(Self::Jaguar),
+            "gc"     => Ok(Self::GameCube),
             other    => Err(format!("Unknown system id '{other}'")),
         }
     }
@@ -80,6 +81,10 @@ fn load_cartridge(system: CartSystem, rom: &[u8], filename: &str, bios: Option<V
         CartSystem::SegaCd => crate::segacd::load(rom, filename, bios_or_empty),
         CartSystem::Dreamcast => {
             let core = crate::dreamcast::DcSystem::from_rom(rom, filename, bios_or_empty)?;
+            Ok(Box::new(core))
+        }
+        CartSystem::GameCube => {
+            let core = crate::gamecube::GcSystem::from_rom(rom, filename, bios_or_empty)?;
             Ok(Box::new(core))
         }
         CartSystem::Jaguar => {

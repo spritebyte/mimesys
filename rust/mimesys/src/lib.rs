@@ -29,3 +29,4 @@ pub mod saturn;
 pub mod threedo;
 pub mod n64;
 pub mod jaguar;
+pub mod gamecube;

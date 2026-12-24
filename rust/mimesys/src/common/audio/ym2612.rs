@@ -107,6 +107,10 @@ pub struct Ym2612 {
     /// LFO, one (mono) output
     #[serde(default)]
     opn: bool,
+    /// OPNB (YM2610's FM part, ymfm ym2610): the OPNA register set, 13-bit output with no
+    /// intermediate clipping (`generate_opnb`)
+    #[serde(default)]
+    opnb: bool,
 }
 
 impl Default for Ym2612 { fn default() -> Self { Self::new() } }
@@ -125,7 +129,7 @@ impl Ym2612 {
             regs: vec![0; 0x200], lfo_counter: 0, lfo_am: 0, ops, chans: Default::default(),
             env_counter: 0, status: 0, timer_running: [false; 2], timer_left: [0; 2], total_clocks: 0,
             active_channels: 0x3F, modified_channels: 0x3F, prepare_count: 0,
-            address: 0, dac_data: 0, dac_enable: false, opn: false,
+            address: 0, dac_data: 0, dac_enable: false, opn: false, opnb: false,
         };
         for c in 0..6u32 {
             for o in Self::ch_ops(c as usize) { y.ops[o].choffs = channel_offset(c); }
@@ -140,6 +144,13 @@ impl Ym2612 {
         y.opn = true;
         y.active_channels = 7;
         y.modified_channels = 7;
+        y
+    }
+
+    /// The YM2610's FM part (see `opnb`); the YM2610 itself is ym2610.rs.
+    pub fn new_opnb() -> Self {
+        let mut y = Self::new();
+        y.opnb = true;
         y
     }
 
@@ -370,7 +381,7 @@ impl Ym2612 {
     /// Channel c's output, added to `out` where enabled: YM2612 9 bits (rshift 5, clip
     /// 256), OPN the full 14 (rshift 0, clip 32767).
     fn channel_output(&mut self, c: usize, out: &mut [i32; 2]) {
-        let (rshift, clipmax) = if self.opn { (0, 32767) } else { (5, 256) };
+        let (rshift, clipmax) = if self.opn { (0, 32767) } else if self.opnb { (1, 32767) } else { (5, 256) };
         let ops = Self::ch_ops(c);
         let co = channel_offset(c as u32);
         let am = self.lfo_am_offset(co);
@@ -462,6 +473,22 @@ impl Ym2612 {
         }
         roundtrip_fp(total[0])
     }
+
+    /// One OPNB (YM2610) FM sample: the channels in `mask` (the YM2610 has 1, 2, 4, 5:
+    /// 0x36), left and right, and the envelope counter (ymfm fm_engine::clock's result,
+    /// which paces the ADPCM-A engine).
+    pub fn generate_opnb(&mut self, mask: u32) -> ([i32; 2], u32) {
+        self.clock_timers();
+        self.engine_clock();
+        let mut total = [0i32; 2];
+        for c in 0..6 {
+            if mask & self.active_channels & (1 << c) != 0 { self.channel_output(c, &mut total); }
+        }
+        (total, self.env_counter)
+    }
+
+    /// OPNB register write: index 0x21-0xFF (bank 0) or 0x130-0x1FF (bank 1).
+    pub fn write_opnb(&mut self, index: u16, data: u8) { self.write_reg(index, data); }
 
     fn clock_timers(&mut self) {
         for t in 0..2 {

@@ -197,6 +197,9 @@ func _scan_zip(path: String, arcade_db: Dictionary) -> void:
 		return
 	zip.close()
 	var id := path.get_file().get_basename().to_lower()
+	# BIOS sets (neogeo.zip) are what games load from, not games
+	if arcade_db.get(id, {}).get("bios", false):
+		return
 	var title: String = arcade_db.get(id, {}).get("title", path.get_file().get_basename())
 	_add(title, "arcade", path, "")
 

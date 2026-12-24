@@ -19,12 +19,14 @@ const PAD_OF_PREFIX := {"c2_": 1, "c3_": 2, "c4_": 3}
 ## _get_sticks): there the d-pad actions default to the controller's d-pad buttons, so
 ## the stick and the d-pad are separate controls (Skies of Arcadia: stick walks, d-pad
 ## turns the camera). Everywhere else the left stick is the d-pad.
-const STICK_SYSTEMS := ["ps1", "ps2", "dc"]
+const STICK_SYSTEMS := ["ps1", "ps2", "dc", "gc"]
 const DPAD_BUTTON := {"up": JOY_BUTTON_DPAD_UP, "down": JOY_BUTTON_DPAD_DOWN,
 	"left": JOY_BUTTON_DPAD_LEFT, "right": JOY_BUTTON_DPAD_RIGHT}
 ## Per-system controller defaults that differ from the project's (action -> axis):
 ## the Dreamcast's L / R are triggers, so they sit on the controller's triggers.
 const PAD_AXIS_DEFAULTS := {"dc": {"c1_l1": JOY_AXIS_TRIGGER_LEFT, "c1_r1": JOY_AXIS_TRIGGER_RIGHT,
+	"c2_l1": JOY_AXIS_TRIGGER_LEFT, "c2_r1": JOY_AXIS_TRIGGER_RIGHT},
+	"gc": {"c1_l1": JOY_AXIS_TRIGGER_LEFT, "c1_r1": JOY_AXIS_TRIGGER_RIGHT,
 	"c2_l1": JOY_AXIS_TRIGGER_LEFT, "c2_r1": JOY_AXIS_TRIGGER_RIGHT}}
 
 const ALL_ACTIONS := [
@@ -50,6 +52,7 @@ const SYSTEM_BY_EXT := {
 	"gdi": "dc", "chd": "dc", "cdi": "dc",   # Dreamcast discs
 	"psx": "ps1", "psexe": "ps1",            # PlayStation executables
 	"j64": "jaguar", "jag": "jaguar",
+	"gcm": "gc", "rvz": "gc", "wia": "gc", "gcz": "gc", "ciso": "gc", "dol": "gc",   # GameCube
 }
 ## Extensions several systems use: the ROM detector looks inside these files.
 const AMBIGUOUS_EXT := ["bin", "rom"]
@@ -121,6 +124,7 @@ const OPTION_DEFAULTS := {
 	"ps2_debug": false,      # PlayStation 2: debug log (chip state every 5 s, unmodelled registers, trace before a crash)
 	"ps1_card": "Card 1",    # PlayStation: the memory card in slot 1 (user://GD_EMU/PS1/MemoryCards/<name>.mcd)
 	"ps2_card": "Card 1",    # PlayStation 2: the memory card in slot 1 (user://GD_EMU/PS2/MemoryCards/<name>.ps2)
+	"gc_debug": false,       # Gamecube: debug log (chip state every 5 s, trace before a crash)
 }
 ## Game Boy boot ROMs: "bios" (above) is the Game Boy Color one, this is the original's.
 const GB_DMG_BIOS_DEFAULT := "user://BIOS/dmg_boot.bin"
@@ -137,8 +141,9 @@ const BIOS_DEFAULTS := {
 	"ps2": "user://BIOS/ps2_bios.bin",         # else the first scph* or *ps2* 4 MB file (OpenPS2BIOS too)
 	"3do": "user://BIOS/panafz10.bin",
 	"jaguar": "user://BIOS/jagboot.rom",
+	"gc": "user://BIOS/IPL.bin",               # optional (fonts); else the first ipl* / *gc* 2 MB file
 }
-const BIOS_OPTIONAL := ["gb", "gba"]    # these can boot without it
+const BIOS_OPTIONAL := ["gb", "gba", "gc"]    # these can boot without it
 var _options := {}               # system id -> {option: value} (only changed ones)
 
 var _defaults := {}   # action -> {"key": binding or null, "pad": binding or null}
@@ -217,6 +222,11 @@ func _init() -> void:
 			["c1_select", "Select"], ["c1_start", "Start"]] + dpad2 + [
 			["c2_a", "P2 A"], ["c2_b", "P2 B"], ["c2_x", "P2 X"], ["c2_y", "P2 Y"], ["c2_l1", "P2 L"], ["c2_r1", "P2 R"],
 			["c2_select", "P2 Select"], ["c2_start", "P2 Start"]]},
+		"gc": {"name": "GameCube (left stick = control stick, right stick = C stick)", "actions": dpad + [
+			["c1_a", "A"], ["c1_b", "B"], ["c1_x", "X"], ["c1_y", "Y"], ["c1_z", "Z"],
+			["c1_l1", "L trigger [L]"], ["c1_r1", "R trigger [R]"], ["c1_start", "Start"]] + dpad2 + [
+			["c2_a", "P2 A"], ["c2_b", "P2 B"], ["c2_x", "P2 X"], ["c2_y", "P2 Y"], ["c2_z", "P2 Z"],
+			["c2_l1", "P2 L trigger [L]"], ["c2_r1", "P2 R trigger [R]"], ["c2_start", "P2 Start"]]},
 		"n64": {"name": "Nintendo 64", "actions": dpad + [
 			["c1_a", "A"], ["c1_b", "B"], ["c1_x", "X"], ["c1_y", "Y"], ["c1_l1", "L"], ["c1_r1", "R"],
 			["c1_select", "Select"], ["c1_start", "Start"]] + dpad2 + [

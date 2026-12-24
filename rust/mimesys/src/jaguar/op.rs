@@ -81,6 +81,21 @@ fn cry16_rmw(dst: u16, delta: u16) -> u16 {
     (c << 12) | (g << 8) | y
 }
 
+#[inline]
+fn calc_line_width(bus: &JaguarBus, vmode: u16) -> usize {
+    let pwidth = (((vmode >> 9) & 7) + 1) as usize;
+    let active_clocks = if bus.hp > 0
+        && (bus.hdb1 & 0x400) == 0
+        && (bus.hde & 0x400) != 0
+        && bus.hdb1 <= bus.hp
+    {
+        ((bus.hp as usize) + 1 - (bus.hdb1 as usize)) + ((bus.hde & 0x3FF) as usize)
+    } else {
+        1280
+    };
+    (active_clocks / pwidth).clamp(160, MAX_LINE_WIDTH)
+}
+
 pub struct ObjectProcessor {
     pub width: usize,
     pub height: usize,
@@ -157,12 +172,12 @@ impl ObjectProcessor {
         let mut mode = (vmode >> 1) & 3; // 0=CRY16, 1=RGB24, 2=DIRECT16, 3=RGB16
         let bgen = (vmode & 0x0080) != 0;
         let mut varmod = (vmode & 0x0100) != 0;
-        let mut pwidth = (((vmode >> 9) & 7) + 1) as usize;
-        let mut line_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
-
+//        let mut pwidth = (((vmode >> 9) & 7) + 1) as usize;
+//        let mut line_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
+        let mut line_w = calc_line_width(bus, vmode);
         // At top of frame, establish baseline framebuffer width (>= 320) and height
         if y == 0 {
-            let target_w = line_w.max(320);
+            let target_w = if line_w < 240 { (line_w * 2).max(320) } else { line_w };
             if self.width != target_w || self.height != active_h {
                 self.width = target_w;
                 self.height = active_h;
@@ -237,8 +252,9 @@ impl ObjectProcessor {
                         viden = (vmode & 1) != 0;
                         mode = (vmode >> 1) & 3;
                         varmod = (vmode & 0x0100) != 0;
-                        pwidth = (((vmode >> 9) & 7) + 1) as usize;
-                        line_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
+//                        pwidth = (((vmode >> 9) & 7) + 1) as usize;
+                        line_w = calc_line_width(bus, vmode);
+                        //line_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
 
                         addr = (addr + 8) & 0x00FF_FFF8;
                     }
@@ -248,7 +264,7 @@ impl ObjectProcessor {
                         let cc = ((p0 >> 14) & 7) as u8;
                         let link = (((p0 >> 24) & 0x7_FFFF) as u32) << 3;
                         let taken = match cc {
-                            0 => ypos == 0x7FF || ypos == vc,
+                            0 => ypos == 0x7FF || (ypos >> 1) == (vc >> 1),
                             1 => ypos > vc,
                             2 => ypos < vc,
                             3 => bus.opflag,
@@ -287,8 +303,9 @@ impl ObjectProcessor {
         viden = (vmode & 1) != 0;
         mode = (vmode >> 1) & 3;
         varmod = (vmode & 0x0100) != 0;
-        pwidth = (((vmode >> 9) & 7) + 1) as usize;
-        line_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
+//        pwidth = (((vmode >> 9) & 7) + 1) as usize;
+//        line_w = (1280 / pwidth).clamp(160, MAX_LINE_WIDTH);
+        line_w = calc_line_width(bus, vmode);
 
         // If a scanline is wider than current framebuffer width (e.g. 640px), re-stride prior rows
         if line_w > self.width {

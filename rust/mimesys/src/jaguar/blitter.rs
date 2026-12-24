@@ -265,16 +265,18 @@ impl Blitter {
         if inner_init == 0 || outer_init == 0 {
             return;
         }
-        if self.trace && self.trace_count < 48 && (inner_init as u32 * outer_init as u32) >= 32 {
+   let dst_base = if (self.b_cmd & (1 << 11)) != 0 { self.a2_base } else { self.a1_base };
+if self.trace && self.trace_count < 40 && (0x08B000..=0x0D0000).contains(&dst_base) {
     self.trace_count += 1;
     println!(
-        "BLIT #{:02} cmd={:08X} cnt={:08X} patd={:016X}\n  A1 base={:06X} flg={:08X} px={:08X} fpx={:08X} step={:08X} fstep={:08X} inc={:08X} finc={:08X} clip={:08X}\n  A2 base={:06X} flg={:08X} px={:08X} step={:08X} mask={:08X}",
-        self.trace_count, self.b_cmd, self.b_count, self.b_patd,
+        "BLIT #{:02} cmd={:08X} cnt={:08X} patd={:016X} srcd={:016X}\n  A1 base={:06X} flg={:08X} px={:08X} fpx={:08X} step={:08X} fstep={:08X} inc={:08X} finc={:08X} clip={:08X}\n  A2 base={:06X} flg={:08X} px={:08X} step={:08X} mask={:08X}",
+        self.trace_count, self.b_cmd, self.b_count, self.b_patd, self.b_srcd,
         self.a1_base, self.a1_flags, self.a1_pixel, self.a1_fpixel,
         self.a1_step, self.a1_fstep, self.a1_inc, self.a1_finc, self.a1_clip,
         self.a2_base, self.a2_flags, self.a2_pixel, self.a2_step, self.a2_mask,
     );
 }
+
 
 
         let cmd = self.b_cmd;

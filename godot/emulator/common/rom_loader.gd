@@ -7,7 +7,7 @@ const HISCORE_DAT_PATH := "user://hiscore.dat"
 const SKIP_EXT := ["txt", "nfo", "htm", "html", "jpg", "png", "pdf"]
 ## Disc images (Sega CD): read from disk by the core, not loaded here. Zipped discs aren't
 ## supported: unzip them first.
-const DISC_EXT := ["cue", "iso", "gdi", "chd", "cdi"]
+const DISC_EXT := ["cue", "iso", "gdi", "chd", "cdi", "gcm", "rvz", "wia", "gcz", "ciso"]
 
 # Loading a game is three steps (main.gd's execute_load does them in order):
 #   1. read_rom(path, inner)       the bytes (from a file, or a zip), or "this is an arcade set"
@@ -135,6 +135,9 @@ static func create_system(system_id: String, data: PackedByteArray, name: String
 			if bios.is_empty() and data.size() != 0x80000:
 				OS.alert("Saturn needs its BIOS: put a 512 KB Saturn BIOS (e.g. sega_101.bin or mpr-17933.bin) in the BIOS folder.")
 				return null
+		"gc":
+			# optional: the IPL only adds its fonts (the boot is done without it)
+			bios = gc_ipl()
 		"nds":
 			bios = nds_bios_blob()
 		"a5200":
@@ -339,6 +342,27 @@ static func ps2_bios() -> PackedByteArray:
 		var data := load_bios(BIOS_DIR.path_join(file))
 		if data.size() == 0x400000:
 			print("PlayStation 2 BIOS: %s" % file)
+			return data
+	return PackedByteArray()
+
+## The GameCube IPL (optional): System Options' choice, else the first 2 MB file in the
+## BIOS folder named like one (ipl*, *gc*, *gamecube*).
+static func gc_ipl() -> PackedByteArray:
+	var chosen := AppSettings.bios_path("gc", "")
+	if chosen != "" and FileAccess.file_exists(chosen):
+		return load_bios(chosen)
+	var dir := DirAccess.open(BIOS_DIR)
+	if dir == null:
+		return PackedByteArray()
+	var files := dir.get_files()
+	files.sort()
+	for file in files:
+		var low := file.to_lower()
+		if not (low.begins_with("ipl") or "gc" in low or "gamecube" in low):
+			continue
+		var data := load_bios(BIOS_DIR.path_join(file))
+		if data.size() == 0x200000:
+			print("GameCube IPL: %s" % file)
 			return data
 	return PackedByteArray()
 
