@@ -1,9 +1,11 @@
 //! Expansion interface (0C00_6800): three channels of serial devices. Channel 0 device 1
 //! is the IPL chip: the boot ROM (its fonts, if an IPL dump was given), the real-time
 //! clock, 64 bytes of SRAM (settings) and the UART that OSReport writes to (the game's
-//! messages go to the debug log). Memory card slots (channel 0 / 1 device 0) are empty
-//! (stage 5). After Dolphin's EXI_Channel.cpp, EXI_DeviceIPL.cpp, Sram.cpp
+//! messages go to the debug log). Memory cards are channel 0 / 1 device 0 (slots A and B,
+//! memcard.rs). After Dolphin's EXI_Channel.cpp, EXI_DeviceIPL.cpp, Sram.cpp
 //! (GPL-2.0-or-later).
+
+use super::memcard::{self, MemoryCard};
 
 const CSR: u32 = 0x00;
 const MAR: u32 = 0x04;
@@ -136,11 +138,95 @@ pub struct Exi {
     pub ipl: Ipl,
     /// RAM written by DMA since the hardware last looked: (address, length)
     pub dma_log: Vec<(u32, u32)>,
+    /// the memory cards in slots A and B
+    pub cards: [Option<MemoryCard>; 2],
+    /// a card going in after a swap: (when, the card; None: the slot stays empty)
+    pub card_due: [Option<(u64, Option<MemoryCard>)>; 2],
+    /// when a card's DMA finishes (its transfer complete interrupt)
+    pub tc_due: [Option<u64>; 2],
+    /// the time now (the hardware sets it before each access)
+    pub now: u64,
 }
+
+/// how long a swapped card is out of its slot: a second, as in Dolphin
+pub const SWAP_TIME: u64 = super::hw::CPU_CLOCK;
 
 impl Exi {
     pub fn new(rom: Option<Vec<u8>>) -> Self {
-        Exi { ch: Default::default(), ipl: Ipl::new(rom), dma_log: Vec::new() }
+        let mut ch: [Channel; 3] = Default::default();
+        // the card slots start with "a device changed" (Dolphin)
+        ch[0].csr = EXTINT;
+        ch[1].csr = EXTINT;
+        Exi { ch, ipl: Ipl::new(rom), dma_log: Vec::new(), cards: [None, None], card_due: [None, None], tc_due: [None, None], now: 0 }
+    }
+
+    /// Put a card in a slot (None: take it out). `swap`: the slot is empty for a second
+    /// first, so the game sees the change. The console's SRAM takes the card's flash ID.
+    pub fn insert_card(&mut self, slot: usize, card: Option<MemoryCard>, swap: bool) {
+        if swap {
+            self.cards[slot] = None;
+            self.tc_due[slot] = None;
+            self.ch[slot].csr |= EXTINT;
+            self.card_due[slot] = Some((self.now + SWAP_TIME, card));
+        } else {
+            let changed = self.cards[slot].is_some() != card.is_some();
+            self.place(slot, card);
+            if changed { self.ch[slot].csr |= EXTINT; }
+        }
+    }
+
+    fn place(&mut self, slot: usize, card: Option<MemoryCard>) {
+        if let Some(c) = &card {
+            let (id, sum) = memcard::flash_id_of(&c.data);
+            self.ipl.sram[0x18 + 12 * slot..0x24 + 12 * slot].copy_from_slice(&id);
+            self.ipl.sram[0x3E + slot] = sum;
+        }
+        self.cards[slot] = card;
+        self.card_due[slot] = None;
+        self.tc_due[slot] = None;
+    }
+
+    /// The cards' timed work: erases and programs finishing, DMA finishing, a swapped card going in
+    pub fn update(&mut self, now: u64) {
+        self.now = now;
+        for slot in 0..2 {
+            if self.card_due[slot].as_ref().is_some_and(|d| d.0 <= now) {
+                let (_, card) = self.card_due[slot].take().unwrap();
+                self.place(slot, card);
+                self.ch[slot].csr |= EXTINT;
+            }
+            if let Some(c) = &mut self.cards[slot] {
+                if c.cmd_done_at.is_some_and(|t| t <= now) { c.cmd_done(); }
+            }
+            if self.tc_due[slot].is_some_and(|t| t <= now) {
+                self.tc_due[slot] = None;
+                self.ch[slot].csr |= TCINT;
+            }
+        }
+        self.card_irqs();
+    }
+
+    /// The earliest time a card has work due
+    pub fn next_due(&self) -> u64 {
+        let mut t = u64::MAX;
+        for slot in 0..2 {
+            if let Some((d, _)) = &self.card_due[slot] { t = t.min(*d); }
+            if let Some(d) = self.tc_due[slot] { t = t.min(d); }
+            if let Some(d) = self.cards[slot].as_ref().and_then(|c| c.cmd_done_at) { t = t.min(d); }
+        }
+        t
+    }
+
+    /// A card with its interrupt up sets its channel's EXIINT (whatever is selected)
+    fn card_irqs(&mut self) {
+        for slot in 0..2 {
+            if self.cards[slot].as_ref().is_some_and(|c| c.is_interrupt_set()) { self.ch[slot].csr |= EXIINT; }
+        }
+    }
+
+    /// The card the chip select picks on channel `n`, if one is in
+    fn card_selected(&mut self, n: usize) -> Option<&mut MemoryCard> {
+        if n < 2 && self.selected(n) == Some(0) { self.cards[n].as_mut() } else { None }
     }
 
     pub fn irq(&self) -> bool {
@@ -164,8 +250,8 @@ impl Exi {
         if n >= 3 { return 0; }
         let c = &self.ch[n];
         match o % 0x14 {
-            // EXT (bit 12): a memory card in the slot (none yet)
-            CSR => c.csr & !(1 << 12),
+            // EXT (bit 12): a memory card in the slot
+            CSR => (c.csr & !(1 << 12)) | ((n < 2 && self.cards[n].is_some()) as u32) << 12,
             MAR => c.mar,
             LEN => c.len,
             CR => c.cr,
@@ -192,6 +278,12 @@ impl Exi {
                 c.csr = (c.csr & !(7 << 7)) | cs << 7;
                 // selecting the IPL starts a new command
                 if n == 0 && cs & 2 != 0 && old_cs & 2 == 0 { self.ipl.select(); }
+                // a card: selecting starts a command, deselecting ends it
+                if n < 2 && (cs ^ old_cs) & 1 != 0 {
+                    let now = self.now;
+                    if let Some(c) = self.cards[n].as_mut() { c.set_cs(cs & 1 != 0, now); }
+                }
+                self.card_irqs();
             }
             MAR => self.ch[n].mar = v & 0x03FF_FFE0,
             LEN => self.ch[n].len = v & 0x03FF_FFE0,
@@ -209,6 +301,11 @@ impl Exi {
         let dma = cr & 2 != 0;
         let rw = cr >> 2 & 3;
         let ipl = self.is_ipl(n);
+        if self.card_selected(n).is_some() {
+            self.card_transfer(n, dma, rw, ram);
+            self.ch[n].cr &= !1;
+            return;
+        }
         if !dma {
             let len = ((cr >> 4) & 3) + 1;
             if ipl {
@@ -243,5 +340,49 @@ impl Exi {
         }
         self.ch[n].cr &= !1;
         self.ch[n].csr |= TCINT;
+    }
+
+    /// A transfer with a card: immediate ones byte by byte (and no transfer complete
+    /// interrupt, as in Dolphin); DMA all at once, its interrupt when the card's rate says
+    fn card_transfer(&mut self, n: usize, dma: bool, rw: u32, ram: &mut [u8]) {
+        let now = self.now;
+        let (mar, len) = (self.ch[n].mar as usize & 0x01FF_FFFF, self.ch[n].len as usize);
+        let data = self.ch[n].data;
+        let len_imm = ((self.ch[n].cr >> 4) & 3) + 1;
+        let c = self.cards[n].as_mut().unwrap();
+        if !dma {
+            match rw {
+                0 => {
+                    let mut out = 0u32;
+                    for k in 0..len_imm {
+                        let mut b = 0u8;
+                        c.transfer(&mut b);
+                        out |= (b as u32) << (24 - 8 * k);
+                    }
+                    self.ch[n].data = out;
+                }
+                1 => for k in 0..len_imm {
+                    let mut b = (data >> (24 - 8 * k)) as u8;
+                    c.transfer(&mut b);
+                },
+                // (read and write: Dolphin's cards do nothing)
+                _ => {}
+            }
+            return;
+        }
+        let end = (mar + len).min(ram.len());
+        let mar = mar.min(end);
+        match rw {
+            0 => {
+                c.dma_read(&mut ram[mar..end]);
+                self.dma_log.push((mar as u32, (end - mar) as u32));
+                self.tc_due[n] = Some(now + len as u64 * memcard::READ_CYCLES_PER_BYTE);
+            }
+            1 => {
+                c.dma_write(&ram[mar..end]);
+                self.tc_due[n] = Some(now + len as u64 * memcard::WRITE_CYCLES_PER_BYTE);
+            }
+            _ => {}
+        }
     }
 }

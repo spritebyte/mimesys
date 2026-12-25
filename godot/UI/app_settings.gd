@@ -124,6 +124,8 @@ const OPTION_DEFAULTS := {
 	"ps2_debug": false,      # PlayStation 2: debug log (chip state every 5 s, unmodelled registers, trace before a crash)
 	"ps1_card": "Card 1",    # PlayStation: the memory card in slot 1 (user://GD_EMU/PS1/MemoryCards/<name>.mcd)
 	"ps2_card": "Card 1",    # PlayStation 2: the memory card in slot 1 (user://GD_EMU/PS2/MemoryCards/<name>.ps2)
+	"gc_card_a": "Card A",   # GameCube: the memory card in slot A (user://GD_EMU/GC/MemoryCards/<name>.raw)
+	"gc_card_b": "",         # GameCube: the memory card in slot B ("": the slot is empty)
 	"gc_dump_frame": false,  # GameCube: save the next frame to gc_frame_N.bin (bug reports)
 	"gc_debug": false,       # Gamecube: debug log (chip state every 5 s, trace before a crash)
 }

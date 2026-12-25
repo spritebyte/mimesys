@@ -580,6 +580,40 @@ impl EmuSystem {
         match &mut self.system { Some(s) => s.memory_card_dirty(), None => false }
     }
 
+    /// How many card slots the running system has (GameCube: 2, slots A and B; 0: none).
+    #[func]
+    fn memory_card_slots(&self) -> i64 {
+        self.system.as_ref().map_or(0, |s| s.memory_card_slots() as i64)
+    }
+
+    /// Slot `slot`'s card as card-file bytes (empty: no card there).
+    #[func]
+    fn get_memory_card_in(&self, slot: i64) -> PackedByteArray {
+        match self.system.as_ref().and_then(|s| s.memory_card_in(slot as usize)) {
+            Some(d) => PackedByteArray::from(&d[..]),
+            None => PackedByteArray::new(),
+        }
+    }
+
+    /// Put a card file in slot `slot` (empty bytes: a new formatted card); `swap` pulls the
+    /// old one out for a moment first.
+    #[func]
+    fn insert_memory_card_in(&mut self, slot: i64, data: PackedByteArray, swap: bool) -> bool {
+        match &mut self.system { Some(s) => s.insert_memory_card_in(slot as usize, data.as_slice(), swap), None => false }
+    }
+
+    /// Take slot `slot`'s card out (false: that slot always has one).
+    #[func]
+    fn remove_memory_card_in(&mut self, slot: i64) -> bool {
+        match &mut self.system { Some(s) => s.remove_memory_card_in(slot as usize), None => false }
+    }
+
+    /// The game wrote to slot `slot`'s card since the last call.
+    #[func]
+    fn memory_card_dirty_in(&mut self, slot: i64) -> bool {
+        match &mut self.system { Some(s) => s.memory_card_dirty_in(slot as usize), None => false }
+    }
+
     /// A Dreamcast card file: [free blocks, save names...] (empty: not a card image).
     #[func]
     fn memory_card_info(data: PackedByteArray) -> PackedStringArray {
@@ -596,7 +630,9 @@ impl EmuSystem {
             for t in crate::ps2::memcard::summary(data.as_slice()).unwrap_or_default() { out.push(&GString::from(t.as_str())); }
             return out;
         }
-        let summary = if system.to_string() == "ps1" {
+        let summary = if system.to_string() == "gc" {
+            crate::gamecube::memcard::summary(data.as_slice())
+        } else if system.to_string() == "ps1" {
             crate::ps1::memcard::summary(data.as_slice())
         } else {
             crate::dreamcast::vmu::Vmu::summary(data.as_slice())

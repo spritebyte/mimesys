@@ -15,6 +15,7 @@ pub mod exi;
 pub mod gpu;
 pub mod hw;
 pub mod idle;
+pub mod memcard;
 pub mod si;
 pub mod vi;
 
@@ -33,7 +34,7 @@ pub const OUT_H: usize = 576;
 /// The IPL ROM's size (the optional BIOS: fonts, and later the real boot)
 pub const IPL_SIZE: usize = 2 << 20;
 /// which delivery this is (printed at load, so a log says which build made it)
-pub const CORE_REV: &str = "gamecube_029";
+pub const CORE_REV: &str = "gamecube_030";
 /// the most the CPU runs before the devices catch up
 /// Frames without a new picture (after the first) before the state is saved: 10 s
 const STUCK_FRAMES: u64 = 600;
@@ -480,6 +481,23 @@ fn gc_pad(p: &pad::Pad, sticks: Option<[u8; 4]>) -> PadState {
     PadState { buttons: b, stick, cstick, triggers: (if p.l { 0xFF } else { 0 }, if p.r { 0xFF } else { 0 }) }
 }
 
+impl GcSystem {
+    /// A card from a card file: empty, or never formatted (all 00 or FF), gets a fresh 2 MB
+    /// card (or one of the file's size) formatted as Dolphin does with this console's SRAM
+    fn new_card(&self, data: &[u8]) -> Option<memcard::MemoryCard> {
+        let blank = data.is_empty() || (memcard::mbits_of(data.len()).is_some()
+            && (data[..5 * memcard::BLOCK].iter().all(|&b| b == 0) || data[..5 * memcard::BLOCK].iter().all(|&b| b == 0xFF)));
+        if !blank { return memcard::MemoryCard::new(data.to_vec()); }
+        let mbits = memcard::mbits_of(data.len()).unwrap_or(memcard::DEFAULT_MBITS);
+        let sram = &self.hw.exi.ipl.sram;
+        let id: [u8; 12] = sram[0x18..0x24].try_into().unwrap();
+        let bias: [u8; 4] = sram[0x10..0x14].try_into().unwrap();
+        let mut c = memcard::MemoryCard::new(memcard::format(mbits, &id, bias, sram[0x16] as u32, self.hw.exi.ipl.rtc() as u64))?;
+        c.dirty = true;
+        Some(c)
+    }
+}
+
 impl System for GcSystem {
     fn run_frame(&mut self, input: u32) {
         self.set_input(input);
@@ -571,6 +589,49 @@ impl System for GcSystem {
 
     fn reset(&mut self) {
         crate::dlog!("GC: reset isn't supported yet (reload the game)");
+    }
+
+    fn memory_card(&self) -> Option<Vec<u8>> { self.memory_card_in(0) }
+    fn insert_memory_card(&mut self, data: &[u8], swap: bool) -> bool { self.insert_memory_card_in(0, data, swap) }
+    fn memory_card_dirty(&mut self) -> bool { self.memory_card_dirty_in(0) }
+    fn memory_card_slots(&self) -> usize { 2 }
+
+    fn memory_card_in(&self, slot: usize) -> Option<Vec<u8>> {
+        // (a card going back in after a swap counts as the slot's card)
+        let exi = &self.hw.exi;
+        match exi.card_due.get(slot)? {
+            Some((_, c)) => c.as_ref().map(|c| c.data.clone()),
+            None => exi.cards[slot].as_ref().map(|c| c.data.clone()),
+        }
+    }
+
+    fn insert_memory_card_in(&mut self, slot: usize, data: &[u8], swap: bool) -> bool {
+        if slot >= 2 { return false; }
+        let card = match self.new_card(data) { Some(c) => c, None => return false };
+        let (free, saves) = memcard::summary(&card.data).unwrap_or_default();
+        crate::dlog!("GC: memory card {} {}: {} Mbit, {free} blocks free, saves: {saves:?}", ["A", "B"][slot], if swap { "swapped" } else { "put in" }, card.mbits());
+        self.hw.exi.now = self.hw.now;
+        self.hw.exi.insert_card(slot, Some(card), swap);
+        self.hw.sync_irqs();
+        self.hw.next_event = self.hw.next_event.min(self.hw.exi.next_due());
+        true
+    }
+
+    fn remove_memory_card_in(&mut self, slot: usize) -> bool {
+        if slot >= 2 { return false; }
+        crate::dlog!("GC: memory card {} taken out", ["A", "B"][slot]);
+        self.hw.exi.now = self.hw.now;
+        self.hw.exi.insert_card(slot, None, false);
+        self.hw.sync_irqs();
+        self.hw.next_event = self.hw.next_event.min(self.hw.exi.next_due());
+        true
+    }
+
+    fn memory_card_dirty_in(&mut self, slot: usize) -> bool {
+        let exi = &mut self.hw.exi;
+        let pending = exi.card_due.get_mut(slot).and_then(|d| d.as_mut()).and_then(|d| d.1.as_mut());
+        let card = match pending { Some(c) => Some(c), None => exi.cards.get_mut(slot).and_then(|c| c.as_mut()) };
+        card.is_some_and(|c| std::mem::take(&mut c.dirty))
     }
 
     fn has_battery(&self) -> bool { false }

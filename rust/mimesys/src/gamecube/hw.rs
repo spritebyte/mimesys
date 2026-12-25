@@ -235,6 +235,7 @@ impl Hw {
             let s = self.di.dtk_samples(owed as usize);
             self.ai.push_stream(&s);
         }
+        self.exi.update(now);
         { let Hw { dsp, ram, .. } = self; dsp.tick(now, ram); }
         while self.dsp.audio_due.is_some_and(|t| t <= now) {
             let Hw { dsp, ram, ai, .. } = self;
@@ -243,7 +244,7 @@ impl Hw {
         self.take_dma_writes();
         self.sync_irqs();
         self.next_event = [self.vi.next_halfline, self.di.due.unwrap_or(u64::MAX), self.ai.next_due(), self.dsp.audio_due.unwrap_or(u64::MAX), self.dsp.aram_due(), self.dsp.next_slice,
-            self.gpu.pe_due().unwrap_or(u64::MAX)]
+            self.gpu.pe_due().unwrap_or(u64::MAX), self.exi.next_due()]
             .into_iter().min().unwrap();
     }
 
@@ -310,7 +311,7 @@ impl Hw {
             },
             0x6000..=0x63FF => self.di.read32(o & 0x3FF),
             0x6400..=0x67FF => self.si.read32(o & 0x3FF),
-            0x6800..=0x6BFF => self.exi.read32(o & 0x3FF),
+            0x6800..=0x6BFF => { self.exi.now = self.now; self.exi.read32(o & 0x3FF) }
             0x6C00..=0x6FFF => self.ai.read32(o & 0x3FF, self.now),
             0x0000..=0x2FFF | 0x4000..=0x5FFF => (self.mmio_read16(a) as u32) << 16 | self.mmio_read16(a + 2) as u32,
             _ => self.unmapped_read(a),
@@ -337,7 +338,7 @@ impl Hw {
             },
             0x6000..=0x63FF => { let Hw { di, now, .. } = self; di.write32(o & 0x3FF, v, *now); }
             0x6400..=0x67FF => self.si.write32(o & 0x3FF, v),
-            0x6800..=0x6BFF => { let Hw { exi, ram, .. } = self; exi.write32(o & 0x3FF, v, ram); }
+            0x6800..=0x6BFF => { let Hw { exi, ram, now, .. } = self; exi.now = *now; exi.write32(o & 0x3FF, v, ram); }
             0x6C00..=0x6FFF => self.ai.write32(o & 0x3FF, v, self.now),
             0x0000..=0x2FFF | 0x4000..=0x5FFF => {
                 self.mmio_write16(a, (v >> 16) as u16);
@@ -364,7 +365,7 @@ impl Hw {
         self.sync_irqs();
         // (a register write can bring a device's due time forward)
         let d = self.di.due.unwrap_or(u64::MAX).min(self.dsp.audio_due.unwrap_or(u64::MAX)).min(self.ai.next_due()).min(self.dsp.aram_due())
-            .min(self.gpu.pe_due().unwrap_or(u64::MAX));
+            .min(self.gpu.pe_due().unwrap_or(u64::MAX)).min(self.exi.next_due());
         if d < self.next_event { self.next_event = d; }
     }
 

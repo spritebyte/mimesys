@@ -179,7 +179,7 @@ func init_menus():
 	emu_menu.add_separator()
 	emu_menu.add_item("Cheats...   (Ctrl+H)", EmuMenuID.CHEATS)
 	emu_menu.add_item("Switch Disk Side (Famicom Disk System)   (F4)", EmuMenuID.DISK_SIDE)
-	emu_menu.add_item("Memory Cards (Dreamcast, PlayStation, PS2)...", EmuMenuID.MEMORY_CARDS)
+	emu_menu.add_item("Memory Cards (Dreamcast, PlayStation, PS2, GameCube)...", EmuMenuID.MEMORY_CARDS)
 
 	emu_menu.id_pressed.connect(_on_emu_menu)
 

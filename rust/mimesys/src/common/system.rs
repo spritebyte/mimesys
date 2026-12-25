@@ -58,6 +58,18 @@ pub trait System: Send {
     fn insert_memory_card(&mut self, _data: &[u8], _swap: bool) -> bool { false }
     /// The game wrote to the card since the last call.
     fn memory_card_dirty(&mut self) -> bool { false }
+    /// How many card slots the frontend can fill (GameCube: 2, slots A and B).
+    fn memory_card_slots(&self) -> usize { 1 }
+    /// Slot `slot`'s card (None: no card there, or no such slot).
+    fn memory_card_in(&self, slot: usize) -> Option<Vec<u8>> { if slot == 0 { self.memory_card() } else { None } }
+    /// Put a card in slot `slot`, as insert_memory_card does for the first.
+    fn insert_memory_card_in(&mut self, slot: usize, data: &[u8], swap: bool) -> bool {
+        if slot == 0 { self.insert_memory_card(data, swap) } else { false }
+    }
+    /// Take slot `slot`'s card out, leaving it empty. False: the slot can't be empty.
+    fn remove_memory_card_in(&mut self, _slot: usize) -> bool { false }
+    /// The game wrote to slot `slot`'s card since the last call.
+    fn memory_card_dirty_in(&mut self, slot: usize) -> bool { if slot == 0 { self.memory_card_dirty() } else { false } }
     /// How long one frame lasts, in microseconds; 0 = the frontend's default (about 60 Hz).
     fn frame_time_usec(&self) -> i64 { 0 }
     /// Pointer for light guns: position in framebuffer pixels (-1 = off screen) and mouse

@@ -2883,3 +2883,273 @@ fn dvd_streamed_audio_plays_through_the_ai() {
     hw.update(hw.now + CPU_CLOCK / 100);
     assert!(hw.di.dtk.position <= p + 32);
 }
+
+// ---- memory cards ----
+
+use super::memcard::{self, MemoryCard};
+
+fn card_cs(hw: &mut Hw, ch: u32, on: bool) {
+    // (with the EXI interrupt unmasked)
+    mmio_w32(hw, 0x6800 + ch * 0x14, if on { 1 << 7 | 1 } else { 1 });
+}
+
+/// An immediate transfer of `len` bytes: write `data`, or read
+fn card_imm(hw: &mut Hw, ch: u32, data: u32, len: u32, write: bool) -> u32 {
+    mmio_w32(hw, 0x6800 + ch * 0x14 + 0x10, data);
+    mmio_w32(hw, 0x6800 + ch * 0x14 + 0x0C, 1 | (write as u32) << 2 | (len - 1) << 4);
+    mmio_r32(hw, 0x6800 + ch * 0x14 + 0x10)
+}
+
+/// A card address as the commands send it: AD1 AD2 AD3 BA
+fn card_addr(a: u32) -> [u8; 4] { [(a >> 17) as u8, (a >> 9) as u8, (a >> 7 & 3) as u8, (a & 0x7F) as u8] }
+
+fn card_dma(hw: &mut Hw, ch: u32, ram: u32, len: u32, write: bool) {
+    mmio_w32(hw, 0x6800 + ch * 0x14 + 0x04, ram);
+    mmio_w32(hw, 0x6800 + ch * 0x14 + 0x08, len);
+    mmio_w32(hw, 0x6800 + ch * 0x14 + 0x0C, 1 | 2 | (write as u32) << 2);
+}
+
+fn card_status(hw: &mut Hw, ch: u32) -> u8 {
+    card_cs(hw, ch, true);
+    card_imm(hw, ch, 0x8300_0000, 1, true);
+    let s = card_imm(hw, ch, 0, 1, false) >> 24;
+    card_cs(hw, ch, false);
+    s as u8
+}
+
+fn patterned_card() -> Vec<u8> {
+    let mut d = memcard::format(16, b"DOLPHINSLOTA", [0; 4], 0, 1234);
+    for (i, b) in d[0x6000..0x8000].iter_mut().enumerate() { *b = (i as u32).wrapping_mul(2654435761).rotate_right(7) as u8; }
+    d
+}
+
+#[test]
+fn a_memory_card_gives_its_size_and_reads_by_immediate_and_dma() {
+    let mut hw = Hw::new(None, None);
+    let data = patterned_card();
+    hw.exi.insert_card(0, MemoryCard::new(data.clone()), false);
+    assert_ne!(mmio_r32(&mut hw, 0x6800) & 1 << 12, 0, "slot A: a card");
+    assert_eq!(mmio_r32(&mut hw, 0x6800 + 0x14) & 1 << 12, 0, "slot B: empty");
+    // the Nintendo ID: a dummy byte, then the size in megabits
+    card_cs(&mut hw, 0, true);
+    card_imm(&mut hw, 0, 0, 1, true);
+    assert_eq!(card_imm(&mut hw, 0, 0, 1, false) >> 24, 0x80, "the dummy byte");
+    assert_eq!(card_imm(&mut hw, 0, 0, 4, false), 16);
+    card_cs(&mut hw, 0, false);
+    assert_eq!(card_status(&mut hw, 0), 0xC1, "busy, unlocked, ready (Dolphin's power-on status)");
+    // read array from 0x6000 + 0x105: the command, four address bytes, four dummies, then the data
+    let a = 0x6105;
+    let ad = card_addr(a);
+    card_cs(&mut hw, 0, true);
+    card_imm(&mut hw, 0, u32::from_be_bytes([0x52, ad[0], ad[1], ad[2]]), 4, true);
+    card_imm(&mut hw, 0, u32::from_be_bytes([ad[3], 0, 0, 0]), 4, true);
+    card_imm(&mut hw, 0, 0, 1, true);
+    let w = card_imm(&mut hw, 0, 0, 4, false);
+    assert_eq!(w.to_be_bytes(), data[a as usize..a as usize + 4]);
+    card_cs(&mut hw, 0, false);
+    // and by DMA: 512 bytes of the page at 0x6200, done when the card's 512 KB/s says
+    let a = 0x6200;
+    let ad = card_addr(a);
+    card_cs(&mut hw, 0, true);
+    card_imm(&mut hw, 0, u32::from_be_bytes([0x52, ad[0], ad[1], ad[2]]), 4, true);
+    card_imm(&mut hw, 0, u32::from_be_bytes([ad[3], 0, 0, 0]), 4, true);
+    let t = hw.now;
+    card_dma(&mut hw, 0, 0x1000, 0x200, false);
+    assert_eq!(hw.ram[0x1000..0x1200], data[0x6200..0x6400]);
+    assert_eq!(mmio_r32(&mut hw, 0x6800) & 1 << 3, 0, "not done yet");
+    let done = t + 0x200 * memcard::READ_CYCLES_PER_BYTE;
+    assert!(hw.next_event <= done);
+    hw.update(done - 1);
+    assert_eq!(mmio_r32(&mut hw, 0x6800) & 1 << 3, 0);
+    hw.update(done);
+    assert_ne!(mmio_r32(&mut hw, 0x6800) & 1 << 3, 0, "transfer complete");
+    card_cs(&mut hw, 0, false);
+    assert!(!hw.exi.cards[0].as_ref().unwrap().dirty, "reading doesn't change the card");
+}
+
+#[test]
+fn a_memory_card_erases_and_programs_with_its_interrupt_when_done() {
+    let mut hw = Hw::new(None, None);
+    hw.exi.insert_card(1, MemoryCard::new(patterned_card()), false);
+    // with the card's interrupt off, an erase finishing raises nothing
+    let ad = card_addr(0xA000);
+    card_cs(&mut hw, 1, true);
+    card_imm(&mut hw, 1, u32::from_be_bytes([0xF1, ad[0], ad[1], 0]), 3, true);
+    let t = hw.now;
+    card_cs(&mut hw, 1, false);
+    hw.update(t + 1);
+    assert!(hw.next_event <= t + memcard::CMD_TIME, "the card's finish is the next event");
+    hw.update(t + memcard::CMD_TIME);
+    assert_eq!(card_status(&mut hw, 1) & 0x81, 0x01, "ready");
+    assert_eq!(mmio_r32(&mut hw, 0x6814) & 2, 0, "no EXIINT with the interrupt off");
+    // (the card still holds it: clear status, as the SDK does)
+    card_cs(&mut hw, 1, true);
+    card_imm(&mut hw, 1, 0x8900_0000, 1, true);
+    card_cs(&mut hw, 1, false);
+    // slot B: its interrupt on
+    card_cs(&mut hw, 1, true);
+    card_imm(&mut hw, 1, 0x8101_0000, 2, true);
+    card_cs(&mut hw, 1, false);
+    // erase the block at 0x6000
+    let ad = card_addr(0x6000);
+    card_cs(&mut hw, 1, true);
+    card_imm(&mut hw, 1, u32::from_be_bytes([0xF1, ad[0], ad[1], 0]), 3, true);
+    let t = hw.now;
+    card_cs(&mut hw, 1, false);
+    let card = |hw: &Hw| hw.exi.cards[1].as_ref().unwrap().data.clone();
+    assert!(card(&hw)[0x6000..0x8000].iter().all(|&b| b == 0xFF), "erased");
+    assert!(card(&hw)[0x5FFF] != 0xFF || card(&hw)[0x8000] == 0xFF);
+    assert!(std::mem::take(&mut hw.exi.cards[1].as_mut().unwrap().dirty));
+    assert_eq!(card_status(&mut hw, 1) & 0x81, 0x80, "busy");
+    assert_eq!(mmio_r32(&mut hw, 0x6814) & 2, 0, "no interrupt yet");
+    hw.update(t + memcard::CMD_TIME);
+    assert_eq!(card_status(&mut hw, 1) & 0x81, 0x01, "ready");
+    assert_ne!(mmio_r32(&mut hw, 0x6814) & 2, 0, "EXIINT");
+    hw.sync_irqs();
+    assert_ne!(hw.pi.cause & INT_EXI, 0);
+    // acknowledging isn't enough while the card holds it; clear status lets it go
+    mmio_w32(&mut hw, 0x6814, 1 | 2);
+    assert_ne!(mmio_r32(&mut hw, 0x6814) & 2, 0);
+    card_cs(&mut hw, 1, true);
+    card_imm(&mut hw, 1, 0x8900_0000, 1, true);
+    card_cs(&mut hw, 1, false);
+    mmio_w32(&mut hw, 0x6814, 1 | 2);
+    assert_eq!(mmio_r32(&mut hw, 0x6814) & 2, 0);
+    // program 128 bytes at 0x6080 by DMA
+    for k in 0..128 { hw.ram[0x2000 + k] = k as u8 ^ 0x5A; }
+    let ad = card_addr(0x6080);
+    card_cs(&mut hw, 1, true);
+    card_imm(&mut hw, 1, u32::from_be_bytes([0xF2, ad[0], ad[1], ad[2]]), 4, true);
+    card_imm(&mut hw, 1, (ad[3] as u32) << 24, 1, true);
+    let t = hw.now;
+    card_dma(&mut hw, 1, 0x2000, 128, true);
+    assert_eq!(card(&hw)[0x6080..0x6100], hw.ram[0x2000..0x2080]);
+    hw.update(t + 128 * memcard::WRITE_CYCLES_PER_BYTE - 1);
+    assert_eq!(mmio_r32(&mut hw, 0x6814) & 1 << 3, 0, "writing is slower than reading");
+    hw.update(t + 128 * memcard::WRITE_CYCLES_PER_BYTE);
+    assert_ne!(mmio_r32(&mut hw, 0x6814) & 1 << 3, 0);
+    card_cs(&mut hw, 1, false);
+    // and immediate: the bytes after the address go in as the chip select drops
+    let ad = card_addr(0x61FE);
+    card_cs(&mut hw, 1, true);
+    card_imm(&mut hw, 1, u32::from_be_bytes([0xF2, ad[0], ad[1], ad[2]]), 4, true);
+    card_imm(&mut hw, 1, u32::from_be_bytes([ad[3], 1, 2, 3]), 4, true);
+    card_imm(&mut hw, 1, 0x0400_0000, 1, true);
+    assert_eq!(card(&hw)[0x61FE], 0xFF, "not yet");
+    card_cs(&mut hw, 1, false);
+    let c = card(&hw);
+    assert_eq!([c[0x61FE], c[0x61FF], c[0x6000], c[0x6001]], [1, 2, 3, 4], "wrapping in its 512-byte page");
+    assert!(hw.exi.cards[1].as_ref().unwrap().dirty);
+    // slot A has no card: its bus floats high
+    card_cs(&mut hw, 0, true);
+    assert_eq!(card_imm(&mut hw, 0, 0, 4, false), 0xFFFF_FFFF);
+    card_cs(&mut hw, 0, false);
+}
+
+#[test]
+fn a_new_memory_card_is_formatted_as_dolphin_does() {
+    let id = *b"DOLPHINSLOTA";
+    let d = memcard::format(16, &id, [0, 0, 0, 0], 1, 0x1234_5678);
+    assert_eq!(d.len(), 2 << 20);
+    // header: size, language, format time, checksums over 0..1FC
+    assert_eq!(d[0x22..0x24], [0, 16]);
+    assert_eq!(d[0x18..0x1C], [0, 0, 0, 1]);
+    assert_eq!(d[0x0C..0x14], 0x1234_5678u64.to_be_bytes());
+    let (c, ci) = memcard::checksums(&d[0..0x1FC]);
+    assert_eq!(d[0x1FC..0x200], [(c >> 8) as u8, c as u8, (ci >> 8) as u8, ci as u8]);
+    assert!(d[0x26..0x1FC].iter().all(|&b| b == 0xFF));
+    // the serial hides the flash ID; unscrambled it comes back
+    assert_ne!(d[0..12], id);
+    let (back, sum) = memcard::flash_id_of(&d);
+    assert_eq!(back, id);
+    assert_eq!(sum, id.iter().fold(0u8, |a, &b| a.wrapping_add(b)) ^ 0xFF);
+    // the empty directory's checksum is Dolphin's constant F003 / 0000
+    for b in 1..=2 {
+        let dir = &d[b * 0x2000..(b + 1) * 0x2000];
+        assert_eq!(dir[0x1FFC..], [0xF0, 0x03, 0, 0]);
+        assert_eq!(memcard::checksums(&dir[..0x1FFC]), (0xF003, 0));
+    }
+    assert_eq!(memcard::summary(&d), Some((251, vec![])));
+    assert!(d[5 * 0x2000..].iter().all(|&b| b == 0xFF));
+    // every card size
+    assert_eq!(memcard::summary(&memcard::format(4, &id, [0; 4], 0, 0)).unwrap().0, 59);
+    assert_eq!(memcard::summary(&memcard::format(128, &id, [0; 4], 0, 0)).unwrap().0, 2043);
+    assert!(memcard::MemoryCard::new(vec![0; 1 << 20 | 1]).is_none());
+}
+
+#[test]
+fn a_memory_card_lists_its_saves_by_title() {
+    let mut d = memcard::format(16, b"DOLPHINSLOTA", [0; 4], 0, 99);
+    // a two-block save in the newer directory copy (block 2); its title in its second block
+    let dir = 2 * 0x2000;
+    let e = &mut d[dir..dir + 0x40];
+    e[0..6].copy_from_slice(b"GLME01");
+    e[8..8 + 10].copy_from_slice(b"luigi_save");
+    e[8 + 10] = 0;
+    e[0x36..0x38].copy_from_slice(&5u16.to_be_bytes());
+    e[0x38..0x3A].copy_from_slice(&2u16.to_be_bytes());
+    e[0x3C..0x40].copy_from_slice(&0x2010u32.to_be_bytes());
+    d[dir + 0x1FFA..dir + 0x1FFC].copy_from_slice(&1u16.to_be_bytes());
+    let (c, ci) = memcard::checksums(&d[dir..dir + 0x1FFC]);
+    d[dir + 0x1FFC..dir + 0x2000].copy_from_slice(&[(c >> 8) as u8, c as u8, (ci >> 8) as u8, ci as u8]);
+    // block map: 5 -> 7 (not contiguous) -> end
+    let bat = 4 * 0x2000;
+    d[bat + 4..bat + 6].copy_from_slice(&1u16.to_be_bytes());
+    d[bat + 6..bat + 8].copy_from_slice(&249u16.to_be_bytes());
+    d[bat + 0x0A..bat + 0x0C].copy_from_slice(&7u16.to_be_bytes());
+    d[bat + 0x0E..bat + 0x10].copy_from_slice(&0xFFFFu16.to_be_bytes());
+    let (c, ci) = memcard::checksums(&d[bat + 4..bat + 0x2000]);
+    d[bat..bat + 4].copy_from_slice(&[(c >> 8) as u8, c as u8, (ci >> 8) as u8, ci as u8]);
+    d[7 * 0x2000 + 0x10..7 * 0x2000 + 0x10 + 16].copy_from_slice(b"Luigi's Mansion\0");
+    assert_eq!(memcard::summary(&d), Some((249, vec!["Luigi's Mansion (GLME)".to_string()])));
+    // a broken copy isn't used: the older (empty) one is
+    d[dir + 0x100] ^= 1;
+    assert_eq!(memcard::summary(&d).unwrap().1, Vec::<String>::new());
+}
+
+#[test]
+fn memory_cards_go_in_both_slots_and_swap_as_dolphin_does() {
+    let dol = test_dol(&[li(3, 0), 0x3863_0001, 0x4BFF_FFFC]);
+    let mut sys = GcSystem::from_rom(&dol, "t.dol", &[]).unwrap();
+    assert_eq!(sys.memory_card_slots(), 2);
+    assert_eq!(sys.memory_card_in(0), None);
+    // a new card for slot B: formatted, 2 MB, to be saved
+    assert!(sys.insert_memory_card_in(1, &[], false));
+    let b = sys.memory_card_in(1).unwrap();
+    assert_eq!(memcard::summary(&b), Some((251, vec![])));
+    assert!(sys.memory_card_dirty_in(1));
+    assert!(!sys.memory_card_dirty_in(1));
+    assert_eq!(sys.hw.exi.ipl.sram[0x24..0x30], *b"DOLPHINSLOTA", "slot B's flash ID from the card");
+    // a card file of zeros is formatted too, at its size
+    assert!(sys.insert_memory_card(&vec![0; 512 << 10], false));
+    assert_eq!(memcard::summary(&sys.memory_card().unwrap()).unwrap().0, 59);
+    assert!(!sys.insert_memory_card(&[1, 2, 3], false), "not a card");
+    // a card from another console: the SRAM takes its flash ID
+    let other = memcard::format(16, b"ANOTHERCUBE!", [0; 4], 0, 777);
+    assert!(sys.insert_memory_card_in(0, &other, false));
+    assert_eq!(sys.hw.exi.ipl.sram[0x18..0x24], *b"ANOTHERCUBE!");
+    assert_eq!(sys.hw.exi.ipl.sram[0x3E], memcard::flash_id_of(&other).1);
+    assert!(!sys.memory_card_dirty_in(0), "an existing card isn't changed by going in");
+    // swap B: out for a second (EXT off, EXTINT), then in
+    let ch1 = 0x6814;
+    mmio_w32(&mut sys.hw, ch1, 1 << 11);
+    assert_eq!(mmio_r32(&mut sys.hw, ch1) & 1 << 11, 0, "EXTINT acknowledged");
+    let next = memcard::format(8, b"DOLPHINSLOTA", [0; 4], 0, 5);
+    assert!(sys.insert_memory_card_in(1, &next, true));
+    let csr = mmio_r32(&mut sys.hw, ch1);
+    assert_eq!(csr & 1 << 12, 0, "out");
+    assert_ne!(csr & 1 << 11, 0, "the game is told");
+    assert_eq!(sys.memory_card_in(1).unwrap().len(), 1 << 20, "the slot's card is the one going in");
+    mmio_w32(&mut sys.hw, ch1, 1 << 11);
+    let t = sys.hw.now;
+    assert!(sys.hw.next_event <= t + exi::SWAP_TIME);
+    sys.hw.update(t + exi::SWAP_TIME);
+    let csr = mmio_r32(&mut sys.hw, ch1);
+    assert_ne!(csr & 1 << 12, 0, "in");
+    assert_ne!(csr & 1 << 11, 0);
+    // take B out: empty
+    assert!(sys.remove_memory_card_in(1));
+    assert_eq!(sys.memory_card_in(1), None);
+    assert_eq!(mmio_r32(&mut sys.hw, ch1) & 1 << 12, 0);
+    assert_ne!(mmio_r32(&mut sys.hw, 0x6800) & 1 << 12, 0, "A still in");
+}
