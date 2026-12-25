@@ -18,6 +18,7 @@
 mod branch;
 mod fpu;
 mod integer;
+pub mod jit;
 mod loadstore;
 pub mod mmu;
 mod paired;
@@ -49,6 +50,9 @@ pub trait GekkoBus {
     fn fetch(&mut self, pa: u32) -> u32 { self.read32(pa) }
     /// the processor interface's interrupt line
     fn external_interrupt(&self) -> bool { false }
+    /// mtspr WPAR: the write-gather pipe drops what it holds (GX's GXResetWriteGatherPipe,
+    /// at the start of every display list)
+    fn reset_gather_pipe(&mut self) {}
 }
 
 // exception bits (Dolphin's order of priority in check_exceptions)
@@ -164,6 +168,10 @@ pub struct Gekko {
     pub npc: u32,
     /// pending exceptions (EXC_*)
     pub exceptions: u32,
+    /// Faults taken (ISI, DSI, alignment, program: what a game doesn't do when it runs
+    /// right), and the last: (vector, pc, DAR, r1, LR) at the fault
+    pub faults: u64,
+    pub last_fault: (u32, u32, u32, u32, u32),
     pub reserve: bool,
     pub reserve_address: u32,
     /// CPU cycles since power on
@@ -179,6 +187,10 @@ pub struct Gekko {
     pub bats: BatTables,
     /// the instruction being executed (for the debugger / traces)
     pub last_inst: u32,
+    /// counts changes to address translation (BATs, segment registers, SDR1, tlbie): the
+    /// JIT's blocks were made for one
+    #[serde(skip)]
+    pub mmu_gen: u32,
 }
 
 mod serde_big_array {
@@ -243,9 +255,9 @@ impl Gekko {
     fn blank(bats: BatTables) -> Self {
         Gekko {
             gpr: [0; 32], fpr: [Fpr::default(); 32], cr: 0, xer_ca: 0, xer_so_ov: 0, xer_stringctrl: 0,
-            fpscr: 0, msr: 0, sr: [0; 16], spr: [0; 1024], pc: 0xFFF0_0100, npc: 0xFFF0_0100, exceptions: 0,
+            fpscr: 0, msr: 0, sr: [0; 16], spr: [0; 1024], pc: 0xFFF0_0100, npc: 0xFFF0_0100, exceptions: 0, faults: 0, last_fault: (0, 0, 0, 0, 0),
             reserve: false, reserve_address: 0, cycles: 0, tb_base: 0, dec_value: 0xFFFF_FFFF, dec_cycle: 0, dec_fire: None,
-            bats, last_inst: 0,
+            bats, last_inst: 0, mmu_gen: 0,
         }
     }
 
@@ -267,6 +279,7 @@ impl Gekko {
         let (spr, bats) = (&self.spr, &mut self.bats);
         bats.update_dbats(spr);
         bats.update_ibats(spr);
+        self.mmu_gen = self.mmu_gen.wrapping_add(1);
     }
 
     // ---- CR / XER ----
@@ -353,6 +366,10 @@ impl Gekko {
     // ---- exceptions ----
 
     fn take_exception(&mut self, srr0: u32, srr1: u32, vector: u32) {
+        if matches!(vector, 0x300 | 0x400 | 0x600 | 0x700) {
+            self.faults += 1;
+            self.last_fault = (vector, srr0, self.spr[SPR_DAR], self.gpr[1], self.spr[SPR_LR]);
+        }
         self.spr[SPR_SRR0] = srr0;
         self.spr[SPR_SRR1] = srr1;
         if self.msr & MSR_ILE != 0 { self.msr |= MSR_LE } else { self.msr &= !MSR_LE }
@@ -412,21 +429,7 @@ impl Gekko {
 
     /// Run one instruction (or take a pending interrupt); returns the cycles it took.
     pub fn step<B: GekkoBus>(&mut self, bus: &mut B) -> u32 {
-        if let Some(t) = self.dec_fire {
-            if self.cycles >= t {
-                self.exceptions |= EXC_DECREMENTER;
-                // the next wrap is 2^32 ticks away
-                self.dec_fire = Some(t + (1u64 << 32) * TB_DIVIDER);
-            }
-        }
-        if bus.external_interrupt() { self.exceptions |= EXC_EXTERNAL; } else { self.exceptions &= !EXC_EXTERNAL; }
-        if self.exceptions & (EXC_EXTERNAL | EXC_DECREMENTER) != 0 && self.msr & MSR_EE != 0 {
-            self.npc = self.pc;
-            if self.check_external_exceptions() {
-                self.cycles += 1;
-                return 1;
-            }
-        }
+        if self.poll_interrupts(bus) { return 1; }
         self.npc = self.pc.wrapping_add(4);
         let inst = match self.fetch(bus, self.pc) {
             Some(i) => i,
@@ -456,6 +459,53 @@ impl Gekko {
         }
         self.cycles += cyc as u64;
         cyc
+    }
+
+    /// The start of an instruction: the decrementer, the interrupt line, and with MSR.EE an
+    /// interrupt taken (1 cycle). Returns whether one was.
+    #[inline]
+    pub fn poll_interrupts<B: GekkoBus>(&mut self, bus: &B) -> bool {
+        if let Some(t) = self.dec_fire {
+            if self.cycles >= t {
+                self.exceptions |= EXC_DECREMENTER;
+                // the next wrap is 2^32 ticks away
+                self.dec_fire = Some(t + (1u64 << 32) * TB_DIVIDER);
+            }
+        }
+        if bus.external_interrupt() { self.exceptions |= EXC_EXTERNAL; } else { self.exceptions &= !EXC_EXTERNAL; }
+        if self.exceptions & (EXC_EXTERNAL | EXC_DECREMENTER) != 0 && self.msr & MSR_EE != 0 {
+            self.npc = self.pc;
+            if self.check_external_exceptions() {
+                self.cycles += 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// One instruction at `pc` (the JIT's calls into the interpreter), as `step` after the
+    /// fetch, without the cycle count: true when the code must leave the straight line (an
+    /// exception taken: the PC is its handler; or a branch: the PC is its target).
+    pub(super) fn exec_one<B: GekkoBus>(&mut self, bus: &mut B, inst: u32) -> bool {
+        self.npc = self.pc.wrapping_add(4);
+        self.last_inst = inst;
+        let i = Inst(inst);
+        if self.ps_illegal(i) {
+            self.program_exception(PROG_ILLEGAL);
+        } else if self.msr & MSR_FP == 0 && uses_fpu(i) {
+            self.exceptions |= EXC_FPU_UNAVAILABLE;
+        } else {
+            self.execute(bus, i);
+        }
+        if self.exceptions & !(EXC_EXTERNAL | EXC_DECREMENTER) != 0 {
+            self.check_exceptions();
+            return true;
+        }
+        if self.npc != self.pc.wrapping_add(4) {
+            self.pc = self.npc;
+            return true;
+        }
+        false
     }
 
     /// Run until `cycles` reaches `until`.
@@ -590,8 +640,10 @@ impl Gekko {
         }
     }
 
-    fn supervisor_nop(&mut self, _i: Inst) {
-        if self.msr & MSR_PR != 0 { self.program_exception(PROG_PRIVILEGED); }
+    fn supervisor_nop(&mut self, i: Inst) {
+        if self.msr & MSR_PR != 0 { return self.program_exception(PROG_PRIVILEGED); }
+        // tlbie: (there's no TLB, but the JIT's blocks follow the translation)
+        if i.subop10() == 306 { self.mmu_gen = self.mmu_gen.wrapping_add(1); }
     }
 
     fn op59(&mut self, i: Inst) {

@@ -1,25 +1,27 @@
 //! Nintendo GameCube. The Gekko (common::cpu::gekko) on Flipper's buses (hw), booted
 //! without the IPL (boot), from ISO / GCM, CISO, GCZ, WIA or RVZ images (disc).
 //!
-//! Stage 2: the memory map and devices (PI, VI, DI, EXI, SI, the DSP / ARAM / AI
-//! interfaces, the CP FIFO's parser and PE interrupts) and the HLE boot, so a disc's
-//! apploader runs and the game starts. The picture is the VI's external framebuffer (what
-//! the game copies out of the GPU's EFB), so it stays black until stage 3's GPU.
+//! The memory map and devices (PI, VI, DI, EXI, SI, the DSP / ARAM / AI interfaces), the
+//! HLE boot, and the GPU (gpu/: Dolphin's software renderer ported). The picture is the
+//! VI's external framebuffer, which the game fills with EFB copies.
 
 pub mod ai;
 pub mod boot;
 pub mod di;
 pub mod disc;
 pub mod dsp;
+pub mod dtk;
 pub mod exi;
 pub mod gpu;
 pub mod hw;
+pub mod idle;
 pub mod si;
 pub mod vi;
 
 #[cfg(test)]
 mod tests;
 
+use crate::common::cpu::gekko::jit::Jit;
 use crate::common::cpu::gekko::Gekko;
 use crate::common::input as pad;
 use crate::common::system::{DisplayInfo, System};
@@ -30,7 +32,15 @@ pub const OUT_W: usize = 640;
 pub const OUT_H: usize = 576;
 /// The IPL ROM's size (the optional BIOS: fonts, and later the real boot)
 pub const IPL_SIZE: usize = 2 << 20;
+/// which delivery this is (printed at load, so a log says which build made it)
+pub const CORE_REV: &str = "gamecube_029";
 /// the most the CPU runs before the devices catch up
+/// Frames without a new picture (after the first) before the state is saved: 10 s
+const STUCK_FRAMES: u64 = 600;
+/// Watch lines written to the log
+const WATCH_LOGS: u64 = 5000;
+/// CPU faults written to the log (each with its call chain)
+const FAULT_LOGS: u64 = 8;
 const SLICE: u64 = 4_000;
 
 /// What the frontend's file is
@@ -105,6 +115,39 @@ pub struct GcSystem {
     sticks: [Option<[u8; 4]>; 4],
     booted: Result<u32, String>,
     save_path: String,
+    /// the debug option: a report every 300 frames
+    debug: bool,
+    /// host time running frames, and at the last report (for the speed part of the report)
+    host_time: std::time::Duration,
+    /// idle loops found, and the CPU time skipped in them
+    idle: idle::IdleCache,
+    pub idle_cycles: u64,
+    last_idle: (u64, u64),
+    halt_logged: bool,
+    /// CPU faults logged so far (the first FAULT_LOGS)
+    faults_logged: u64,
+    watch_logged: u64,
+    watch_from: i64,
+    watch_save: bool,
+    /// watchchain=1: each logged watch hit also gets the call chain
+    watch_chain: bool,
+    /// gpulog=1: PE / breakpoint events to the log as they happen, from watch_from
+    gpu_log: bool,
+    /// (XFB copies, the frame they last changed), and whether "no new picture" was logged
+    last_picture: (u64, u64),
+    stuck_logged: bool,
+    last_pixels: u64,
+    /// idle loops skipped (MIMESYS_GC idle=0 turns it off)
+    pub idle_skip: bool,
+    /// the CPU recompiler (MIMESYS_GC jit=0: the interpreter alone), and its counts at the
+    /// last report (blocks translated, microseconds translating)
+    pub jit: Box<Jit>,
+    pub jit_on: bool,
+    last_jit: (u64, u64),
+    /// "save the next frame": asked for, and the option's last value
+    pub dump_next: bool,
+    dump_armed: bool,
+    last_report: (i64, std::time::Duration, std::time::Duration),
 }
 
 impl GcSystem {
@@ -115,6 +158,7 @@ impl GcSystem {
             None if is_executable(blob) => Media::Executable(blob.to_vec()),
             None => return Err("not a GameCube disc image or executable".into()),
         };
+        crate::dlog!("GC: core {CORE_REV}");
         let ipl = ipl_from_blob(bios);
         if ipl.is_some() { crate::dlog!("GC: IPL ROM loaded (fonts)"); }
         let (disc, name) = match &media {
@@ -135,7 +179,12 @@ impl GcSystem {
             sticks: [None; 4],
             booted: Err(String::new()),
             save_path: String::new(),
+            debug: false,
+            host_time: Default::default(), idle: Default::default(), idle_cycles: 0, last_idle: (0, 0), halt_logged: false, faults_logged: 0, watch_logged: 0, watch_from: 0, watch_save: false, watch_chain: false, gpu_log: false, last_picture: (0, 0), stuck_logged: false, last_pixels: 0, idle_skip: true, dump_next: false, dump_armed: false,
+            jit: Box::new(Jit::new()), jit_on: cfg!(any(target_arch = "x86_64", target_arch = "aarch64")), last_jit: (0, 0),
+            last_report: (0, Default::default(), Default::default()),
         };
+        if let Ok(v) = std::env::var("MIMESYS_GC") { s.apply_settings(&v); }
         s.boot(&media);
         if let Err(e) = &s.booted { return Err(format!("GameCube boot failed: {e}")); }
         Ok(s)
@@ -159,20 +208,255 @@ impl GcSystem {
         while !self.hw.vi.field_done && self.cpu.cycles < limit {
             let stop = self.hw.next_event.min(self.cpu.cycles + SLICE).min(self.cpu.cycles.saturating_add(self.cpu.cycles_to_decrementer().max(1)));
             while self.cpu.cycles < stop {
-                self.hw.now = self.cpu.cycles;
-                self.cpu.step(&mut self.hw);
+                // (`from`: the last instruction run, a block's branch)
+                let from = if self.jit_on {
+                    self.jit.run(&mut self.cpu, &mut self.hw, stop)
+                } else {
+                    self.hw.now = self.cpu.cycles;
+                    let from = self.cpu.pc;
+                    self.cpu.step(&mut self.hw);
+                    if !self.hw.watch_hits.is_empty() { self.log_watch(Some(from)); }
+                    from
+                };
+                // (an idle loop waits for the next event: skip there)
+                if self.idle_skip && self.cpu.pc < from && self.idle.check(&self.hw, self.cpu.pc, from, &self.cpu.gpr) {
+                    self.idle_cycles += stop - self.cpu.cycles;
+                    self.cpu.cycles = stop;
+                    if !self.halt_logged && idle::is_halt(&self.hw, self.cpu.pc) { self.log_halt(); }
+                }
             }
             self.hw.update(self.cpu.cycles);
+            if !self.hw.watch_hits.is_empty() { self.log_watch(None); }
+            if self.cpu.faults != self.faults_logged && self.faults_logged < FAULT_LOGS { self.log_fault(); }
         }
         let (w, h) = (OUT_W, OUT_H);
         self.hw.vi.render(&self.hw.ram, &mut self.frame, w, h);
     }
 
-    fn report(&self) {
-        crate::dlog!("GC: frame {} pc {:08X} lr {:08X} msr {:08X} | PI cause {:08X} mask {:08X} | DI cmds {} | GPU prims {} verts {} draws {} | DSP mails {}",
+    /// Speed features off or on, for tracking down a problem: "threads=1,texcache=0,
+    /// defer=0,idle=0,jit=0" (the MIMESYS_GC environment variable)
+    pub fn apply_settings(&mut self, v: &str) {
+        for kv in v.split(',') {
+            let (k, val) = kv.split_once('=').unwrap_or((kv, ""));
+            let on = !matches!(val.trim(), "0" | "off" | "false");
+            match k.trim() {
+                "threads" => if let Ok(n) = val.trim().parse::<usize>() { self.hw.gpu.threads = n.clamp(1, 64) },
+                "texcache" => self.hw.gpu.tex_cache_on = on,
+                "defer" => self.hw.gpu.immediate = !on,
+                "idle" => self.idle_skip = on,
+                "jit" => self.jit_on = on,
+                // watch=80CEF200+80/80CCBCE0+30: log writes there (hex address + bytes,
+                // 4 if left out). The JIT's stores go straight to RAM, so this turns it off.
+                "watch" => {
+                    for r in val.split('/') {
+                        let (a, n) = r.trim().split_once('+').unwrap_or((r.trim(), "4"));
+                        if let (Ok(a), Ok(n)) = (u32::from_str_radix(a, 16), u32::from_str_radix(n, 16)) {
+                            // (the locked cache by its own address, RAM by its physical one)
+                            let lo = if a >> 28 == 0xE { hw::LC_WATCH | (a & (hw::LOCKED_CACHE_SIZE as u32 - 1)) } else { a & 0x01FF_FFFF };
+                            self.hw.watch.push((lo, lo + n.max(1)));
+                        }
+                    }
+                    if !self.hw.watch.is_empty() { self.jit_on = false; }
+                }
+                // watchfrom=830: log watched writes only from that frame on
+                "watchfrom" => if let Ok(f) = val.trim().parse::<i64>() { self.watch_from = f },
+                // watchsave=1: at the first logged watch hit, also log the call chain and
+                // save the CPU state and RAM (gc_watch_N.bin), as the write happens
+                "watchsave" => self.watch_save = on,
+                // watchchain=1: the call chain with every logged watch hit
+                "watchchain" => self.watch_chain = on,
+                // gpulog=1: every draw done / token / finish / breakpoint event, as it
+                // happens, from the watchfrom frame (to line up with the watch lines)
+                "gpulog" => { self.gpu_log = on; self.hw.gpu.live_log = on && self.current_frame >= self.watch_from; }
+                _ => {}
+            }
+        }
+    }
+
+    fn settings_line(&self) -> String {
+        let g = &self.hw.gpu;
+        let on = |b: bool| if b { "on" } else { "off" };
+        format!("drawing on {} threads, texture cache {}, deferred drawing {}, idle skipping {}, CPU JIT {}", g.threads,
+            on(g.tex_cache_on), on(!g.immediate), on(self.idle_skip), on(self.jit_on))
+    }
+
+    /// The SDK's PPCHalt: the game stopped for good (after OSPanic / OSFatal, often a
+    /// disc error screen)
+    fn log_halt(&mut self) {
+        self.halt_logged = true;
+        let lr = self.cpu.spr[crate::common::cpu::gekko::SPR_LR];
+        crate::dlog!("GC: the game halted (PPCHalt at {:08X}, called from {:08X}) at frame {} | last DI commands: {}",
+            self.cpu.pc, lr, self.current_frame, self.hw.di.recent_lines().join(", "));
+        let g: Vec<String> = (3..11).map(|r| format!("r{r}={:08X}", self.cpu.gpr[r])).collect();
+        crate::dlog!("GC:   {} | last registers: {}", g.join(" "), self.hw.mmio_trace_lines().join(", "));
+        let chain: Vec<String> = self.call_chain().iter().map(|a| format!("{a:08X}")).collect();
+        crate::dlog!("GC:   called through (newest first): {}", chain.join(" <- "));
+        self.save_state("gc_halt");
+    }
+
+    /// The game showed pictures, then none for STUCK_FRAMES: where it is, its threads, and
+    /// the state (once)
+    fn log_stuck(&mut self) {
+        self.stuck_logged = true;
+        let chain: Vec<String> = self.call_chain().iter().map(|a| format!("{a:08X}")).collect();
+        crate::dlog!("GC: no new picture since frame {} ({} XFB copies then; {} now) | pc {:08X}, called through (newest first): {} | {}",
+            self.last_picture.1, self.last_picture.0, self.hw.gpu.xfb_copies, self.cpu.pc, chain.join(" <- "), self.hw.gpu.cp_line());
+        for t in self.os_threads() { crate::dlog!("GC:   {t}"); }
+        crate::dlog!("GC:   last GPU events (time now {}):", self.hw.now);
+        for (t, e) in self.hw.gpu.pe_events.iter() { crate::dlog!("GC:     @{t} {e}"); }
+        self.save_state("gc_stuck");
+    }
+
+    /// The SDK's threads (OSThread, from the active list at 800000DC): address, state,
+    /// priority, the queue a waiting one is on, and where each would go on from (its saved
+    /// SRR0 and call chain). The running one's saved context is old.
+    pub fn os_threads(&self) -> Vec<String> {
+        let in_ram = |a: u32| (0x8000_0000..0x8180_0000).contains(&a);
+        let current = self.hw.ram32(0x8000_00E4);
+        let mut out = Vec::new();
+        let mut t = self.hw.ram32(0x8000_00DC);
+        while in_ram(t) && out.len() < 32 {
+            let state = match self.hw.ram32(t + 0x2C8) >> 16 {
+                1 => "ready", 2 => "running", 4 => "waiting", 8 => "ended", _ => "?",
+            };
+            let chain: Vec<String> = self.chain_from(self.hw.ram32(t + 0x84), self.hw.ram32(t + 4)).iter().take(12).map(|a| format!("{a:08X}")).collect();
+            out.push(format!("thread {t:08X}{} {state}, priority {}, queue {:08X} | at {:08X}, called through: {}",
+                if t == current { " (current)" } else { "" }, self.hw.ram32(t + 0x2D0), self.hw.ram32(t + 0x2DC),
+                self.hw.ram32(t + 0x198), chain.join(" <- ")));
+            t = self.hw.ram32(t + 0x2FC);
+        }
+        out
+    }
+
+    /// Writes to the watched ranges, with the instruction (and LR, frame, cycle) for the
+    /// CPU's; at most WATCH_LOGS lines
+    fn log_watch(&mut self, pc: Option<u32>) {
+        for (what, a, n, v) in std::mem::take(&mut self.hw.watch_hits) {
+            if self.watch_logged >= WATCH_LOGS || self.current_frame < self.watch_from { continue; }
+            self.watch_logged += 1;
+            let at = match pc {
+                Some(pc) => format!("pc {pc:08X} lr {:08X}", self.cpu.spr[crate::common::cpu::gekko::SPR_LR]),
+                None => "a device".to_string(),
+            };
+            let v = v.map_or(String::new(), |v| format!(" = {v:0w$X}", w = 2 * n as usize));
+            if std::mem::take(&mut self.watch_save) {
+                let chain: Vec<String> = self.call_chain().iter().map(|a| format!("{a:08X}")).collect();
+                crate::dlog!("GC: watch: the first hit's call chain (newest first): {}", chain.join(" <- "));
+                self.save_state("gc_watch");
+            }
+            let a = if a >= hw::LC_WATCH { a } else { a | 0x8000_0000 };
+            let chain = if self.watch_chain && pc.is_some() {
+                let c: Vec<String> = self.call_chain().iter().take(8).map(|a| format!("{a:08X}")).collect();
+                format!(" | called through {}", c.join(" <- "))
+            } else { String::new() };
+            crate::dlog!("GC: watch: {what} wrote {n} bytes at {a:08X}{v} | {at}, frame {}, cycle {}{chain}{}", self.current_frame,
+                self.cpu.cycles, if self.watch_logged == WATCH_LOGS { " (no more watch lines)" } else { "" });
+        }
+    }
+
+    /// A fault the CPU took (the game's own handler runs next: often a crash screen or a
+    /// stop). The first one also saves the state.
+    fn log_fault(&mut self) {
+        let first = self.faults_logged == 0;
+        self.faults_logged = self.cpu.faults.min(FAULT_LOGS);
+        let (vector, pc, dar, sp, lr) = self.cpu.last_fault;
+        let what = match vector {
+            0x300 => format!("a DSI (a data access with no translation) at address {dar:08X}"),
+            0x400 => "an ISI (code with no translation)".to_string(),
+            0x600 => format!("an alignment exception at address {dar:08X}"),
+            _ => "a program exception (an illegal instruction or a trap)".to_string(),
+        };
+        let chain: Vec<String> = self.chain_from(lr, sp).iter().map(|a| format!("{a:08X}")).collect();
+        crate::dlog!("GC: the CPU took {what} at pc {pc:08X}, frame {} ({} so far) | called through (newest first): {}",
+            self.current_frame, self.cpu.faults, chain.join(" <- "));
+        if first { self.save_state("gc_fault"); }
+    }
+
+    /// The CPU state and RAM (`halt_dump`) to `<stem>_N.bin` next to the log
+    fn save_state(&self, stem: &str) {
+        let Some(dir) = crate::common::debug_log::dir() else { return };
+        let Some(path) = (1..10_000).map(|n| dir.join(format!("{stem}_{n}.bin"))).find(|p| !p.exists()) else { return };
+        match std::fs::write(&path, self.halt_dump()) {
+            Ok(()) => crate::dlog!("GC:   CPU state and RAM saved to {}", path.display()),
+            Err(e) => crate::dlog!("GC:   can't write {}: {e}", path.display()),
+        }
+    }
+
+    /// The return addresses on the stack: LR, then the LR saved in each frame up the back
+    /// chain from r1 (at most 24)
+    pub fn call_chain(&self) -> Vec<u32> {
+        self.chain_from(self.cpu.spr[crate::common::cpu::gekko::SPR_LR], self.cpu.gpr[1])
+    }
+
+    fn chain_from(&self, lr: u32, mut sp: u32) -> Vec<u32> {
+        let in_ram = |a: u32| (0x8000_0000..0x8180_0000).contains(&a);
+        let mut out = vec![lr];
+        for _ in 0..24 {
+            if !in_ram(sp) { break; }
+            let up = self.hw.ram32(sp);
+            if !in_ram(up) || up <= sp { break; }
+            out.push(self.hw.ram32(up + 4));
+            sp = up;
+        }
+        out
+    }
+
+    /// The halt's CPU state and RAM: "GCHALT01", then deflate of little-endian u32s (pc,
+    /// msr, cr, xer, the 32 GPRs, the 1024 SPRs), the 32 FPRs as ps0 / ps1 u64s, and the
+    /// 24 MB of RAM
+    pub fn halt_dump(&self) -> Vec<u8> {
+        let c = &self.cpu;
+        let mut b = Vec::with_capacity(0x0180_0000 + 8192);
+        for v in [c.pc, c.msr, c.cr, c.xer()].iter().chain(c.gpr.iter()).chain(c.spr.iter()) { b.extend(v.to_le_bytes()); }
+        for f in c.fpr.iter() { b.extend(f.ps0.to_le_bytes()); b.extend(f.ps1.to_le_bytes()); }
+        b.extend_from_slice(&self.hw.ram[..0x0180_0000]);
+        let mut out = b"GCHALT01".to_vec();
+        out.extend(miniz_oxide::deflate::compress_to_vec(&b, 3));
+        out
+    }
+
+    fn report(&mut self) {
+        // (from_rom's lines come before the frontend opens the log file)
+        if self.current_frame == 1 { crate::dlog!("GC: core {CORE_REV}, {}", self.settings_line()); }
+        let (f0, h0, d0) = self.last_report;
+        let frames = (self.current_frame - f0).max(1) as f64;
+        let ms = (self.host_time - h0).as_secs_f64() * 1000.0 / frames;
+        let gpu_ms = (self.hw.gpu.draw_time - d0).as_secs_f64() * 1000.0 / frames;
+        let (c0, i0) = self.last_idle;
+        let idle = (self.idle_cycles - i0) as f64 * 100.0 / (self.cpu.cycles - c0).max(1) as f64;
+        self.last_idle = (self.cpu.cycles, self.idle_cycles);
+        let (j0, t0) = self.last_jit;
+        let jit = if self.jit_on {
+            format!(" | JIT {} blocks (+{}, {} optimised, {:.0} ms translating)", self.jit.len(), self.jit.compiled - j0, self.jit.optimized,
+                (self.jit.compile_us - t0) as f64 / 1000.0)
+        } else { String::new() };
+        self.last_jit = (self.jit.compiled, self.jit.compile_us);
+        crate::dlog!("GC: speed {ms:.1} ms a frame ({gpu_ms:.1} ms drawing), {:.0}% of full speed | CPU idle (skipped) {idle:.0}%{jit}", (16.683 / ms.max(0.001) * 100.0).min(9999.0));
+        self.last_report = (self.current_frame, self.host_time, self.hw.gpu.draw_time);
+        crate::dlog!("GC: frame {} pc {:08X} lr {:08X} msr {:08X} | PI cause {:08X} mask {:08X} | DI cmds {} | GPU prims {} verts {} pixels {} draws {} XFB copies {} texture copies {} | DSP mails {}",
             self.current_frame, self.cpu.pc, self.cpu.spr[crate::common::cpu::gekko::SPR_LR], self.cpu.msr,
             self.hw.pi.cause, self.hw.pi.mask, self.hw.di.commands,
-            self.hw.gpu.primitives, self.hw.gpu.vertices, self.hw.gpu.draw_done, self.hw.dsp.mails_to);
+            self.hw.gpu.primitives, self.hw.gpu.vertices, self.hw.gpu.pixels, self.hw.gpu.draw_done,
+            self.hw.gpu.xfb_copies, self.hw.gpu.texture_copies, self.hw.dsp.mails_to);
+        // (frame 60 always: a game stuck early shows where without the debug option)
+        if self.debug || self.current_frame == 60 {
+            // where the CPU is: the code around it, the registers, the last register accesses
+            let pc = self.cpu.pc;
+            if (0x8000_0000..0x8180_0000).contains(&pc) || (0xC000_0000..0xC180_0000).contains(&pc) {
+                let code: Vec<String> = (0..8u32).map(|k| format!("{:08X}", self.hw.ram32(pc.wrapping_sub(16).wrapping_add(4 * k)))).collect();
+                crate::dlog!("GC:   code at {:08X}: {}", pc.wrapping_sub(16), code.join(" "));
+            }
+            let g: Vec<String> = (0..32).map(|r| format!("r{r}={:08X}", self.cpu.gpr[r])).collect();
+            crate::dlog!("GC:   {}", g.join(" "));
+            let d = &self.hw.dsp.core;
+            crate::dlog!("GC:   DSP pc {:04X} control {:04X}{} | mail to DSP {:08X} from DSP {:08X} | {} instructions | st {:04X?}",
+                d.pc, d.control_reg, if d.control_reg & dsp::core::CR_HALT != 0 { " (halted)" } else { "" },
+                d.mailbox[dsp::core::MBOX_CPU], d.mailbox[dsp::core::MBOX_DSP], d.steps, d.r.st);
+            crate::dlog!("GC:   last DI commands: {}", self.hw.di.recent_lines().join(", "));
+            crate::dlog!("GC:   {}", self.hw.gpu.cp_line());
+            crate::dlog!("GC:   ctr {:08X} srr0 {:08X} srr1 {:08X} | last registers: {}", self.cpu.spr[crate::common::cpu::gekko::SPR_CTR],
+                self.cpu.spr[crate::common::cpu::gekko::SPR_SRR0], self.cpu.spr[crate::common::cpu::gekko::SPR_SRR1], self.hw.mmio_trace_lines().join(", "));
+        }
     }
 }
 
@@ -199,9 +483,36 @@ fn gc_pad(p: &pad::Pad, sticks: Option<[u8; 4]>) -> PadState {
 impl System for GcSystem {
     fn run_frame(&mut self, input: u32) {
         self.set_input(input);
+        let t = std::time::Instant::now();
+        if std::mem::take(&mut self.dump_next) {
+            crate::dlog!("GC: saving the next frame (from the next XFB copy to the one after)");
+            self.hw.gpu.capture_wanted = true;
+            // (and the CPU and RAM now: a game that draws nothing never reaches the next copy)
+            let chain: Vec<String> = self.call_chain().iter().map(|a| format!("{a:08X}")).collect();
+            crate::dlog!("GC: state at frame {}: pc {:08X}, called through (newest first): {} | {}", self.current_frame, self.cpu.pc,
+                chain.join(" <- "), self.hw.gpu.cp_line());
+            self.save_state("gc_state");
+        }
         self.run_field();
+        { let Hw { gpu, ram, .. } = &mut self.hw; gpu.flush(ram); }
+        self.host_time += t.elapsed();
         self.current_frame += 1;
-        if matches!(self.current_frame, 1 | 60 | 300) || self.current_frame % 1800 == 0 { self.report(); }
+        self.hw.ai.render(self.hw.now);
+        self.hw.gpu.live_log = self.gpu_log && self.current_frame >= self.watch_from;
+        // (a picture: an XFB copy with something drawn since the last one; Eternal Darkness
+        // copied an undrawn frame each frame when its title fell behind the far plane)
+        let copies = self.hw.gpu.xfb_copies;
+        let pixels = self.hw.gpu.pixels;
+        if copies != self.last_picture.0 && pixels != self.last_pixels {
+            self.last_picture = (copies, self.current_frame as u64);
+            self.last_pixels = pixels;
+        } else if copies > 0 && !self.stuck_logged && self.current_frame as u64 - self.last_picture.1 >= STUCK_FRAMES {
+            self.log_stuck();
+        }
+        let every = if self.debug { 300 } else { 1800 };
+        // (and every 5 s of host time, so a slow game still reports)
+        let slow = (self.host_time - self.last_report.1).as_secs() >= 5;
+        if matches!(self.current_frame, 1 | 60 | 300) || self.current_frame % every == 0 || slow { self.report(); }
     }
 
     fn framebuffer(&self) -> &[u8] { &self.frame }
@@ -217,7 +528,10 @@ impl System for GcSystem {
         }
     }
 
-    fn drain_audio(&mut self) -> Vec<f32> { std::mem::take(&mut self.hw.ai.out) }
+    fn drain_audio(&mut self) -> Vec<f32> {
+        self.hw.ai.render(self.hw.now);
+        std::mem::take(&mut self.hw.ai.out)
+    }
 
     fn sample_rate(&self) -> u32 { ai::OUT_RATE }
 
@@ -227,6 +541,19 @@ impl System for GcSystem {
     }
 
     fn set_extra_input(&mut self, ext: u32) { self.ext = ext; }
+
+    fn set_option(&mut self, key: &str, value: i64) {
+        match key {
+            "debug_report" => self.debug = value != 0,
+            // (ticking it on saves the next frame; it has to be ticked off and on again for another)
+            "gc_dump_frame" => {
+                let on = value != 0;
+                if on && !self.dump_armed { self.dump_next = true; }
+                self.dump_armed = on;
+            }
+            _ => {}
+        }
+    }
 
     fn set_analog(&mut self, port: usize, sticks: [u8; 4]) {
         if let Some(s) = self.sticks.get_mut(port) { *s = Some(sticks); }

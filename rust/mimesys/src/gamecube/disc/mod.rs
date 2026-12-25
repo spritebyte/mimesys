@@ -4,6 +4,7 @@
 //! (miniz_oxide, ruzstd, lzma-rust2, bzip2-rs).
 
 mod rvz;
+pub mod hash;
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};

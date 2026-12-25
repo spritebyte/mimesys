@@ -5,9 +5,9 @@ use super::{Gekko, GekkoBus, EXC_DSI, MSR_DR, MSR_IR, SPR_DAR, SPR_DBAT0U, SPR_D
 
 /// 128 KB BAT granules
 pub const BAT_SHIFT: u32 = 17;
-const BAT_MAPPED: u32 = 1;
+pub(super) const BAT_MAPPED: u32 = 1;
 const BAT_WI: u32 = 2;
-const BAT_RESULT_MASK: u32 = !((1 << BAT_SHIFT) - 1);
+pub(super) const BAT_RESULT_MASK: u32 = !((1 << BAT_SHIFT) - 1);
 
 /// For every 128 KB of effective space: the physical base | flags (0 = not mapped)
 #[derive(Clone)]

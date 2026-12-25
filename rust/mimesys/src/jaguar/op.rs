@@ -110,6 +110,7 @@ pub struct ObjectProcessor {
     pub branches_taken: u32,
     pub gpu_objs: u32,
     pub stops: u32,
+    pub trace_gpu_obj: bool,
 }
 
 impl Default for ObjectProcessor {
@@ -133,6 +134,7 @@ impl ObjectProcessor {
             branches_taken: 0,
             gpu_objs: 0,
             stops: 0,
+            trace_gpu_obj: false,
         }
     }
 
@@ -230,6 +232,12 @@ impl ObjectProcessor {
                     }
                     2 => {
                         // GPU Interrupt Object: latch OB0..OB3 and pause OP until GPU writes OBF
+                            if self.trace_gpu_obj {
+        println!(
+            "OP GPU_INT vc={vc:03X} p0={p0:016X} BEFORE: vmode={:04X} gpu_pc={:06X} ctrl={:04X} flags={:04X}",
+            bus.vmode, bus.gpu.pc, bus.gpu.ctrl, bus.gpu.flags
+        );
+    }
                         bus.ob[0] = (p0 >> 48) as u16;
                         bus.ob[1] = (p0 >> 32) as u16;
                         bus.ob[2] = (p0 >> 16) as u16;
@@ -243,9 +251,22 @@ impl ObjectProcessor {
                             if c == 0 {
                                 break;
                             }
+                            bus.blitter.tick(c);
                             budget = budget.saturating_sub(c);
                         }
                         bus.op_waiting_obf = false;
+
+    if self.trace_gpu_obj {
+        println!(
+            "OP GPU_INT vc={vc:03X} AFTER:  vmode={:04X} gpu_pc={:06X} ctrl={:04X} flags={:04X} budget_left={budget}",
+            bus.vmode, bus.gpu.pc, bus.gpu.ctrl, bus.gpu.flags
+        );
+        print!("  GPU IRQ3 @ F03030:");
+        for o in (0..0x20u32).step_by(2) {
+            print!(" {:04X}", bus.read16(0x00F0_3030 + o));
+        }
+        println!();
+    }
 
                         // Refresh VMODE in case the GPU handler changed PWIDTH/mode mid-line
                         vmode = bus.vmode;

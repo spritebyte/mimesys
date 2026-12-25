@@ -32,6 +32,7 @@ impl Gekko {
         if self.privileged() { return; }
         let n = if i.subop10() == 210 { i.ra() & 15 } else { (self.gpr[i.rb()] >> 28) as usize };
         self.sr[n] = self.gpr[i.rs()];
+        self.mmu_gen = self.mmu_gen.wrapping_add(1);
     }
 
     pub(super) fn mfsr(&mut self, i: Inst) {
@@ -95,6 +96,8 @@ impl Gekko {
             SPR_TU_W => { let tb = self.time_base(); self.set_time_base((tb & 0xFFFF_FFFF) | (v as u64) << 32); }
             SPR_HID0 => if v & HID0_ICFI != 0 { self.spr[n] &= !HID0_ICFI },
             SPR_HID1 => self.spr[n] &= 0xF800_0000,
+            // (as Dolphin: a write empties the gather pipe)
+            SPR_WPAR => bus.reset_gather_pipe(),
             // (DMAQL, bits 24-27, is read only)
             SPR_HID2 => self.spr[n] = (v & 0xF0FF_0000) | (old & 0x0F00_0000),
             SPR_DMAL => {
@@ -109,7 +112,9 @@ impl Gekko {
             528..=543 => if old != v {
                 let (spr, bats) = (&self.spr, &mut self.bats);
                 if n >= SPR_DBAT0U { bats.update_dbats(spr) } else { bats.update_ibats(spr) }
+                self.mmu_gen = self.mmu_gen.wrapping_add(1);
             },
+            SPR_SDR1 => self.mmu_gen = self.mmu_gen.wrapping_add(1),
             SPR_THRM1 | SPR_THRM2 | SPR_THRM3 => {
                 // a pretend 42 C die
                 const TEMP: u32 = 42;

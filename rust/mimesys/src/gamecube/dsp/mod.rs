@@ -1,10 +1,16 @@
 //! DSP interface (0C00_5000): the mailboxes, the control register's interrupts, ARAM
-//! (16 MB) and its DMA, and the audio DMA to the AI. After Dolphin's DSP.cpp
-//! (GPL-2.0-or-later). The DSP itself (LLE, running the game's microcode) is stage 6;
-//! until then a reset makes the "DSP" post its boot ROM's ready mail (8071FEED) and mail
-//! to it is taken at once, so games get as far as uploading their microcode.
+//! (16 MB) and its DMA, and the audio DMA to the AI, after Dolphin's DSP.cpp and DSPLLE
+//! (GPL-2.0-or-later). The DSP runs the game's microcode itself (core.rs / interp.rs, LLE),
+//! from Dolphin's free boot ROM.
+
+pub mod core;
+pub mod interp;
+pub mod tables;
+#[cfg(test)]
+mod ref_tests;
 
 use super::ai::Ai;
+use self::core::*;
 
 pub const ARAM_SIZE: usize = 16 << 20;
 
@@ -29,17 +35,26 @@ const AUDIO_LEFT: u32 = 0x3A;
 
 // control bits
 const RESET: u16 = 1 << 0;
-const HALT: u16 = 1 << 2;
 const INT_AID: u16 = 1 << 3;
 const INT_ARAM: u16 = 1 << 5;
 const INT_DSP: u16 = 1 << 7;
 const DMA_STATE: u16 = 1 << 9;
+/// the init code's "running" bit (InitCode) reads set for this long (Dolphin: 130 time
+/// base ticks, measured on a Wii)
+const INIT_CODE_CYCLES: u64 = 130 * 12;
 
 pub struct Dsp {
-    pub aram: Vec<u8>,
+    /// the DSP itself, with ARAM (the accelerator reads it)
+    pub core: DspCore,
+    /// RAM written by ARAM DMA since the hardware last looked: (address, length)
+    pub dma_log: Vec<(u32, u32)>,
+    /// the CPU side of DSPCR (the DSP's own bits come from the core)
     control: u16,
-    mail_to: u32,
-    mail_from: std::collections::VecDeque<u32>,
+    /// CPU cycles the DSP may still run in this slice (Dolphin's m_dsp_slice: mailbox
+    /// polls take 72 from it early)
+    slice: u64,
+    /// when the next slice is handed out
+    pub next_slice: u64,
     ar_info: u16,
     ar_mode: u16,
     ar_refresh: u16,
@@ -57,10 +72,19 @@ pub struct Dsp {
     pub mails_to: u64,
 }
 
+/// the DSPCR bits the DSP owns (Dolphin's DSP_CONTROL_MASK)
+const DSP_OWNED: u16 = 0x0C07;
+/// CPU cycles per DSP instruction (81 MHz)
+const CYCLES_PER_DSP_STEP: u64 = 6;
+/// CPU cycles a slice (Dolphin's DSP_UpdateRate for LLE)
+pub const SLICE_CYCLES: u64 = 12600;
+/// what a mailbox poll gives the DSP from its slice
+const MAIL_SLICE: u64 = 72;
+
 impl Dsp {
     pub fn new() -> Self {
         Dsp {
-            aram: vec![0; ARAM_SIZE], control: 0, mail_to: 0, mail_from: Default::default(),
+            core: DspCore::new(ARAM_SIZE), dma_log: Vec::new(), control: 0, slice: 0, next_slice: SLICE_CYCLES,
             ar_info: 0, ar_mode: 1, ar_refresh: 156, ar_mm: 0, ar_ar: 0, ar_cnt: 0, ar_due: None,
             audio_start: 0, audio_control: 0, audio_left: 0, audio_addr: 0, audio_due: None, mails_to: 0,
         }
@@ -68,19 +92,49 @@ impl Dsp {
 
     pub fn irq(&self) -> bool { (self.control >> 1) & self.control & (INT_DSP | INT_ARAM | INT_AID) != 0 }
 
-    pub fn read16(&mut self, o: u32, _ai: &mut Ai) -> u16 {
+    /// Run the DSP for this many CPU cycles' worth (Dolphin's DSP_Update)
+    fn run(&mut self, cycles: u64, ram: &mut [u8]) {
+        let n = cycles / CYCLES_PER_DSP_STEP;
+        if n == 0 { return; }
+        self.core.with_ram(ram, |c| c.run_cycles(n as i32));
+        if self.core.irq_to_cpu {
+            self.core.irq_to_cpu = false;
+            self.control |= INT_DSP;
+        }
+    }
+
+    /// A mailbox poll: the DSP runs a bit ahead, out of its slice
+    fn mail_slice(&mut self, ram: &mut [u8]) {
+        if self.slice > MAIL_SLICE {
+            self.run(MAIL_SLICE, ram);
+            self.slice -= MAIL_SLICE;
+        }
+    }
+
+    /// The slices due by `now` (Dolphin's UpdateDSPSlice: the rest of the last one runs,
+    /// then the new one is the budget)
+    fn slices(&mut self, now: u64, ram: &mut [u8]) {
+        while now >= self.next_slice {
+            let s = self.slice;
+            self.run(s, ram);
+            self.slice = s % CYCLES_PER_DSP_STEP + SLICE_CYCLES;
+            self.next_slice += SLICE_CYCLES;
+        }
+    }
+
+    fn control_value(&mut self, now: u64) -> u16 {
+        if self.core.control_reg & CR_INIT_CODE != 0 && now >= self.core.init_code_clear { self.core.control_reg &= !CR_INIT_CODE; }
+        (self.control & !DSP_OWNED) | (self.core.control_reg & DSP_OWNED)
+    }
+
+    pub fn read16(&mut self, o: u32, _ai: &mut Ai, ram: &mut [u8], now: u64) -> u16 {
         match o {
-            MAIL_TO_HI => (self.mail_to >> 16) as u16,
-            MAIL_TO_LO => self.mail_to as u16,
-            MAIL_FROM_HI => self.mail_from.front().map_or(0, |m| (m >> 16) as u16),
-            MAIL_FROM_LO => {
-                // reading the low half takes the mail
-                self.mail_from.pop_front().map_or(0, |m| m as u16)
-            }
-            CONTROL => {
-                // (the DMA state bit clears once the ARAM DMA's done)
-                self.control
-            }
+            // (polling a mailbox gives the DSP its time first)
+            MAIL_TO_HI => { self.mail_slice(ram); self.core.read_mailbox_high(MBOX_CPU) }
+            MAIL_TO_LO => self.core.read_mailbox_low(MBOX_CPU),
+            MAIL_FROM_HI => { self.mail_slice(ram); self.core.read_mailbox_high(MBOX_DSP) }
+            MAIL_FROM_LO => self.core.read_mailbox_low(MBOX_DSP),
+            CONTROL => self.control_value(now),
             AR_INFO => self.ar_info,
             AR_MODE => self.ar_mode,
             AR_REFRESH => self.ar_refresh,
@@ -100,29 +154,37 @@ impl Dsp {
 
     pub fn write16(&mut self, o: u32, v: u16, ram: &mut [u8], ai: &mut Ai, now: u64) {
         match o {
-            MAIL_TO_HI => self.mail_to = (self.mail_to & 0xFFFF) | (v as u32) << 16,
+            MAIL_TO_HI => self.core.write_mailbox_high(MBOX_CPU, v),
             MAIL_TO_LO => {
-                self.mail_to = (self.mail_to & 0xFFFF_0000) | v as u32;
+                self.core.write_mailbox_low(MBOX_CPU, v);
                 self.mails_to += 1;
-                if self.mails_to <= 16 { crate::dlog!("GC DSP: mail {:08X} (no DSP yet)", self.mail_to); }
-                // taken at once (bit 31 clear = the mailbox is free)
-                self.mail_to &= 0x7FFF_FFFF;
             }
             CONTROL => {
-                let was_reset = self.control & RESET != 0;
-                let keep = RESET | 2 | HALT | (1 << 4) | (1 << 6) | (1 << 8) | (1 << 10) | (1 << 11);
-                self.control = (self.control & !keep) | (v & keep);
-                if v & INT_AID != 0 { self.control &= !INT_AID; }
-                if v & INT_ARAM != 0 { self.control &= !INT_ARAM; }
-                if v & INT_DSP != 0 { self.control &= !INT_DSP; }
-                if v & RESET != 0 {
-                    self.audio_control = 0;
-                    self.mail_from.clear();
-                    // the boot ROM's "ready" once it runs; the reset bit reads back clear
-                    self.mail_from.push_back(0x8071_FEED);
-                    self.control &= !RESET;
-                    let _ = was_reset;
+                // the DSP's side (Dolphin's LLE WriteControlRegister)
+                let mut cv = v;
+                if cv & CR_RESET != 0 {
+                    self.core.reset();
+                    cv &= !CR_RESET;
                 }
+                if self.core.control_reg & CR_INIT != 0 && cv & CR_INIT == 0 {
+                    self.core.pc = 0;
+                    self.core.with_ram(ram, |c| c.load_init_code());
+                    cv &= !CR_INIT;
+                    cv |= CR_INIT_CODE;
+                    self.core.init_code_clear = now + INIT_CODE_CYCLES;
+                }
+                self.core.control_reg = cv;
+                if v & CR_EXTERNAL_INT != 0 {
+                    self.core.check_external_interrupt();
+                    self.core.check_exceptions();
+                }
+                let tmp = (v & !DSP_OWNED) | (self.control_value(now) & DSP_OWNED);
+                if v & RESET != 0 { self.audio_control = 0; self.audio_due = None; }
+                let keep = DSP_OWNED | 1 << 4 | 1 << 6 | 1 << 8;
+                self.control = (self.control & !keep) | (tmp & keep);
+                if tmp & INT_AID != 0 { self.control &= !INT_AID; }
+                if tmp & INT_ARAM != 0 { self.control &= !INT_ARAM; }
+                if tmp & INT_DSP != 0 { self.control &= !INT_DSP; }
             }
             AR_INFO => self.ar_info = v & 0x7F,
             AR_MODE => {}
@@ -159,10 +221,11 @@ impl Dsp {
         let count = (self.ar_cnt & 0x7FFF_FFFF) as usize;
         let mm = (self.ar_mm & 0x03FF_FFFF) as usize;
         let ar = (self.ar_ar & 0x03FF_FFFF) as usize;
+        if to_ram { self.dma_log.push((mm as u32, count as u32)); }
         for k in 0..count {
             let (m, a) = ((mm + k) % ram.len(), ar + k);
             if a >= ARAM_SIZE { break; }
-            if to_ram { ram[m] = self.aram[a] } else { self.aram[a] = ram[m] }
+            if to_ram { ram[m] = self.core.aram[a] } else { self.core.aram[a] = ram[m] }
         }
         self.ar_mm = self.ar_mm.wrapping_add(count as u32);
         self.ar_ar = self.ar_ar.wrapping_add(count as u32);
@@ -181,8 +244,11 @@ impl Dsp {
         }
     }
 
-    /// Housekeeping at device-update time (the ARAM DMA's end)
-    pub fn tick(&mut self, now: u64) { self.finish_aram(now); }
+    /// At device-update time: the DSP runs, the ARAM DMA ends
+    pub fn tick(&mut self, now: u64, ram: &mut [u8]) {
+        self.slices(now, ram);
+        self.finish_aram(now);
+    }
 
     pub fn aram_due(&self) -> u64 { self.ar_due.unwrap_or(u64::MAX) }
 

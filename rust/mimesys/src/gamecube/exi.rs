@@ -134,11 +134,13 @@ struct Channel {
 pub struct Exi {
     ch: [Channel; 3],
     pub ipl: Ipl,
+    /// RAM written by DMA since the hardware last looked: (address, length)
+    pub dma_log: Vec<(u32, u32)>,
 }
 
 impl Exi {
     pub fn new(rom: Option<Vec<u8>>) -> Self {
-        Exi { ch: Default::default(), ipl: Ipl::new(rom) }
+        Exi { ch: Default::default(), ipl: Ipl::new(rom), dma_log: Vec::new() }
     }
 
     pub fn irq(&self) -> bool {
@@ -226,6 +228,7 @@ impl Exi {
             }
         } else {
             let (mar, len) = (self.ch[n].mar as usize & 0x01FF_FFFF, self.ch[n].len as usize);
+            if rw == 0 { self.dma_log.push((mar as u32, len as u32)); }
             for k in 0..len {
                 let a = mar + k;
                 if a >= ram.len() { break; }

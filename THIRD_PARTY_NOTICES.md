@@ -225,8 +225,20 @@ Source/Core/Core/HW (ProcessorInterface, VideoInterface, DVDInterface, EXI_Chann
 EXI_DeviceIPL including its IPL descrambler, Sram, SI and SI_DeviceGCController, DSP,
 AudioInterface, GPFifo), Source/Core/VideoCommon (CommandProcessor, PixelEngine,
 OpcodeDecoding, VertexLoaderBase), Source/Core/Core/Boot (Boot_BS2Emu, DolReader,
-ElfReader) and Source/Core/DiscIO (CISOBlob, CompressedBlob, WIABlob, WIACompression,
+ElfReader), Source/Core/VideoBackends/Software (the renderer in `gamecube/gpu/`:
+SWVertexLoader, TransformUnit, Clipper, SetupUnit, Rasterizer, Tev, TextureSampler,
+SWEfbInterface, TextureEncoder, CopyRegion), VideoCommon's TextureDecoder_Common,
+VertexLoader_* and BPFunctions, and Source/Core/DiscIO (CISOBlob, CompressedBlob, WIABlob, WIACompression,
 LaggedFibonacciGenerator; the last is CC0-1.0), Copyright Dolphin Emulator Project,
 GPL-2.0-or-later, used here under GPL-3.0. Disc images are decompressed with the pure-Rust
 crates miniz_oxide (MIT / Zlib / Apache-2.0), ruzstd (MIT), bzip2-rs (MIT / Apache-2.0)
 and lzma-rust2 (Apache-2.0).
+
+The DSP (`rust/mimesys/src/gamecube/dsp/`: core.rs, interp.rs, tables.rs) is ported from
+Dolphin's DSP LLE (Source/Core/Core/DSP: DSPCore, DSPHWInterface, DSPAccelerator,
+DSPAnalyzer, DSPStacks, DSPMemoryMap, DSPTables and Interpreter/*; Source/Core/Core/HW/DSPLLE),
+Copyright Dolphin Emulator Project, GPL-2.0-or-later, used here under GPL-3.0. Its tests
+compare every opcode against Dolphin's own DSP code compiled in a throwaway harness (not
+part of this repository). `dsp_rom.bin` and `dsp_coef.bin` are Dolphin's free replacements
+for the DSP's boot ROM and coefficient ROM (Data/Sys/GC, written by Dolphin's developers,
+GPL-2.0-or-later), not Nintendo's.

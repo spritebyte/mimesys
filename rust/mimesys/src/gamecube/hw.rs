@@ -14,10 +14,13 @@ use super::exi::Exi;
 use super::gpu::Gpu;
 use super::si::Si;
 use super::vi::Vi;
+use crate::common::cpu::gekko::jit::{GekkoJitBus, JitMem, CODE_SHIFT};
 use crate::common::cpu::gekko::GekkoBus;
 
 pub const RAM_SIZE: usize = 24 << 20;
 const RAM_MASK: u32 = (32 << 20) - 1;
+/// Watch ranges at or above this are in the locked cache (E0000000)
+pub const LC_WATCH: u32 = 0xE000_0000;
 pub const LOCKED_CACHE_SIZE: usize = 0x4_0000;
 pub const CPU_CLOCK: u64 = 486_000_000;
 
@@ -73,8 +76,19 @@ pub struct Hw {
     pub next_event: u64,
     /// what the apploader reported (the HLE boot's log)
     pub apploader_log: Vec<String>,
+    /// the last register accesses (address, value, write), for the debug report
+    pub mmio_trace: [(u32, u32, bool); 16],
+    pub mmio_trace_at: usize,
     /// unmapped accesses so far (logged, the first few)
     unmapped: u32,
+    /// one byte per RAM line (1 << CODE_SHIFT bytes): nonzero while the JIT has code from it
+    pub code: Vec<u8>,
+    /// marked lines written since the JIT last looked
+    pub code_dirty: Vec<u32>,
+    /// RAM ranges watched for writes (physical, [start, end)), and the writes seen since
+    /// the system last looked: (what wrote, physical address, bytes, the value for the CPU)
+    pub watch: Vec<(u32, u32)>,
+    pub watch_hits: Vec<(&'static str, u32, u32, Option<u64>)>,
 }
 
 impl Hw {
@@ -94,11 +108,68 @@ impl Hw {
             now: 0,
             next_event: u64::MAX,
             apploader_log: Vec::new(),
+            mmio_trace: [(0, 0, false); 16],
+            mmio_trace_at: 0,
             unmapped: 0,
+            code: vec![0; (32 << 20) >> CODE_SHIFT],
+            code_dirty: Vec::new(),
+            watch: Vec::new(),
+            watch_hits: Vec::new(),
         }
     }
 
     // ---- RAM helpers for the devices (physical addresses) ----
+
+    /// The CPU wrote `n` bytes at RAM index `i`: note a line the JIT has code from
+    #[inline]
+    fn code_write(&mut self, i: usize, n: usize) {
+        let (a, b) = (i >> CODE_SHIFT, (i + n - 1) >> CODE_SHIFT);
+        if self.code.get(a).is_some_and(|&c| c != 0) { self.code_dirty.push(a as u32); }
+        if b != a && self.code.get(b).is_some_and(|&c| c != 0) { self.code_dirty.push(b as u32); }
+    }
+
+    /// The devices' DMA into RAM since the last look: the lines with JIT code it wrote
+    fn take_dma_writes(&mut self) {
+        for (a, n) in std::mem::take(&mut self.exi.dma_log) { self.dma_wrote(a, n, "EXI DMA"); }
+        for (a, n) in std::mem::take(&mut self.dsp.dma_log) { self.dma_wrote(a, n, "ARAM DMA"); }
+        for (a, n) in std::mem::take(&mut self.dsp.core.dma_log) { self.dma_wrote(a, n, "DSP DMA"); }
+    }
+
+    /// A write to a watched range?
+    #[inline]
+    fn watched(&self, i: u32, n: u32) -> bool {
+        !self.watch.is_empty() && self.watch.iter().any(|&(lo, hi)| i < hi && i + n > lo)
+    }
+
+    #[inline]
+    fn watch_cpu(&mut self, i: usize, n: u32, v: u64) {
+        if self.watched(i as u32, n) { self.watch_hits.push(("CPU", i as u32, n, Some(v))); }
+    }
+
+    /// Bytes into the locked cache at any alignment (the Gekko stores unaligned words there
+    /// as anywhere: Metroid Prime 2 writes a pointer at E0000002)
+    fn lc_write(&mut self, a: u32, bytes: &[u8]) {
+        for (k, &b) in bytes.iter().enumerate() { self.locked_cache[(a as usize + k) & (LOCKED_CACHE_SIZE - 1)] = b; }
+    }
+
+    /// A CPU write to the locked cache (watched as E0xxxxxx; the locked cache DMA writes
+    /// through here too)
+    #[inline]
+    fn watch_lc(&mut self, a: u32, n: u32, v: u64) {
+        let a = LC_WATCH | (a & (LOCKED_CACHE_SIZE as u32 - 1));
+        if self.watched(a, n) { self.watch_hits.push(("CPU", a, n, Some(v))); }
+    }
+
+    /// A device wrote `n` bytes of RAM at `a` (physical)
+    fn dma_wrote(&mut self, a: u32, n: u32, what: &'static str) {
+        if n == 0 { return; }
+        if self.watched(a & 0x01FF_FFFF, n) { self.watch_hits.push((what, a & 0x01FF_FFFF, n, None)); }
+        let a = a as usize & ((32 << 20) - 1);
+        let last = (a + n as usize - 1).min((32 << 20) - 1);
+        for l in a >> CODE_SHIFT..=last >> CODE_SHIFT {
+            if self.code[l] != 0 { self.code_dirty.push(l as u32); }
+        }
+    }
 
     #[inline]
     pub fn ram_index(a: u32) -> usize { (a & RAM_MASK) as usize % (32 << 20) }
@@ -139,9 +210,12 @@ impl Hw {
         self.set_irq(INT_SI, si);
         self.set_irq(INT_AI, ai);
         self.set_irq(INT_DSP, dsp);
+        self.gpu.pe_tick(self.now);
         let (tok, fin) = self.gpu.pe_irqs();
         self.set_irq(INT_PE_TOKEN, tok);
         self.set_irq(INT_PE_FINISH, fin);
+        let cp = self.gpu.cp_irq();
+        self.set_irq(INT_CP, cp);
     }
 
     /// Do whatever devices have due by `now`.
@@ -149,17 +223,27 @@ impl Hw {
         self.now = now;
         self.vi.update(now, &mut self.si);
         if self.di.due.is_some_and(|t| t <= now) {
+            let mar = self.di.mar & 0x01FF_FFFF;
             let Hw { di, ram, .. } = self;
             di.complete(ram);
+            let n = (self.di.mar & 0x01FF_FFFF).wrapping_sub(mar);
+            self.dma_wrote(mar, n, "DI DMA");
         }
         self.ai.update(now);
-        self.dsp.tick(now);
-        if self.dsp.audio_due.is_some_and(|t| t <= now) {
+        let owed = std::mem::take(&mut self.ai.stream_owed);
+        if owed > 0 {
+            let s = self.di.dtk_samples(owed as usize);
+            self.ai.push_stream(&s);
+        }
+        { let Hw { dsp, ram, .. } = self; dsp.tick(now, ram); }
+        while self.dsp.audio_due.is_some_and(|t| t <= now) {
             let Hw { dsp, ram, ai, .. } = self;
             dsp.audio_dma_step(ram, ai);
         }
+        self.take_dma_writes();
         self.sync_irqs();
-        self.next_event = [self.vi.next_halfline, self.di.due.unwrap_or(u64::MAX), self.ai.next_due(), self.dsp.audio_due.unwrap_or(u64::MAX), self.dsp.aram_due()]
+        self.next_event = [self.vi.next_halfline, self.di.due.unwrap_or(u64::MAX), self.ai.next_due(), self.dsp.audio_due.unwrap_or(u64::MAX), self.dsp.aram_due(), self.dsp.next_slice,
+            self.gpu.pe_due().unwrap_or(u64::MAX)]
             .into_iter().min().unwrap();
     }
 
@@ -169,10 +253,10 @@ impl Hw {
         let o = a & 0xFFFF;
         match o {
             0x0000..=0x0FFF => self.gpu.cp_read16(o),
-            0x1000..=0x1FFF => self.gpu.pe_read16(o & 0xFFF),
+            0x1000..=0x1FFF => { self.gpu.now = self.now; self.gpu.pe_read16(o & 0xFFF) }
             0x2000..=0x2FFF => self.vi.read16(o & 0xFFF, self.now),
             0x4000..=0x4FFF => self.mi[((o & 0x7F) >> 1) as usize],
-            0x5000..=0x5FFF => self.dsp.read16(o & 0xFFF, &mut self.ai),
+            0x5000..=0x5FFF => { let Hw { dsp, ai, ram, now, .. } = self; dsp.read16(o & 0xFFF, ai, ram, *now) }
             0x3000..=0x3FFF | 0x6000..=0x6FFF => {
                 let w = self.mmio_read32(a & !3);
                 if a & 2 == 0 { (w >> 16) as u16 } else { w as u16 }
@@ -184,7 +268,7 @@ impl Hw {
     fn mmio_write16(&mut self, a: u32, v: u16) {
         let o = a & 0xFFFF;
         match o {
-            0x0000..=0x0FFF => { let Hw { gpu, ram, .. } = self; gpu.cp_write16(o, v, ram); }
+            0x0000..=0x0FFF => { let Hw { gpu, ram, now, .. } = self; gpu.now = *now; gpu.cp_write16(o, v, ram); }
             0x1000..=0x1FFF => self.gpu.pe_write16(o & 0xFFF, v),
             0x2000..=0x2FFF => self.vi.write16(o & 0xFFF, v, self.now),
             0x4000..=0x4FFF => self.mi[((o & 0x7F) >> 1) as usize] = v,
@@ -264,10 +348,23 @@ impl Hw {
         self.after_write();
     }
 
+    fn trace(&mut self, a: u32, v: u32, write: bool) {
+        self.mmio_trace[self.mmio_trace_at] = (a, v, write);
+        self.mmio_trace_at = (self.mmio_trace_at + 1) % self.mmio_trace.len();
+    }
+
+    /// The last register accesses, oldest first
+    pub fn mmio_trace_lines(&self) -> Vec<String> {
+        (0..self.mmio_trace.len()).map(|k| self.mmio_trace[(self.mmio_trace_at + k) % self.mmio_trace.len()])
+            .filter(|t| t.0 != 0)
+            .map(|(a, v, w)| format!("{} {a:08X} {v:X}", if w { "W" } else { "R" })).collect()
+    }
+
     fn after_write(&mut self) {
         self.sync_irqs();
         // (a register write can bring a device's due time forward)
-        let d = self.di.due.unwrap_or(u64::MAX).min(self.dsp.audio_due.unwrap_or(u64::MAX)).min(self.ai.next_due()).min(self.dsp.aram_due());
+        let d = self.di.due.unwrap_or(u64::MAX).min(self.dsp.audio_due.unwrap_or(u64::MAX)).min(self.ai.next_due()).min(self.dsp.aram_due())
+            .min(self.gpu.pe_due().unwrap_or(u64::MAX));
         if d < self.next_event { self.next_event = d; }
     }
 
@@ -283,14 +380,19 @@ impl Hw {
     }
 
     fn gather_pipe(&mut self, bytes: &[u8]) {
-        let Hw { gpu, ram, pi, .. } = self;
+        let Hw { gpu, ram, pi, now, .. } = self;
+        gpu.now = *now;
         gpu.gather(bytes, ram, pi);
         self.sync_irqs();
+        if let Some(t) = self.gpu.pe_due() { self.next_event = self.next_event.min(t); }
     }
 }
 
 #[inline]
 fn region(a: u32) -> u32 { a >> 24 }
+
+/// An EFB access address: (x, y, depth)
+fn efb_xy(a: u32) -> (usize, usize, bool) { ((a >> 2 & 0x3FF) as usize, (a >> 12 & 0x3FF) as usize, a >> 22 & 1 != 0) }
 
 impl GekkoBus for Hw {
     fn read8(&mut self, a: u32) -> u8 {
@@ -304,7 +406,7 @@ impl GekkoBus for Hw {
     fn read16(&mut self, a: u32) -> u16 {
         match region(a) {
             0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => { let i = Self::ram_index(a); u16::from_be_bytes([self.ram[i], self.ram[Self::ram_index(a + 1)]]) }
-            0x0C | 0xCC => self.mmio_read16(a),
+            0x0C | 0xCC => { let v = self.mmio_read16(a); self.trace(a, v as u32, false); v }
             0xE0 => { let i = (a as usize) & (LOCKED_CACHE_SIZE - 1); u16::from_be_bytes([self.locked_cache[i], self.locked_cache[(i + 1) & (LOCKED_CACHE_SIZE - 1)]]) }
             _ => self.unmapped_read(a) as u16,
         }
@@ -315,26 +417,34 @@ impl GekkoBus for Hw {
                 let i = Self::ram_index(a);
                 if i + 4 <= self.ram.len() { u32::from_be_bytes(self.ram[i..i + 4].try_into().unwrap()) } else { (self.read16(a) as u32) << 16 | self.read16(a + 2) as u32 }
             }
-            0x0C | 0xCC => self.mmio_read32(a),
-            0xE0 => { let i = (a as usize) & (LOCKED_CACHE_SIZE - 4); u32::from_be_bytes(self.locked_cache[i..i + 4].try_into().unwrap()) }
-            0x08 | 0xC8 => 0, // EFB peeks: stage 3
+            0x0C | 0xCC => { let v = self.mmio_read32(a); self.trace(a, v, false); v }
+            0xE0 => u32::from_be_bytes(std::array::from_fn(|k| self.locked_cache[(a as usize + k) & (LOCKED_CACHE_SIZE - 1)])),
+            0x08 | 0xC8 => { let (x, y, z) = efb_xy(a); self.gpu.flush(&self.ram); self.gpu.efb.peek(x, y, z, self.gpu.bp_regs[0x43] & 7) }
             _ => self.unmapped_read(a),
         }
     }
     fn write8(&mut self, a: u32, v: u8) {
         match region(a) {
-            0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => self.ram[Self::ram_index(a)] = v,
+            0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => { let i = Self::ram_index(a); self.code_write(i, 1); self.watch_cpu(i, 1, v as u64); self.ram[i] = v }
             0x0C | 0xCC if a & 0xFFFF >= 0x8000 => self.gather_pipe(&[v]),
-            0xE0 => self.locked_cache[(a as usize) & (LOCKED_CACHE_SIZE - 1)] = v,
+            0xE0 => { self.watch_lc(a, 1, v as u64); self.locked_cache[(a as usize) & (LOCKED_CACHE_SIZE - 1)] = v }
             _ => self.unmapped_write(a, v as u32),
         }
     }
     fn write16(&mut self, a: u32, v: u16) {
         match region(a) {
-            0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => { let b = v.to_be_bytes(); self.ram[Self::ram_index(a)] = b[0]; self.ram[Self::ram_index(a + 1)] = b[1]; }
+            0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => {
+                let (i, j) = (Self::ram_index(a), Self::ram_index(a + 1));
+                self.code_write(i, 1);
+                self.code_write(j, 1);
+                self.watch_cpu(i, 2, v as u64);
+                let b = v.to_be_bytes();
+                self.ram[i] = b[0];
+                self.ram[j] = b[1];
+            }
             0x0C | 0xCC if a & 0xFFFF >= 0x8000 => self.gather_pipe(&v.to_be_bytes()),
-            0x0C | 0xCC => self.mmio_write16(a, v),
-            0xE0 => { let i = (a as usize) & (LOCKED_CACHE_SIZE - 2); self.locked_cache[i..i + 2].copy_from_slice(&v.to_be_bytes()); }
+            0x0C | 0xCC => { self.trace(a, v as u32, true); self.mmio_write16(a, v) }
+            0xE0 => { self.watch_lc(a, 2, v as u64); self.lc_write(a, &v.to_be_bytes()); }
             _ => self.unmapped_write(a, v as u32),
         }
     }
@@ -342,12 +452,12 @@ impl GekkoBus for Hw {
         match region(a) {
             0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => {
                 let i = Self::ram_index(a);
-                if i + 4 <= self.ram.len() { self.ram[i..i + 4].copy_from_slice(&v.to_be_bytes()); } else { self.write16(a, (v >> 16) as u16); self.write16(a + 2, v as u16); }
+                if i + 4 <= self.ram.len() { self.code_write(i, 4); self.watch_cpu(i, 4, v as u64); self.ram[i..i + 4].copy_from_slice(&v.to_be_bytes()); } else { self.write16(a, (v >> 16) as u16); self.write16(a + 2, v as u16); }
             }
             0x0C | 0xCC if a & 0xFFFF >= 0x8000 => self.gather_pipe(&v.to_be_bytes()),
-            0x0C | 0xCC => self.mmio_write32(a, v),
-            0xE0 => { let i = (a as usize) & (LOCKED_CACHE_SIZE - 4); self.locked_cache[i..i + 4].copy_from_slice(&v.to_be_bytes()); }
-            0x08 | 0xC8 => {} // EFB pokes: stage 3
+            0x0C | 0xCC => { self.trace(a, v, true); self.mmio_write32(a, v) }
+            0xE0 => { self.watch_lc(a, 4, v as u64); self.lc_write(a, &v.to_be_bytes()); }
+            0x08 | 0xC8 => { let (x, y, z) = efb_xy(a); self.gpu.flush(&self.ram); let f = self.gpu.bp_regs[0x43] & 7; self.gpu.efb.poke(x, y, z, v, f) }
             _ => self.unmapped_write(a, v),
         }
     }
@@ -358,4 +468,19 @@ impl GekkoBus for Hw {
         }
     }
     fn external_interrupt(&self) -> bool { self.pi.cause & self.pi.mask & !INT_RST_BUTTON != 0 }
+    fn reset_gather_pipe(&mut self) { self.gpu.reset_gather_pipe(); }
+}
+
+impl GekkoJitBus for Hw {
+    fn jit_mem(&mut self) -> Option<JitMem> { Some(JitMem { ram: self.ram.as_mut_ptr(), code: self.code.as_ptr() }) }
+    fn set_now(&mut self, now: u64) { self.now = now; }
+    fn jit_code(&mut self, line: u32) { self.code[line as usize] = 1; }
+    fn jit_uncode(&mut self, line: u32) { self.code[line as usize] = 0; }
+    fn jit_dirty(&mut self, out: &mut Vec<u32>) {
+        self.take_dma_writes();
+        out.append(&mut self.code_dirty);
+    }
+    fn jit_any_dirty(&self) -> bool {
+        !self.code_dirty.is_empty() || !self.exi.dma_log.is_empty() || !self.dsp.dma_log.is_empty() || !self.dsp.core.dma_log.is_empty()
+    }
 }

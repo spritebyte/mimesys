@@ -5,11 +5,11 @@ use super::fpu::{approx_recip, approx_rsqrt, convert_to_double, convert_to_singl
 use super::{Gekko, GekkoBus, Inst, EXC_DSI, HID2_LSQE, PROG_ILLEGAL, SPR_GQR0};
 
 /// 2^-n for n = 0..31, then 2^32 .. 2^1 (the 6-bit signed scale of a load)
-fn dequantize_scale(s: u32) -> f32 {
+pub(super) fn dequantize_scale(s: u32) -> f32 {
     if s < 32 { 1.0 / (1u64 << s) as f32 } else { (1u64 << (64 - s)) as f32 }
 }
 
-fn quantize_scale(s: u32) -> f32 {
+pub(super) fn quantize_scale(s: u32) -> f32 {
     if s < 32 { (1u64 << s) as f32 } else { 1.0 / (1u64 << (64 - s)) as f32 }
 }
 
@@ -145,6 +145,18 @@ impl Gekko {
         let ea = if update || i.ra() != 0 { self.gpr[i.ra()].wrapping_add(self.gpr[i.rb()]) } else { self.gpr[i.rb()] };
         if x & 1 == 0 { self.dequantize(bus, ea, i.ps_ix(), i.rd(), i.ps_wx()) } else { self.quantize(bus, ea, i.ps_ix(), i.rs(), i.ps_wx()) }
         if update && self.exceptions & EXC_DSI == 0 { self.gpr[i.ra()] = ea; }
+    }
+
+    /// A quantised load / store (any of psq_l / psq_st and their forms) at `ea`, without
+    /// the update of rA (the JIT's helper)
+    pub(super) fn psq_at<B: GekkoBus>(&mut self, bus: &mut B, i: Inst, ea: u32) {
+        let (gqr, w, load) = if i.opcd() == 4 {
+            let x = i.subop10() & 0x3F;
+            (i.ps_ix(), i.ps_wx(), x & 1 == 0)
+        } else {
+            (i.ps_i(), i.ps_w(), i.opcd() < 60)
+        };
+        if load { self.dequantize(bus, ea, gqr, i.rd(), w) } else { self.quantize(bus, ea, gqr, i.rs(), w) }
     }
 
     fn dequantize<B: GekkoBus>(&mut self, bus: &mut B, ea: u32, gqr: usize, d: usize, w: bool) {

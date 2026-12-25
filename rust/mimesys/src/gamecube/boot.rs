@@ -9,6 +9,7 @@ use crate::common::cpu::gekko::*;
 
 /// the apploader's report function: a blr, its calls logged
 const REPORT: u32 = 0x8130_0000;
+const RFI: u32 = 0x4C00_0064;
 /// (Dolphin's console type: the latest devkit, so OSReport goes to the UART)
 const CONSOLE_TYPE: u32 = 0x1000_0006;
 
@@ -36,7 +37,7 @@ pub fn setup_memory(hw: &mut Hw, cpu: &mut Gekko, pal: bool) {
     hw.set_ram32(0xD0, 0x0100_0000); // ARAM size
     hw.set_ram32(0xF8, 0x09A7_EC80); // bus clock
     hw.set_ram32(0xFC, 0x1CF7_C580); // CPU clock
-    for v in [0x300u32, 0x800, 0xC00] { hw.set_ram32(v, 0x4C00_0064); }
+    for v in [0x300u32, 0x800, 0xC00] { hw.set_ram32(v, RFI); }
     // the time base from the real time (seconds since 2000 x 40.5 MHz)
     let tb = hw.exi.ipl.rtc() as u64 * 40_500_000;
     hw.set_ram32(0x30D8, (tb >> 32) as u32);
@@ -55,9 +56,11 @@ fn run_function(cpu: &mut Gekko, hw: &mut Hw, addr: u32) -> Result<(), String> {
         cpu.step(hw);
         n += 1;
         if n > 500_000_000 { return Err(format!("the apploader didn't return (stuck at {:08X})", cpu.pc)); }
-        // (in an exception vector: the IPL's low memory only has rfi there)
-        if cpu.pc >= 0xFFF0_0000 || (cpu.pc != 0 && cpu.pc < 0x3000) {
-            return Err(format!("the apploader crashed (exception at {:08X}, SRR0 {:08X})", cpu.pc, cpu.spr[SPR_SRR0]));
+        // An exception: the IPL leaves rfi at the DSI, FPU and syscall vectors (apploaders
+        // use sc), so those return; any other vector has nothing there.
+        if cpu.pc >= 0xFFF0_0000 || (cpu.pc != 0 && cpu.pc < 0x3000 && hw.ram32(cpu.pc) != RFI) {
+            return Err(format!("the apploader crashed (exception at {:08X}, SRR0 {:08X}, SRR1 {:08X})",
+                cpu.pc, cpu.spr[SPR_SRR0], cpu.spr[SPR_SRR1]));
         }
     }
     Ok(())
@@ -214,6 +217,8 @@ pub fn boot_executable(cpu: &mut Gekko, hw: &mut Hw, data: &[u8]) -> Result<u32,
     setup_memory(hw, cpu, false);
     hw.vi.preset(true);
     let entry = if data.starts_with(b"\x7FELF") { load_elf(hw, data)? } else { load_dol(hw, data)? };
+    // a stack (homebrew's crt0 sets its own; as Dolphin's executable boot)
+    cpu.gpr[1] = 0x816F_FFF0;
     crate::dlog!("GC boot: executable, entry {entry:08X}");
     Ok(entry)
 }

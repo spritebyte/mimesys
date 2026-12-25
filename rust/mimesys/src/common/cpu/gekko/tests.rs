@@ -500,6 +500,35 @@ fn bats_translate_and_faults_raise_dsi() {
 }
 
 #[test]
+fn faults_are_counted_with_where_they_happened() {
+    let mut c = Gekko::new();
+    let mut bus = Ram::new(0x20_0000);
+    c.pc = 0x100;
+    c.msr |= MSR_DR;
+    c.gpr[1] = 0x4000_0010;
+    c.spr[SPR_LR] = 0x8000_4444;
+    c.execute(&mut bus, Inst(d(32, 5, 1, 8)));
+    assert_eq!(c.faults, 0, "counted when taken");
+    assert!(c.check_exceptions());
+    assert_eq!((c.faults, c.last_fault), (1, (0x300, 0x100, 0x4000_0018, 0x4000_0010, 0x8000_4444)));
+    // an interrupt, a decrementer or FP unavailable is no fault
+    c.msr |= MSR_EE;
+    c.exceptions |= EXC_EXTERNAL;
+    assert!(c.check_exceptions());
+    c.exceptions |= EXC_FPU_UNAVAILABLE;
+    assert!(c.check_exceptions());
+    assert_eq!(c.faults, 1);
+    c.exceptions |= EXC_PROGRAM;
+    c.check_exceptions();
+    c.exceptions |= EXC_ALIGNMENT;
+    c.check_exceptions();
+    c.exceptions |= EXC_ISI;
+    c.check_exceptions();
+    assert_eq!(c.faults, 4);
+    assert_eq!(c.last_fault.0, 0x400);
+}
+
+#[test]
 fn the_page_table_translates_and_marks_referenced_changed() {
     let mut c = Gekko::new();
     let mut bus = Ram::new(0x20_0000);

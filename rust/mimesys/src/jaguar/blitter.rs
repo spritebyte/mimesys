@@ -36,6 +36,8 @@ pub struct Blitter {
     pub b_z: [u32; 4],  // 0x8C=Z3, 0x90=Z2, 0x94=Z1, 0x98=Z0 (stored as [Z0, Z1, Z2, Z3])
 
     #[serde(skip)]
+    pub busy_cycles: u32,
+    #[serde(skip)]
     pub cmds_executed: u32,
     #[serde(skip)]
     pub trace: bool,
@@ -202,7 +204,7 @@ impl Blitter {
             0x0C => self.a1_pixel,
             0x18 => self.a1_fpixel,
             0x30 => self.a2_pixel,
-            0x38 => 0x0000_0001, // B_CMD status read: bit 0 = 1 (idle)
+            0x38 => if self.busy_cycles == 0 { 0x0000_0001 } else { 0x0000_0000 },
             _ => 0,
         }
     }
@@ -266,7 +268,7 @@ impl Blitter {
             return;
         }
    let dst_base = if (self.b_cmd & (1 << 11)) != 0 { self.a2_base } else { self.a1_base };
-if self.trace && self.trace_count < 40 && (0x08B000..=0x0D0000).contains(&dst_base) {
+if self.trace && self.trace_count < 30 && (0x09C000..=0x0D0000).contains(&dst_base) {
     self.trace_count += 1;
     println!(
         "BLIT #{:02} cmd={:08X} cnt={:08X} patd={:016X} srcd={:016X}\n  A1 base={:06X} flg={:08X} px={:08X} fpx={:08X} step={:08X} fstep={:08X} inc={:08X} finc={:08X} clip={:08X}\n  A2 base={:06X} flg={:08X} px={:08X} step={:08X} mask={:08X}",
@@ -277,11 +279,10 @@ if self.trace && self.trace_count < 40 && (0x08B000..=0x0D0000).contains(&dst_ba
     );
 }
 
-
-
         let cmd = self.b_cmd;
         let srcen    = (cmd & (1 << 0)) != 0;
         let srcenz   = (cmd & (1 << 1)) != 0;
+        let srcenx   = (cmd & (1 << 2)) != 0;
         let dsten    = (cmd & (1 << 3)) != 0;
         let dstenz   = (cmd & (1 << 4)) != 0;
         let dstwrz   = (cmd & (1 << 5)) != 0;
@@ -346,6 +347,8 @@ if self.trace && self.trace_count < 40 && (0x08B000..=0x0D0000).contains(&dst_ba
         let mut bit_idx = 0u32;
 
         for _outer in 0..outer_init {
+            let start_a1_ix = a1_x >> 16;
+            let start_a2_ix = a2_x as i64;
             for _inner in 0..inner_init {
                 let ix1 = (a1_x >> 16) as i32;
                 let iy1 = (a1_y >> 16) as i32;
@@ -522,25 +525,92 @@ if self.trace && self.trace_count < 40 && (0x08B000..=0x0D0000).contains(&dst_ba
                 }
             }
 
-            // Phrase-mode end-of-span alignment before outer step
-            if a1p.xadd == 0 {
-                let mut ix = a1_x >> 16;
-                let ppp = a1p.px_per_phrase as i64;
-                let rem = ix.rem_euclid(ppp);
+            // Phrase-mode end-of-span alignment before outer step.
+            // On Tom hardware, a phrase-mode source advances by 1 phrase per destination phrase
+            // (plus 1 extra pre-read phrase when SRCENX is set), not merely `inner_init` pixels.
+            if dstp.xadd == 0 {
+                let dst_ppp = dstp.px_per_phrase as i64;
+                let start_dst_x = if dsta2 { start_a2_ix } else { start_a1_ix };
+                let p_first = start_dst_x.div_euclid(dst_ppp);
+                let last_dst_x = if dstp.xsign_sub {
+                    start_dst_x - (inner_init as i64 - 1)
+                } else {
+                    start_dst_x + (inner_init as i64 - 1)
+                };
+                let p_last = last_dst_x.div_euclid(dst_ppp);
+                let num_dst_phrases = if dstp.xsign_sub {
+                    p_first - p_last + 1
+                } else {
+                    p_last - p_first + 1
+                };
+                let end_dst_x = if dstp.xsign_sub {
+                    (p_first - num_dst_phrases) * dst_ppp
+                } else {
+                    (p_first + num_dst_phrases) * dst_ppp
+                };
+
+                if dsta2 {
+                    a2_x = end_dst_x as i32;
+                    if a2p.a2_window {
+                        a2_x &= a2_mask_x;
+                    }
+                } else {
+                    a1_x = (end_dst_x << 16) | (a1_x & 0xFFFF);
+                }
+
+                if (srcen || srcenz) && srcp.xadd == 0 {
+                    let src_ppp = srcp.px_per_phrase as i64;
+                    let end_src_x = if srcp.bpp == dstp.bpp {
+                        let start_src_x = if dsta2 { start_a1_ix } else { start_a2_ix };
+                        let s_first = start_src_x.div_euclid(src_ppp);
+                        let num_src_phrases = num_dst_phrases + if srcenx { 1 } else { 0 };
+                        if srcp.xsign_sub {
+                            (s_first - num_src_phrases) * src_ppp
+                        } else {
+                            (s_first + num_src_phrases) * src_ppp
+                        }
+                    } else {
+                        let cur_src_x = if dsta2 { a1_x >> 16 } else { a2_x as i64 };
+                        let rem = cur_src_x.rem_euclid(src_ppp);
+                        if rem == 0 {
+                            cur_src_x
+                        } else if srcp.xsign_sub {
+                            cur_src_x - rem
+                        } else {
+                            cur_src_x + (src_ppp - rem)
+                        }
+                    };
+
+                    if dsta2 {
+                        a1_x = (end_src_x << 16) | (a1_x & 0xFFFF);
+                    } else {
+                        a2_x = end_src_x as i32;
+                        if a2p.a2_window {
+                            a2_x &= a2_mask_x;
+                        }
+                    }
+                }
+            } else if (srcen || srcenz) && srcp.xadd == 0 {
+                let src_ppp = srcp.px_per_phrase as i64;
+                let cur_src_x = if dsta2 { a1_x >> 16 } else { a2_x as i64 };
+                let rem = cur_src_x.rem_euclid(src_ppp);
                 if rem != 0 {
-                    ix = if a1p.xsign_sub { ix - rem } else { ix + (ppp - rem) };
-                    a1_x = (ix << 16) | (a1_x & 0xFFFF);
+                    let end_src_x = if srcp.xsign_sub {
+                        cur_src_x - rem
+                    } else {
+                        cur_src_x + (src_ppp - rem)
+                    };
+                    if dsta2 {
+                        a1_x = (end_src_x << 16) | (a1_x & 0xFFFF);
+                    } else {
+                        a2_x = end_src_x as i32;
+                        if a2p.a2_window {
+                            a2_x &= a2_mask_x;
+                        }
+                    }
                 }
             }
 
-            if a2p.xadd == 0 {
-                let ppp = a2p.px_per_phrase as i32;
-                let rem = a2_x.rem_euclid(ppp);
-                if rem != 0 {
-                    a2_x = if a2p.xsign_sub { a2_x - rem } else { a2_x + (ppp - rem) };
-                }
-            }
-            let _ = (src_phrase_mode, src_ppp);
 
             // Outer-loop pointer updates
             if upda1 {
@@ -565,5 +635,25 @@ if self.trace && self.trace_count < 40 && (0x08B000..=0x0D0000).contains(&dst_ba
         self.a1_pixel = (((a1_y >> 16) as u16 as u32) << 16) | ((a1_x >> 16) as u16 as u32);
         self.a1_fpixel = (((a1_y & 0xFFFF) as u32) << 16) | ((a1_x & 0xFFFF) as u32);
         self.a2_pixel = ((a2_y as u16 as u32) << 16) | (a2_x as u16 as u32);
+
+        // Model Tom Blitter busy time (26.59 MHz RISC cycles)
+        let ops = if dst_phrase_mode {
+            let ppp = dstp.px_per_phrase.max(1) as u64;
+            ((inner_init as u64 + ppp - 1) / ppp) * (outer_init as u64)
+        } else {
+            (inner_init as u64) * (outer_init as u64)
+        };
+        let mut cycles_per_op = 2u64; // destination write
+        if srcen { cycles_per_op += 2; }
+        if dsten { cycles_per_op += 2; }
+        if srcenz { cycles_per_op += 1; }
+        if dstenz || dstwrz { cycles_per_op += 1; }
+        self.busy_cycles = (ops * cycles_per_op).min(250_000) as u32;
+
+    }
+
+    #[inline]
+    pub fn tick(&mut self, risc_cycles: u32) {
+        self.busy_cycles = self.busy_cycles.saturating_sub(risc_cycles);
     }
 }

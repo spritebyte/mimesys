@@ -260,6 +260,19 @@ func _rebuild() -> void:
 		p2dbg.toggled.connect(func(on): _put("ps2_debug", on))
 		_row("Debug", p2dbg)
 
+	# GameCube: the debug log (debug_gc.log)
+	if sys == "gc":
+		var gdbg := CheckBox.new()
+		gdbg.text = "Debug log: the CPU and chips every 5 s (debug_gc.log; next load). The boot, the apploader's and the game's own messages are always logged."
+		gdbg.button_pressed = _opt("gc_debug")
+		gdbg.toggled.connect(func(on): _put("gc_debug", on))
+		_row("Debug", gdbg)
+		var gdump := CheckBox.new()
+		gdump.text = "Save a frame (gc_frame_1.bin, _2... next to the log) each time this is ticked on"
+		gdump.button_pressed = _opt("gc_dump_frame")
+		gdump.toggled.connect(func(on): _put("gc_dump_frame", on))
+		_row("Debug", gdump)
+
 	# Saturn: the debug log (debug_saturn.log)
 	if sys == "saturn":
 		var sdbg := CheckBox.new()
@@ -423,7 +436,7 @@ func _rebuild() -> void:
 		_row("Game Boy Color boot ROM" if sys == "gb" else "BIOS file", bios)
 		if sys in AppSettings.BIOS_OPTIONAL:
 			var skip := CheckBox.new()
-			skip.text = "Skip the boot animation" if sys == "gb" else "Skip boot ROM (start the game directly)"
+			skip.text = "Skip the boot animation" if sys == "gb" else ("Don't use the IPL (it only adds its fonts)" if sys == "gc" else "Skip boot ROM (start the game directly)")
 			skip.button_pressed = _opt("skip_bios")
 			skip.toggled.connect(func(on): _put("skip_bios", on))
 			_row("", skip)

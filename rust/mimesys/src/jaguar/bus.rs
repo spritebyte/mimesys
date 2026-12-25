@@ -74,6 +74,14 @@ pub struct JaguarBus {
     pub vbb: u16,
     pub op_waiting_obf: bool,
     pub hp: u16,
+    #[serde(skip)]
+    pub watch_on: bool,
+    #[serde(skip)]
+    pub watch_hits: u32,
+    #[serde(skip)]
+    pub watch_tag: u8, // 0=68k, 1=GPU, 2=DSP, 3=Blitter
+    #[serde(skip)]
+    pub watch_68k_pc: u32,
 }
 
 impl JaguarBus {
@@ -115,6 +123,10 @@ impl JaguarBus {
             vbb: 0,
             op_waiting_obf: false,
             hp: 0,
+            watch_on: false,
+            watch_hits: 0,
+            watch_tag: 0, // 0=68k, 1=GPU, 2=DSP, 3=Blitter
+            watch_68k_pc: 0,
         }
     }
 
@@ -282,7 +294,10 @@ impl JaguarBus {
                     let val = ((self.blitter_hi_latch as u32) << 16) | (v as u32);
                     if self.blitter.write_reg32((off - 0x2200) & !3, val) {
                         let mut b = self.blitter;
+                        let prev = self.watch_tag;
+                        self.watch_tag = 3;
                         b.execute(self);
+                        self.watch_tag = prev;
                         self.blitter = b;
                     }
                 }
@@ -447,7 +462,10 @@ impl JaguarBus {
             0xF02200..=0xF0229C => {
                 if self.blitter.write_reg32(a - 0xF02200, v) {
                     let mut b = self.blitter;
+                    let prev = self.watch_tag;
+                    self.watch_tag = 3;
                     b.execute(self);
+                    self.watch_tag = prev;
                     self.blitter = b;
                 }
             }
@@ -468,6 +486,7 @@ impl JaguarBus {
     }
 
     pub fn tick_timers(&mut self, risc_cycles: u32) {
+        self.blitter.tick(risc_cycles);
         // Tom PIT (0xF00050/0xF00052) -> GPU IRQ 4 + INT_PIT
         if self.pit0 != 0 {
             let period = ((self.pit0 as i64) + 1) * ((self.pit1 as i64) + 1);
@@ -557,7 +576,23 @@ impl M68kBus for JaguarBus {
     fn write_byte(&mut self, addr: u32, v: u8) {
         let a = addr & 0x00FF_FFFF;
         match a {
-            0x000000..=0x1FFFFF if self.romhi() => self.dram[a as usize] = v,
+            0x000000..=0x1FFFFF if self.romhi() => {
+                self.dram[a as usize] = v;
+                if self.watch_on && self.watch_hits < 16 {
+    let in_head = (0x0A3B20..0x0A4800).contains(&a)
+        || (0x0AA888..0x0AB500).contains(&a)
+        || (0x0B8358..0x0B9200).contains(&a)
+        || (0x0C5E28..0x0C6800).contains(&a);
+    if in_head {
+        self.watch_hits += 1;
+        let who = match self.watch_tag { 0 => "68K", 1 => "GPU", 2 => "DSP", _ => "BLIT" };
+        println!(
+            "WATCH #{:02} [{who}] addr={a:06X} val={v:04X} pc68={:06X} gpu_pc={:06X}",
+            self.watch_hits, self.watch_68k_pc, self.gpu.pc
+        );
+    }
+}
+            }
             0x800000..=0x9FFFFF if !self.romhi() => self.dram[(a - 0x800000) as usize] = v,
             0xF03000..=0xF03FFF | 0xF0B000..=0xF0BFFF => self.gpu_ram[(a & 0x0FFF) as usize] = v,
             0xF14800..=0xF14FFF => self.jerry.eeprom.clock_bit(v as u16),
@@ -599,6 +634,20 @@ impl M68kBus for JaguarBus {
                 let b = v.to_be_bytes();
                 self.dram[i] = b[0];
                 self.dram[i + 1] = b[1];
+if self.watch_on && self.watch_hits < 16 {
+    let in_head = (0x0A3B20..0x0A4800).contains(&a)
+        || (0x0AA888..0x0AB500).contains(&a)
+        || (0x0B8358..0x0B9200).contains(&a)
+        || (0x0C5E28..0x0C6800).contains(&a);
+    if in_head {
+        self.watch_hits += 1;
+        let who = match self.watch_tag { 0 => "68K", 1 => "GPU", 2 => "DSP", _ => "BLIT" };
+        println!(
+            "WATCH #{:02} [{who}] addr={a:06X} val={v:04X} pc68={:06X} gpu_pc={:06X}",
+            self.watch_hits, self.watch_68k_pc, self.gpu.pc
+        );
+    }
+}                
             }
             0x800000..=0x9FFFFE if !self.romhi() => {
                 let i = (a - 0x800000) as usize;

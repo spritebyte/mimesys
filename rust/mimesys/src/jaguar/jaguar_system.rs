@@ -106,6 +106,9 @@ impl JaguarSystem {
             let mut budget = CYCLES_PER_HALF_LINE;
             while budget > 0 {
                 self.cpu.ipl = self.bus.cpu_ipl();
+                self.bus.watch_tag = 0;
+if self.bus.watch_on { self.bus.watch_68k_pc = self.cpu.instruction_pc(); }
+
                 let used = self.cpu.step(&mut self.bus) as i32;
                 budget -= used;
                 self.total_68k_cycles += used as u64;
@@ -116,12 +119,14 @@ impl JaguarSystem {
                 if self.bus.gpu.running() {
                     let mut g = 0u32;
                     while g < risc_budget && self.bus.gpu.running() {
+                        self.bus.watch_tag = 1;
                         g += jrisc::step::<false>(&mut self.bus);
                     }
                 }
                 if self.bus.dsp.running() {
                     let mut d = 0u32;
                     while d < risc_budget && self.bus.dsp.running() {
+                        self.bus.watch_tag = 2;
                         d += jrisc::step::<true>(&mut self.bus);
                     }
                 }
@@ -138,14 +143,18 @@ impl JaguarSystem {
         }
     }
 
-    #[cfg(test)]
-    fn step_frame_trace_dsp2(&mut self, trace: &mut Vec<String>, done: &mut bool) {
+        #[cfg(test)]
+    fn step_frame_diag_tear(&mut self, log: bool) {
         self.bus.jerry.audio_samples.clear();
         self.op.begin_frame();
 
+        let fnum = self.frame + 1;
+        let mut loop2_iters = 0u32;
+        let mut prev_dirty = self.bus.read16(0x0000_46C8);
+
         for half_line in 0..NTSC_HALF_LINES {
             self.bus.vc = half_line;
-            if (half_line & 1) == (self.bus.vdb & 1) {
+            if (half_line & 1) == 0 {
                 self.op.process_scanline(&mut self.bus, half_line);
             }
             if half_line == self.bus.vi {
@@ -155,9 +164,36 @@ impl JaguarSystem {
             let mut budget = CYCLES_PER_HALF_LINE;
             while budget > 0 {
                 self.cpu.ipl = self.bus.cpu_ipl();
+                let pc = self.cpu.instruction_pc();
+                if log {
+                    match pc {
+                        0x015D04 => println!("  f{fnum} hl={half_line:3} 015D04 (start loop1)"),
+                        0x015D4A => println!("  f{fnum} hl={half_line:3} 015D4A (start loop2)"),
+                        0x015D70 => loop2_iters += 1,
+                        0x015D88 => println!("  f{fnum} hl={half_line:3} 015D88 (end loop2, iters={loop2_iters})"),
+                        0x015DCE => println!("  f{fnum} hl={half_line:3} 015DCE (end loop3)"),
+                        _ => {}
+                    }
+                }
                 let used = self.cpu.step(&mut self.bus) as i32;
                 budget -= used;
                 self.total_68k_cycles += used as u64;
+
+                if log {
+                    let cur_dirty = self.bus.read16(0x0000_46C8);
+                    if prev_dirty == 0 && cur_dirty != 0 {
+                        println!("  f{fnum} hl={half_line:3} DIRTY_SET -> {cur_dirty:04X} by pc68={pc:06X}");
+                        let start = pc.saturating_sub(0x28) & !1;
+                        for a in (start..start + 0x60).step_by(16) {
+                            print!("    {a:06X}:");
+                            for o in (0..16u32).step_by(2) {
+                                print!(" {:04X}", self.bus.read16(a + o));
+                            }
+                            println!();
+                        }
+                    }
+                    prev_dirty = cur_dirty;
+                }
 
                 let risc_budget = (used * 2) as u32;
                 self.bus.tick_timers(risc_budget);
@@ -171,35 +207,9 @@ impl JaguarSystem {
                 if self.bus.dsp.running() {
                     let mut d = 0u32;
                     while d < risc_budget && self.bus.dsp.running() {
-                        if !*done && self.bus.dsp.starts == 2 {
-                            let pc = self.bus.dsp.pc;
-                            let ins = self.bus.read16(pc);
-                            let b = self.bus.dsp.bank();
-                            let r1 = ((ins >> 5) & 0x1F) as usize;
-                            let r2 = (ins & 0x1F) as usize;
-                            trace.push(format!(
-                                "  #{:4} {pc:06X}: {ins:04X} (op={:2} r1={:2}[{:08X}] r2={:2}[{:08X}] flg={:X})",
-                                trace.len(), ins >> 10, r1, self.bus.dsp.regs[b][r1],
-                                r2, self.bus.dsp.regs[b][r2], self.bus.dsp.flags & 0xF
-                            ));
-                        }
                         d += jrisc::step::<true>(&mut self.bus);
-                        if !*done && self.bus.dsp.starts == 2 && !self.bus.dsp.running() {
-                            *done = true;
-                            println!(
-                                "=== DSP #2 HALTED after {} steps (68K PC={:06X} F1B9D8={:08X}) ===",
-                                trace.len(), self.cpu.instruction_pc(), self.bus.read32(0x00F1B9D8)
-                            );
-                            let head = trace.len().min(24);
-                            println!("--- FIRST {head} ---");
-                            for line in &trace[..head] { println!("{line}"); }
-                            let tail_start = trace.len().saturating_sub(48).max(head);
-                            println!("--- LAST {} ---", trace.len() - tail_start);
-                            for line in &trace[tail_start..] { println!("{line}"); }
-                        }
                     }
                 }
-
                 self.bus.hc = (((CYCLES_PER_HALF_LINE - budget).max(0)) as u16) & 0x3FF;
             }
         }
@@ -208,6 +218,9 @@ impl JaguarSystem {
         self.convert_rgba();
         self.resample_audio();
     }
+
+
+
 
 
     fn convert_rgba(&mut self) {
@@ -495,21 +508,25 @@ mod tests {
         let mut dumped_cart_gpu = false;
         let mut dumped_bios_365 = false;
         let trace_dsp = std::env::var_os("JAG_DSP_TRACE").is_some();
-        let mut dsp_trace = Vec::new();
+//        let mut dsp_trace = Vec::new();
         let mut dsp_done = false;
 
         for f in 1..=frames {
             let prev_gpu_starts = sys.bus.gpu.starts;
-            if f == frames && std::env::var_os("JAG_BLIT_LOG").is_some() {
+            if f == 2040 && std::env::var_os("JAG_BLIT_LOG").is_some() {
+    sys.bus.watch_on = true;
+    sys.bus.watch_hits = 0;
     sys.bus.blitter.trace = true;
     sys.bus.blitter.trace_count = 0;
 }
-            if trace_dsp {
-                sys.step_frame_trace_dsp2(&mut dsp_trace, &mut dsp_done);
-            } else {
-                sys.step_frame();
-            }
-            
+if f >= 2098 && std::env::var_os("JAG_TEAR").is_some() {
+    sys.op.trace_gpu_obj = true;
+    sys.step_frame_diag_tear(true);
+    
+} else {
+    sys.step_frame();
+}
+          
             // 1. BIOS Object List at frame 365 (while ATARI text is active)
             if diag && !dumped_bios_365 && f == 365 {
                 dumped_bios_365 = true;
@@ -529,7 +546,7 @@ mod tests {
             }
 
             // 2. Cart GPU entry (captures Bubsy's RNC decompressor code + params)
-            if diag && !dumped_cart_gpu && f >= 490 && sys.bus.gpu.starts > prev_gpu_starts
+           /* if diag && !dumped_cart_gpu && f >= 490 && sys.bus.gpu.starts > prev_gpu_starts
                 && sys.cpu.instruction_pc() >= 0x800000
             {
                 dumped_cart_gpu = true;
@@ -555,7 +572,7 @@ mod tests {
                     println!();
                 }
             }
-
+            */
             if f == 1 || f == 5 || f % 15 == 0 || f == frames {
                 println!(
                     "frame {:3}: PC={:06X} SR={:04X} stopped={} halted={} ROMHI={} OLP={:08X}({}w) VMODE={:04X} VI={:04X} INT1={:02X}/{:02X} PIT=({:04X},{:04X}) GPU_PC={:06X}(starts={},steps={},ctrl={:X}) DSP_PC={:06X}(starts={},steps={},ctrl={:X}) BLIT={} OP(vdb={:X}..{:X} bmp={} scl={} br={} gpu={} stp={}) I2S={}",
@@ -591,6 +608,45 @@ mod tests {
                     sys.op.stops,
                     sys.bus.jerry.i2s_ticks,
                 );
+            }
+        }
+
+                if std::env::var_os("JAG_TEAR").is_some() {
+            let a3 = sys.bus.read32(0x001F_FFF8);
+            println!("=== OL MGR a3={a3:06X} FFF4={:08X} vbl_4290={:08X} ===",
+                sys.bus.read32(0x001F_FFF4), sys.bus.read32(0x0000_4290));
+            print!("  a3[0..20]:");
+            for o in (0..0x20u32).step_by(4) {
+                print!(" {:08X}", sys.bus.read32(a3 + o));
+            }
+            println!();
+
+            // Count nodes in (a3)'s linked list to see why 015D50..015D86 took 59 half-lines
+            let mut p = sys.bus.read32(a3);
+            let mut nodes = 0u32;
+            let mut active = 0u32;
+            while p != 0 && nodes < 512 {
+                nodes += 1;
+                if (sys.bus.read32(p + 0x14) as i32) >= 0 {
+                    active += 1;
+                }
+                let next = sys.bus.read32(p);
+                if next == 0 || next == p { break; }
+                p = next;
+            }
+            println!("  sprite list: total_nodes={nodes} active_z>=0={active}");
+
+            // Find every 68k code reference to VBlank counter $00004290 in 0x004000..0x030000
+            println!("=== 68K REFS TO $00004290 ===");
+            for a in (0x004000..0x030000u32).step_by(2) {
+                if sys.bus.read32(a) == 0x0000_4290 {
+                    let start = a.saturating_sub(0x14) & !1;
+                    print!("  @{a:06X} (code {start:06X}):");
+                    for o in (0..0x38u32).step_by(2) {
+                        print!(" {:04X}", sys.bus.read16(start + o));
+                    }
+                    println!();
+                }
             }
         }
 
@@ -640,6 +696,26 @@ mod tests {
                         let depth = (p1 >> 12) & 7;
                         let pitch = (p1 >> 15) & 7;
                         let dw = (p1 >> 18) & 0x3FF;
+
+                        if t == 1 && h >= 80 && std::env::var_os("JAG_SPRITE").is_some() {
+    let sw = (dw * 4) as usize;
+    let sh = h as usize;
+    let mut out = format!("P6\n{sw} {sh}\n255\n").into_bytes();
+    for row in 0..sh {
+        for col in 0..sw {
+            let px = sys.bus.read16(data + ((row * sw + col) * 2) as u32);
+            let rgb = if px == 0 { 0 } else {
+                let y = (px & 0xFF) as u8;
+                ((y as u32) << 16) | ((y as u32) << 8) | (y as u32) // grayscale Y check
+            };
+            out.push(((rgb >> 16) & 0xFF) as u8);
+            out.push(((rgb >> 8) & 0xFF) as u8);
+            out.push((rgb & 0xFF) as u8);
+        }
+    }
+    let _ = std::fs::write(format!("sprite_{data:06X}.ppm"), out);
+}
+
                         let iw = (p1 >> 28) & 0x3FF;
                         let flags = (p1 >> 45) & 0xF;
                         let fp = (p1 >> 49) & 0x3F;
