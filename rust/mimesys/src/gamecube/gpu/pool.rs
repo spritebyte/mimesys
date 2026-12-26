@@ -30,6 +30,19 @@ impl Pool {
 
     pub fn workers(&self) -> usize { self.jobs.len() }
 
+    /// Cut `out` into runs of `unit`-byte pieces, one run a thread, and fill them:
+    /// `f(index of the first piece, the run)`. Without a pool, all of it here.
+    pub fn fill<F: Fn(usize, &mut [u8]) + Sync>(pool: Option<&Pool>, out: &mut [u8], unit: usize, f: F) {
+        let pieces = out.len() / unit.max(1);
+        let n = pool.map_or(1, |p| p.workers() + 1).min(pieces);
+        if n <= 1 { f(0, out); return; }
+        let per = pieces.div_ceil(n);
+        let f = &f;
+        let tasks = out.chunks_mut(per * unit).enumerate()
+            .map(|(k, run)| Box::new(move || f(k * per, run)) as Box<dyn FnOnce() + Send + '_>).collect();
+        pool.unwrap().run(tasks);
+    }
+
     /// Run the first task here and the rest on the workers (one each, at most `workers()`),
     /// returning when all have finished
     pub fn run<'a>(&self, mut tasks: Vec<Box<dyn FnOnce() + Send + 'a>>) {

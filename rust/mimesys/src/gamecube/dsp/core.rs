@@ -133,7 +133,7 @@ pub struct DspCore {
     pub mailbox: [u32; 2],
     pub accel: Accelerator,
     pub aram: Vec<u8>,
-    pub code_flags: Vec<u8>,
+    pub code_flags: Box<[u8; 0x10000]>,
     /// the interpreter's write-back log for extended ops
     pub wb_log: [u16; 7],
     pub wb_idx: [i8; 8],
@@ -144,6 +144,8 @@ pub struct DspCore {
     /// main RAM during a run (for DMA): pointer / length, set by `with_ram`
     ram: *mut u8,
     ram_len: usize,
+    /// drawing in the background: RAM it's still using (DMA waits for it)
+    pub fence: Option<std::sync::Arc<crate::gamecube::gpu::background::Shared>>,
     pub steps: u64,
     /// IRAM DMAs (microcode uploads), for the log
     pub ucode_loads: u32,
@@ -151,7 +153,14 @@ pub struct DspCore {
     pub op_index: Vec<u8>,
     pub ext_index: Vec<u8>,
     pub tmpl_index: Vec<u8>,
+    /// instructions as decoded where they last ran (IRAM, then IROM): used while the word
+    /// there is still the same
+    pub decoded: Box<[Decoded; 0x2000]>,
 }
+
+/// An instruction's word, its op, and its extended op if it has one
+#[derive(Clone, Copy)]
+pub struct Decoded { pub inst: u16, pub op: super::interp::Op, pub ext: Option<super::interp::Op> }
 
 // (the raw RAM pointer is only used while a borrow of the RAM is held, in with_ram)
 unsafe impl Send for DspCore {}
@@ -169,9 +178,10 @@ impl DspCore {
             iram: vec![0x0021; IRAM_SIZE], dram: vec![0; DRAM_SIZE],
             irom: rom_words(include_bytes!("dsp_rom.bin")), coef: rom_words(include_bytes!("dsp_coef.bin")),
             ifx: [0; 256], mailbox: [0; 2], accel: Accelerator::default(), aram: vec![0; aram_size],
-            code_flags: vec![0; 0x10000], wb_log: [0; 7], wb_idx: [-1; 8], irq_to_cpu: false, dma_log: Vec::new(),
-            ram: std::ptr::null_mut(), ram_len: 0, steps: 0, ucode_loads: 0,
+            code_flags: Box::new([0; 0x10000]), wb_log: [0; 7], wb_idx: [-1; 8], irq_to_cpu: false, dma_log: Vec::new(),
+            ram: std::ptr::null_mut(), ram_len: 0, fence: None, steps: 0, ucode_loads: 0,
             op_index: Vec::new(), ext_index: Vec::new(), tmpl_index: Vec::new(),
+            decoded: Box::new([Decoded { inst: 0, op: DspCore::nop, ext: None }; 0x2000]),
         };
         d.r.wr = [0xFFFF; 4];
         d.r.sr |= SR_INT_ENABLE | SR_EXT_INT_ENABLE;
@@ -187,6 +197,8 @@ impl DspCore {
         self.op_index = (0..=0xFFFFu32).map(|i| find(&ops, i as u16)).collect();
         self.tmpl_index = (0..=0xFFFFu32).map(|i| find(&tm, i as u16)).collect();
         self.ext_index = (0..256u32).map(|i| find(&ext, i as u16)).collect();
+        let nop = self.decode_inst(0);
+        self.decoded.fill(nop);
     }
 
     /// (size, extended) of an instruction, as Dolphin's op templates (unknown: 1, false)
@@ -367,6 +379,7 @@ impl DspCore {
         if len > 0x4000 { crate::dlog!("GC DSP: DMA too long ({len:X})"); return; }
         let words = len / 2;
         let base = dsp_addr / 2;
+        if let Some(f) = &self.fence { f.touch(addr, len, ctl & 3 == 1); }
         match ctl & 3 {
             // DMEM <- RAM
             0 => for k in 0..words {

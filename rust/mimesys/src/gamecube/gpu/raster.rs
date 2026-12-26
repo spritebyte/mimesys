@@ -30,15 +30,27 @@ pub struct Ctx<'a> {
     pub tex: [Option<&'a Decoded>; 8],
     /// the TEV stages decoded (on first use)
     pub tev: Option<Box<Tev>>,
+    /// the texture units' registers and memory (with the TEV)
+    pub units: Option<[Unit<'a>; 8]>,
 }
 
 #[derive(Clone, Copy)]
 struct Slope { dfdx: f32, dfdy: f32, f0: f32, x0: i32, y0: i32, xoff: f32, yoff: f32 }
 
 impl Slope {
+    #[allow(dead_code)]
     fn value(&self, x: i32, y: i32) -> f32 {
-        self.f0 + self.dfdx * (self.xoff + (x - self.x0) as f32) + self.dfdy * (self.yoff + (y - self.y0) as f32)
+        let (px, py) = self.pos(x, y);
+        self.at(px, py)
     }
+
+    /// A pixel's offsets from the slopes' origin (the same for all of a triangle's slopes)
+    #[inline(always)]
+    fn pos(&self, x: i32, y: i32) -> (f32, f32) { (self.xoff + (x - self.x0) as f32, self.yoff + (y - self.y0) as f32) }
+
+    /// The value at offsets from `pos` (the same arithmetic as value)
+    #[inline(always)]
+    fn at(&self, px: f32, py: f32) -> f32 { self.f0 + self.dfdx * px + self.dfdy * py }
 }
 
 struct SlopeCtx { x0: i32, y0: i32, xoff: f32, yoff: f32, dx10: f32, dx20: f32, dy10: f32, dy20: f32 }
@@ -67,7 +79,8 @@ impl SlopeCtx {
 /// Games do send NaN depths and texture coordinates (Luigi's Mansion's light matrices divide by
 /// far - near = 0).
 pub(crate) fn x86_s32(x: f32) -> i32 {
-    if x.is_nan() || x >= 2_147_483_648.0 || x < -2_147_483_648.0 { i32::MIN } else { x as i32 }
+    // (NaN fails both compares)
+    if x >= -2_147_483_648.0 && x < 2_147_483_648.0 { x as i32 } else { i32::MIN }
 }
 
 /// (replay tool) the pixel whose TEV stages are printed: x << 16 | y, or u32::MAX for none
@@ -107,7 +120,7 @@ fn clip_mask(v: &OutVertex) -> u32 {
 /// How far past the far plane (relative to w) still counts as on it: a few float steps
 pub(crate) const FAR_SLACK: f32 = 1.0 / (1 << 20) as f32;
 
-impl Ctx<'_> {
+impl<'a> Ctx<'a> {
     fn genmode(&self) -> u32 { self.bp[0] }
     fn numtexgens(&self) -> usize { (self.genmode() & 0xF) as usize }
     fn numcolchans(&self) -> usize { (self.genmode() >> 4 & 7) as usize }
@@ -339,12 +352,12 @@ impl Ctx<'_> {
         let mut b = Block { uv: [[[[0.0; 2]; 8]; 2]; 2], tex_lod: [(0, false); 16], ind_lod: [(0, false); 4] };
         for yi in 0..2 {
             for xi in 0..2 {
-                let (px, py) = (x + xi as i32, y + yi as i32);
-                let inv_w = 1.0 / s.w.value(px, py);
+                let (px, py) = s.w.pos(x + xi as i32, y + yi as i32);
+                let inv_w = 1.0 / s.w.at(px, py);
                 for i in 0..self.numtexgens().min(8) {
-                    let q = s.tex[i][2].value(px, py) * inv_w;
+                    let q = s.tex[i][2].at(px, py) * inv_w;
                     let proj = if q != 0.0 { inv_w / q } else { inv_w };
-                    b.uv[xi][yi][i] = [s.tex[i][0].value(px, py) * proj, s.tex[i][1].value(px, py) * proj];
+                    b.uv[xi][yi][i] = [s.tex[i][0].at(px, py) * proj, s.tex[i][1].at(px, py) * proj];
                 }
             }
         }
@@ -377,7 +390,7 @@ impl Ctx<'_> {
         (lod, linear)
     }
 
-    fn unit(&self, map: usize) -> Unit<'_> {
+    fn unit(&self, map: usize) -> Unit<'a> {
         let b = unit_base(map);
         Unit {
             mode0: self.bp[b], mode1: self.bp[b + 4], image0: self.bp[b + 8], image1: self.bp[b + 0xC],
@@ -390,10 +403,15 @@ impl Ctx<'_> {
     fn pixel(&mut self, x: i32, y: i32, _xo: i32, _yo: i32, s: &Slopes, block: &Block, xi: usize, yi: usize) {
         *self.pixels += 1;
         let bp = self.bp;
+        if self.tev.is_none() {
+            self.tev = Some(Box::new(Tev::new(bp, self.konst, self.numtexgens())));
+            self.units = Some(std::array::from_fn(|m| self.unit(m)));
+        }
         // (as Dolphin's (s32): a NaN depth becomes 0x80000000, past every 24-bit depth, so LEQUAL
         // and LESS fail. Luigi's Mansion's shadow pass has near = far, so z = NaN, and with 0
         // its casters landed in front of everything: white patches on the crows)
-        let mut z = x86_s32(s.z.value(x, y).clamp(0.0, 16_777_215.0)) as u32;
+        let (px, py) = s.z.pos(x, y);
+        let mut z = x86_s32(s.z.at(px, py).clamp(0.0, 16_777_215.0)) as u32;
         let zmode = bp[0x40];
         let ztest = zmode & 1 != 0;
         let early = bp[0x43] >> 6 & 1 != 0;
@@ -401,8 +419,11 @@ impl Ctx<'_> {
         if ztest && early && !self.efb.as_mut().unwrap().z_compare(ux, uy, z, bp) { return; }
         // inputs
         let mut ras = [[0u8; 4]; 2];
+        // (only the channels a stage reads)
+        let used = self.tev.as_ref().unwrap().ras_used;
         for i in 0..self.numcolchans().min(2) {
-            for c in 0..4 { ras[i][c] = s.color[i][c].value(x, y).clamp(0.0, 255.0) as u8; }
+            if !used[i] { continue; }
+            for c in 0..4 { ras[i][c] = s.color[i][c].at(px, py).clamp(0.0, 255.0) as u8; }
         }
         let mut uv = [[0i32; 2]; 8];
         for i in 0..self.numtexgens().min(8) {
@@ -411,7 +432,8 @@ impl Ctx<'_> {
         }
         let trace = TRACE.load(std::sync::atomic::Ordering::Relaxed) == (x as u32) << 16 | y as u32;
         if trace { println!("  pixel ({x},{y}): ras {ras:?} uv {:?} lods {:?} z {z}", &uv[..self.numtexgens().min(8)], &block.tex_lod[..]); }
-        let mut regs = *self.tev_regs;
+        let r = self.tev_regs;
+        let mut t: [[i16; 4]; 10] = [r[0], r[1], r[2], r[3], [0; 4], [0; 4], [0; 4], [255; 4], [128; 4], [0; 4]];
         // indirect textures
         let mut ind = [[0u8; 4]; 4];
         for i in 0..self.numindstages() {
@@ -422,13 +444,12 @@ impl Ctx<'_> {
             let sc = bp[0x25 + i / 2] >> if i & 1 != 0 { 8 } else { 0 };
             let (ss, ts) = (sc & 0xF, sc >> 4 & 0xF);
             let (lod, lin) = block.ind_lod[i];
-            ind[i] = self.unit(map).sample(uv[coord][0] >> ss, uv[coord][1] >> ts, lod, lin);
+            ind[i] = self.units.as_ref().unwrap()[map].sample(uv[coord][0] >> ss, uv[coord][1] >> ts, lod, lin);
         }
         let mut texcoord = [0i32; 2];
         let mut alpha_bump = 0u8;
         let mut tex = [0u8; 4];
         let mut raw_tex = [0u8; 4];
-        if self.tev.is_none() { self.tev = Some(Box::new(Tev::new(bp, self.konst, self.numtexgens()))); }
         let tev = self.tev.as_deref().unwrap();
         let stages = tev.n;
         for (st, sg) in tev.stages[..stages].iter().enumerate() {
@@ -437,7 +458,7 @@ impl Ctx<'_> {
             if sg.tex_on {
                 let texel = if self.numtexgens() > 0 {
                     let (lod, lin) = block.tex_lod[st];
-                    self.unit(sg.texmap).sample(texcoord[0], texcoord[1], lod, lin)
+                    self.units.as_ref().unwrap()[sg.texmap].sample(texcoord[0], texcoord[1], lod, lin)
                 } else { [0; 4] };
                 raw_tex = texel;
                 let sw = sg.tex_swap;
@@ -454,46 +475,43 @@ impl Ctx<'_> {
                 6 => [(alpha_bump | alpha_bump >> 5) as i16; 4],
                 _ => [0; 4],
             };
-            let texc = [tex[0] as i16, tex[1] as i16, tex[2] as i16, tex[3] as i16];
-            // the inputs: prev / c0 / c1 / c2, tex, ras, konst, 255, 128, 0
-            let table: [[i16; 4]; 10] = [regs[0], regs[1], regs[2], regs[3], texc, rasc, sg.konst, [255; 4], [128; 4], [0; 4]];
+            // the inputs: prev / c0 / c1 / c2, tex, ras, konst, 255, 128, 0 (the registers
+            // live in the table, so a stage's writes are the next stage's inputs)
+            t[4] = [tex[0] as i16, tex[1] as i16, tex[2] as i16, tex[3] as i16];
+            t[5] = rasc;
+            t[6] = sg.konst;
             // both combiners read their inputs before either writes (a / b / c are 8 bits)
             let lo8 = |v: i16| (v & 0xFF) as i32;
-            let pick = |(e, rep): (u8, bool), ch: usize| table[e as usize][if rep { 3 } else { ch }];
+            let pick = |(e, rep): (u8, bool), ch: usize| t[e as usize][if rep { 3 } else { ch }];
             let ins: [[i32; 4]; 3] = std::array::from_fn(|ch| [lo8(pick(sg.csel[0], ch)), lo8(pick(sg.csel[1], ch)), lo8(pick(sg.csel[2], ch)), pick(sg.csel[3], ch) as i32]);
-            let a_ins = [lo8(table[sg.asel[0] as usize][3]), lo8(table[sg.asel[1] as usize][3]), lo8(table[sg.asel[2] as usize][3]), table[sg.asel[3] as usize][3] as i32];
-            let (cc, ac) = (sg.cc, sg.ac);
+            let a_ins = [lo8(t[sg.asel[0] as usize][3]), lo8(t[sg.asel[1] as usize][3]), lo8(t[sg.asel[2] as usize][3]), t[sg.asel[3] as usize][3] as i32];
+            let (co, ao) = (&sg.cop, &sg.aop);
             // the colour combiner
-            let cdest = (cc >> 22 & 3) as usize;
             let mut res = [0i32; 3];
-            if cc >> 16 & 3 != 3 {
-                for ch in 0..3 { res[ch] = combine(ins[ch], cc); }
+            if !co.compare {
+                for ch in 0..3 { res[ch] = co.combine(ins[ch]); }
             } else {
-                let mode = cc >> 20 & 3;
                 for ch in 0..3 {
-                    let (a, b) = if mode == 3 { (ins[ch][0] as u32, ins[ch][1] as u32) } else { compare_ab(mode, &ins) };
-                    let pass = if cc >> 18 & 1 == 0 { a > b } else { a == b };
+                    let (a, b) = if co.mode == 3 { (ins[ch][0] as u32, ins[ch][1] as u32) } else { compare_ab(co.mode, &ins) };
+                    let pass = if !co.eq { a > b } else { a == b };
                     res[ch] = ins[ch][3] + if pass { ins[ch][2] } else { 0 };
                 }
             }
-            let clampc = cc >> 19 & 1 != 0;
-            for ch in 0..3 { regs[cdest][ch] = if clampc { res[ch].clamp(0, 255) } else { res[ch].clamp(-1024, 1023) } as i16; }
+            for ch in 0..3 { t[co.dest][ch] = if co.clamp { res[ch].clamp(0, 255) } else { res[ch].clamp(-1024, 1023) } as i16; }
             // the alpha combiner
-            let adest = (ac >> 22 & 3) as usize;
-            let ares = if ac >> 16 & 3 != 3 {
-                combine(a_ins, ac)
+            let ares = if !ao.compare {
+                ao.combine(a_ins)
             } else {
-                let mode = ac >> 20 & 3;
-                let (a, b) = if mode == 3 { (a_ins[0] as u32, a_ins[1] as u32) } else { compare_ab(mode, &ins) };
-                let pass = if ac >> 18 & 1 == 0 { a > b } else { a == b };
+                let (a, b) = if ao.mode == 3 { (a_ins[0] as u32, a_ins[1] as u32) } else { compare_ab(ao.mode, &ins) };
+                let pass = if !ao.eq { a > b } else { a == b };
                 a_ins[3] + if pass { a_ins[2] } else { 0 }
             };
-            regs[adest][3] = if ac >> 19 & 1 != 0 { ares.clamp(0, 255) } else { ares.clamp(-1024, 1023) } as i16;
-            if trace { println!("    stage {st}: map {} coord {:?} tex_on {} tex {tex:?} ras {rasc:?} konst {:?} csel {:?} asel {:?} -> regs {regs:?}", sg.texmap, texcoord, sg.tex_on, sg.konst, sg.csel, sg.asel); }
+            t[ao.dest][3] = if ao.clamp { ares.clamp(0, 255) } else { ares.clamp(-1024, 1023) } as i16;
+            if trace { println!("    stage {st}: map {} coord {:?} tex_on {} tex {tex:?} ras {rasc:?} konst {:?} csel {:?} asel {:?} -> regs {:?}", sg.texmap, texcoord, sg.tex_on, sg.konst, sg.csel, sg.asel, &t[..4]); }
         }
         let last_c = bp[0xC0 + 2 * (stages - 1)] >> 22 & 3;
         let last_a = bp[0xC1 + 2 * (stages - 1)] >> 22 & 3;
-        let mut out = [regs[last_c as usize][0] as u8, regs[last_c as usize][1] as u8, regs[last_c as usize][2] as u8, regs[last_a as usize][3] as u8];
+        let mut out = [t[last_c as usize][0] as u8, t[last_c as usize][1] as u8, t[last_c as usize][2] as u8, t[last_a as usize][3] as u8];
         if trace { println!("    out {out:?} alpha test {}", alpha_test(bp[0xF3], out[3] as i32)); }
         if !alpha_test(bp[0xF3], out[3] as i32) { return; }
         // z texture
@@ -605,13 +623,43 @@ struct Stage {
     /// the colour inputs a / b / c / d: (input, alpha replicated), inputs as in `table`
     csel: [(u8, bool); 4],
     asel: [u8; 4],
-    cc: u32,
-    ac: u32,
+    /// the colour and alpha combiners' settings
+    cop: Comb,
+    aop: Comb,
+}
+
+/// A combiner's settings, decoded from its register
+struct Comb { compare: bool, mode: u32, eq: bool, clamp: bool, dest: usize, bias: i32, lsh: u32, rsh: u32, sub: bool, round: i32 }
+
+impl Comb {
+    fn new(cfg: u32) -> Self {
+        let scale = cfg >> 20 & 3;
+        let sub = cfg >> 18 & 1 != 0;
+        Comb {
+            compare: cfg >> 16 & 3 == 3, mode: cfg >> 20 & 3, eq: cfg >> 18 & 1 != 0, clamp: cfg >> 19 & 1 != 0, dest: (cfg >> 22 & 3) as usize,
+            bias: [0, 128, -128, 0][(cfg >> 16 & 3) as usize], lsh: [0, 1, 2, 0][scale as usize], rsh: [0, 0, 0, 1][scale as usize],
+            sub, round: if scale == 3 { 0 } else if sub { 127 } else { 128 },
+        }
+    }
+
+    /// Regular combiner: d + lerp(a, b, c) with bias / scale / sub, as Dolphin's
+    #[inline(always)]
+    fn combine(&self, i: [i32; 4]) -> i32 {
+        let (a, b, c, d) = (i[0], i[1], i[2], i[3]);
+        let c = c + (c >> 7);
+        let mut t = a * (256 - c) + b * c;
+        t <<= self.lsh;
+        t += self.round;
+        t = if self.sub { -t >> 8 } else { t >> 8 };
+        (((d + self.bias) << self.lsh) + t) >> self.rsh
+    }
 }
 
 pub struct Tev {
     n: usize,
     stages: Vec<Stage>,
+    /// colour channels 0 / 1 read by some stage
+    ras_used: [bool; 2],
 }
 
 impl Tev {
@@ -636,7 +684,7 @@ impl Tev {
             }
         };
         let asel = |sel: u32| -> u8 { match sel { 0..=6 => sel as u8, _ => 9 } };
-        let stages = (0..n).map(|st| {
+        let stages: Vec<Stage> = (0..n).map(|st| {
             let order = bp[0x28 + st / 2] >> if st & 1 != 0 { 12 } else { 0 };
             let (cc, ac) = (bp[0xC0 + 2 * st], bp[0xC1 + 2 * st]);
             let mut texcoord = (order >> 3 & 7) as usize;
@@ -649,10 +697,11 @@ impl Tev {
                 tex_swap: swap_table(bp, (ac >> 2 & 3) as usize), ras_swap: swap_table(bp, (ac & 3) as usize), konst,
                 csel: [csel(cc >> 12 & 0xF), csel(cc >> 8 & 0xF), csel(cc >> 4 & 0xF), csel(cc & 0xF)],
                 asel: [asel(ac >> 13 & 7), asel(ac >> 10 & 7), asel(ac >> 7 & 7), asel(ac >> 4 & 7)],
-                cc, ac,
+                cop: Comb::new(cc), aop: Comb::new(ac),
             }
         }).collect();
-        Tev { n, stages }
+        let ras_used = [stages.iter().any(|g| g.chan == 0), stages.iter().any(|g| g.chan == 1)];
+        Tev { n, stages, ras_used }
     }
 }
 
@@ -677,20 +726,7 @@ fn swap_table(bp: &[u32; 0x100], n: usize) -> [usize; 4] {
 pub fn combine_for_test(i: [i32; 4], cfg: u32) -> i32 { combine(i, cfg) }
 
 /// Regular combiner: d + lerp(a, b, c) with bias / scale / sub, as Dolphin's
-fn combine(i: [i32; 4], cfg: u32) -> i32 {
-    let (a, b, c, d) = (i[0], i[1], i[2], i[3]);
-    let scale = cfg >> 20 & 3;
-    let sub = cfg >> 18 & 1 != 0;
-    let bias = [0, 128, -128, 0][(cfg >> 16 & 3) as usize];
-    let lsh = [0, 1, 2, 0][scale as usize];
-    let rsh = [0, 0, 0, 1][scale as usize];
-    let c = c + (c >> 7);
-    let mut t = a * (256 - c) + b * c;
-    t <<= lsh;
-    t += if scale == 3 { 0 } else if sub { 127 } else { 128 };
-    t = if sub { -t >> 8 } else { t >> 8 };
-    (((d + bias) << lsh) + t) >> rsh
-}
+fn combine(i: [i32; 4], cfg: u32) -> i32 { Comb::new(cfg).combine(i) }
 
 /// The compare modes' a / b: R8, GR16, BGR24 (from the colour inputs' a / b)
 fn compare_ab(mode: u32, ins: &[[i32; 4]]) -> (u32, u32) {

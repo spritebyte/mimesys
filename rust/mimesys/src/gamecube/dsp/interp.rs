@@ -37,23 +37,41 @@ pub fn round_long_acc(v: i64) -> i64 {
 impl DspCore {
     // ---- stepping ----
 
-    pub fn execute(&mut self, inst: u16) {
+    pub fn decode_inst(&self, inst: u16) -> Decoded {
         let (_, extended) = self.template(inst);
-        if extended {
+        let ext = extended.then(|| {
             let e = if inst >> 12 == 3 { inst & 0x7F } else { inst & 0xFF };
-            let f = match self.ext_index[e as usize] { 0xFF => Interp::nop_ext as Op, i => super::tables::EXT_OPS[i as usize].2 };
-            f(self, inst);
+            match self.ext_index[e as usize] { 0xFF => Interp::nop_ext as Op, i => super::tables::EXT_OPS[i as usize].2 }
+        });
+        let op = match self.op_index[inst as usize] { 0xFF => Interp::nop as Op, i => super::tables::OPS[i as usize].2 };
+        Decoded { inst, op, ext }
+    }
+
+    #[inline(always)]
+    fn execute(&mut self, d: Decoded) {
+        match d.ext {
+            Some(ext) => {
+                ext(self, d.inst);
+                (d.op)(self, d.inst);
+                self.apply_write_back_log();
+            }
+            None => (d.op)(self, d.inst),
         }
-        let f = match self.op_index[inst as usize] { 0xFF => Interp::nop as Op, i => super::tables::OPS[i as usize].2 };
-        f(self, inst);
-        if extended { self.apply_write_back_log(); }
     }
 
     pub fn step(&mut self) {
-        self.check_exceptions();
+        if self.exceptions != 0 { self.check_exceptions(); }
         self.steps += 1;
-        let opc = self.fetch();
-        self.execute(opc);
+        let at = self.pc;
+        let inst = self.fetch();
+        // (the word is compared, so new code in IRAM is never run from an old decode)
+        let slot = (at as usize & 0xFFF) | (at as usize >> 3 & 0x1000);
+        let mut d = self.decoded[slot];
+        if d.inst != inst {
+            d = self.decode_inst(inst);
+            self.decoded[slot] = d;
+        }
+        self.execute(d);
         let pc = self.pc;
         if self.is_loop_end(pc.wrapping_sub(1)) { self.handle_loop(); }
     }

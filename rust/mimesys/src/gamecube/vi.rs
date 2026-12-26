@@ -19,6 +19,7 @@ const DI0: usize = 0x30;
 const PICCONF: usize = 0x48;
 const CLOCK: usize = 0x6C;
 
+#[derive(Clone)]
 pub struct Vi {
     /// the registers as written (16-bit words)
     regs: [u16; 0x80],
@@ -184,25 +185,33 @@ impl Vi {
         (wpl * 16, self.acv() as usize, std * 32)
     }
 
-    /// The frame (both fields interleaved, or the one field twice if non-interlaced) as RGBA
-    /// into `out` (`w` x `h`); black if the VI isn't set up.
-    pub fn render(&self, ram: &[u8], out: &mut [u8], w: usize, h: usize) {
-        out.fill(0);
-        for p in out.chunks_exact_mut(4) { p[3] = 0xFF; }
+    /// The RAM the picture is read from: (address, bytes) for each field
+    pub fn picture_ram(&self) -> [(usize, usize); 2] {
         let (width, lines, stride) = self.picture();
-        if width == 0 || lines == 0 || stride == 0 || self.r(DCR) & 1 == 0 { return; }
+        let n = if lines == 0 { 0 } else { (lines - 1) * stride + width * 2 };
+        [(self.fb_address(false) as usize, n), (self.fb_address(true) as usize, n)]
+    }
+
+    /// The frame (both fields interleaved, or the one field twice if non-interlaced) as RGBA
+    /// into `out` (`w` x `h`), its rows shared out over `pool`; black if the VI isn't set up.
+    pub fn render(&self, ram: &[u8], out: &mut [u8], w: usize, h: usize, pool: Option<&super::gpu::pool::Pool>) {
+        let black = |out: &mut [u8]| for p in out.chunks_exact_mut(4) { p.copy_from_slice(&[0, 0, 0, 0xFF]); };
+        let (width, lines, stride) = self.picture();
+        if width == 0 || lines == 0 || stride == 0 || self.r(DCR) & 1 == 0 { black(out); return; }
         let interlaced = self.r(DCR) & 4 == 0;
         let top = self.fb_address(false) as usize;
         let bottom = self.fb_address(true) as usize;
         let rows = (lines * 2).min(h);
-        for y in 0..rows {
+        super::gpu::pool::Pool::fill(pool, out, w * 4, |first, run| for (k, row) in run.chunks_exact_mut(w * 4).enumerate() {
+            let y = first + k;
+            black(row);
+            if y >= rows { continue; }
             let (base, line) = if interlaced {
                 if y & 1 == 0 { (top, y / 2) } else { (bottom, y / 2) }
             } else {
                 (top, y / 2)
             };
             let src = base + line * stride;
-            let row = &mut out[y * w * 4..(y + 1) * w * 4];
             for x2 in 0..(width.min(w) / 2) {
                 let a = (src + x2 * 4) & ((32 << 20) - 1);
                 if a + 4 > ram.len() { break; }
@@ -218,6 +227,6 @@ impl Vi {
                     px[2] = b.clamp(0, 255) as u8;
                 }
             }
-        }
+        });
     }
 }

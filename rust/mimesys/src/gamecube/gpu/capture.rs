@@ -143,7 +143,7 @@ mod tests {
         g.execute(&d.cmds, &mut ram);
         println!("{} primitives, {} pixels, {} XFB copies, {} texture copies", g.primitives, g.pixels, g.xfb_copies, g.texture_copies);
         std::fs::create_dir_all(&out).unwrap();
-        for (k, (copy, px, z)) in g.copy_shots.take().unwrap().iter().enumerate() {
+        for (k, (copy, px, z)) in g.copy_shots.take().unwrap_or_default().iter().enumerate() {
             let (p, pz) = (out.join(format!("gc_copy_{k}.ppm")), out.join(format!("gc_depth_{k}.ppm")));
             ppm(&p, px, super::super::efb::EFB_W, super::super::efb::EFB_H);
             ppm(&pz, z, super::super::efb::EFB_W, super::super::efb::EFB_H);
@@ -151,6 +151,88 @@ mod tests {
         }
         if let Some(w) = g.watch.take() { for l in w.log { println!("{l}"); } }
         for l in g.prim_log.take().unwrap_or_default() { println!("{l}"); }
+    }
+
+    /// Replays frame dumps for timing (GC_FRAMES=path,path; GC_THREADS, GC_REPS): the time
+    /// a pass, and a hash of the EFB and every copy, which faster drawing must keep
+    #[test]
+    #[ignore]
+    fn bench_frames() {
+        let paths = std::env::var("GC_FRAMES").expect("GC_FRAMES=a.bin,b.bin");
+        let threads: usize = std::env::var("GC_THREADS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+        let reps: usize = std::env::var("GC_REPS").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
+        for path in paths.split(',') {
+            let d = FrameDump::decode(&std::fs::read(path).unwrap()).expect("a frame dump");
+            let mut best = f64::MAX;
+            let mut hash = 0u64;
+            for _ in 0..reps {
+                let (mut g, mut ram) = d.gpu(true);
+                g.threads = threads;
+                // (GC_BG=1: in the background; its hash leaves out the picture at each copy)
+                let background = std::env::var("GC_BG").is_ok_and(|v| v == "1");
+                g.background = background;
+                if std::env::var("GC_BG").is_err() { g.copy_shots = Some(Vec::new()); }
+                let t = std::time::Instant::now();
+                g.execute(&d.cmds, &mut ram);
+                best = best.min(t.elapsed().as_secs_f64() * 1000.0);
+                let mut h = 0xcbf29ce484222325u64;
+                let mut eat = |v: u32| for b in v.to_le_bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); };
+                for &v in g.efb.color.iter().chain(g.efb.depth.iter()) { eat(v); }
+                for (_, px, z) in g.copy_shots.take().unwrap_or_default() { for p in px.iter().chain(z.iter()) { eat(u32::from_le_bytes(*p)); } }
+                for &b in &ram[..24 << 20] { eat(b as u32); }
+                hash = h;
+                println!("{path}: {} prims, {} pixels", g.primitives, g.pixels);
+                let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+                println!("COLD vertices {:.1} ms, copies {:.1} ms, textures {:.1} ms ({} decodes, {} texels), raster {:.1} ms", ms(g.stats.vertices), ms(g.stats.copies), ms(g.stats.textures), g.stats.decodes, g.stats.decoded_texels, ms(g.stats.raster));
+            }
+            if std::env::var("GC_COLD_ONLY").is_ok() { println!("BENCH {path}: {best:.1} ms cold, hash {hash:016x}"); continue; }
+            // warm: the texture cache from a pass before, as in a running game
+            let (mut g, mut ram) = d.gpu(true);
+            g.threads = threads;
+            g.execute(&d.cmds, &mut ram);
+            let cache = std::mem::take(&mut g.tex_cache);
+            let mut warm = f64::MAX;
+            for _ in 0..reps {
+                let (mut g, mut ram) = d.gpu(true);
+                g.threads = threads;
+                g.background = std::env::var("GC_BG").is_ok_and(|v| v == "1");
+                g.tex_cache = cache.clone();
+                let t = std::time::Instant::now();
+                g.execute(&d.cmds, &mut ram);
+                warm = warm.min(t.elapsed().as_secs_f64() * 1000.0);
+                let st = g.stats;
+                let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+                println!("STATS {} flushes ({} single) | {} decodes {} texels | setup {:.1} textures {:.1} raster {:.1} ms | busiest {:.1} of all threads {:.1} ms",
+                    st.flushes, st.single, st.decodes, st.decoded_texels, ms(st.setup), ms(st.textures), ms(st.raster), ms(st.busiest), ms(st.all_threads));
+            }
+            println!("BENCH {path}: {best:.1} ms cold, {warm:.1} ms warm, hash {hash:016x}");
+        }
+    }
+
+    /// (GC_FRAMES) How many of a frame's textures read RAM that changed during the frame,
+    /// with the old generous hash length and the exact one
+    #[test]
+    #[ignore]
+    fn texture_sources_changed_in_frames() {
+        for path in std::env::var("GC_FRAMES").unwrap().split(',') {
+            let d = FrameDump::decode(&std::fs::read(path).unwrap()).unwrap();
+            let (mut g, mut ram) = d.gpu(true);
+            g.execute(&d.cmds, &mut ram);
+            for generous in [true, false] {
+                super::super::texture::GENEROUS_HASH.store(generous, std::sync::atomic::Ordering::Relaxed);
+                let (mut changed, mut texels) = (0, 0usize);
+                for (k, (_, dec)) in &g.tex_cache {
+                    let unit = |ram: &[u8]| super::super::texture::Unit { mode0: 0, mode1: 0, image0: k.regs[0], image1: k.regs[1], image2: k.regs[2], image3: k.regs[3], tlut: k.regs[4], ram: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(ram) }, tmem: unsafe { std::mem::transmute::<&[u8], &'static [u8]>(&g.tmem[..]) }, decoded: None };
+                    if unit(&d.ram).source_hash(k.levels) != unit(&d.ram_end).source_hash(k.levels) {
+                        changed += 1;
+                        if !generous { println!("  fmt {:X} {}x{} levels {} at {:08X}", k.regs[0] >> 20 & 0xF, (k.regs[0] & 0x3FF) + 1, (k.regs[0] >> 10 & 0x3FF) + 1, k.levels, k.regs[3] << 5); }
+                        texels += dec.get(&ram, &mut Default::default()).levels.iter().map(|l| l.2.len()).sum::<usize>();
+                    }
+                }
+                println!("CHANGED {path}: generous {generous}: {changed} of {} textures, {texels} texels", g.tex_cache.len());
+            }
+            super::super::texture::GENEROUS_HASH.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     #[test]

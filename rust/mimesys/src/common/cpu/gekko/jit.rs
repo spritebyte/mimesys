@@ -10,6 +10,11 @@
 //!   instruction it left at in `Ctx::from`. `Jit::run` goes on to the next block while the
 //!   code goes forward, and returns at a backward branch (for the run loop's idle-loop
 //!   check), an exception, or the stop time; interrupts are taken between blocks.
+//! - Links: an optimised block jumps straight to the next one (a tail call) when that one is
+//!   optimised too (`Jit::links`, looked up by the next PC), short of the stop time. A
+//!   helper that left the run loop something to do (an interrupt line up, code written
+//!   over) sets the stop time to 0 (`attend`). Not linked: exits after an instruction that
+//!   changes how code runs, and a branch back that closes an idle loop.
 //! - The guest registers stay in the CPU's memory: each read is a load and each write a
 //!   store (every instruction reads what it needs before it writes, so a fault leaves
 //!   them as before it). Exits and calls into the interpreter need nothing stored.
@@ -40,7 +45,7 @@
 //!   keyed by PC, MSR.IR / DR / FP / FE0 / FE1 and HID2.PSE / LSQE.
 
 use super::mmu::{Access, BAT_MAPPED, BAT_RESULT_MASK, BAT_SHIFT};
-use super::{cycles_of, rotation_mask, Gekko, GekkoBus, Inst, EXC_DECREMENTER, EXC_EXTERNAL, HID2_LSQE, HID2_PSE, MSR_DR, MSR_FE0, MSR_FE1, MSR_FP, MSR_IR, SPR_CTR, SPR_HID2, SPR_LR};
+use super::{cycles_of, rotation_mask, Gekko, GekkoBus, Inst, EXC_DECREMENTER, EXC_EXTERNAL, HID2_LSQE, HID2_PSE, MSR_DR, MSR_FE0, MSR_FE1, MSR_FP, MSR_IR, MSR_EE, MSR_PR, MSR_RI, SPR_DAR, SPR_DSISR, SPR_SRR0, SPR_SRR1, SPR_CTR, SPR_HID2, SPR_LR};
 use cranelift_codegen::ir::{self, condcodes::IntCC, types, AbiParam, InstBuilder, MemFlagsData, Value};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -50,6 +55,13 @@ use std::collections::HashMap;
 
 /// RAM lines are marked in units of 1 << CODE_SHIFT bytes
 pub const CODE_SHIFT: u32 = 5;
+/// The bits of a line's mark. CODE: translated code came from it. BUSY_WRITE / BUSY_READ: a
+/// device is still writing / reading it behind the CPU's back (GameCube drawing in the
+/// background); a load goes through the bus on BUSY_WRITE, a store on any mark. The bus also
+/// marks the line before, so an access is covered by the mark of the line it starts in.
+pub const CODE: u8 = 1;
+pub const BUSY_WRITE: u8 = 2;
+pub const BUSY_READ: u8 = 4;
 /// The RAM the blocks may touch directly (a GameCube's 24 MB)
 pub const RAM_SIZE: u32 = 0x0180_0000;
 
@@ -58,7 +70,7 @@ pub const RAM_SIZE: u32 = 0x0180_0000;
 pub struct JitMem {
     /// RAM, physical address 0 (at least `RAM_SIZE` bytes)
     pub ram: *mut u8,
-    /// one byte per RAM line (`CODE_SHIFT`): nonzero while translated code comes from it
+    /// one byte per RAM line (`CODE_SHIFT`): its marks (`CODE`, `BUSY_WRITE`, `BUSY_READ`)
     pub code: *const u8,
 }
 
@@ -76,6 +88,9 @@ pub trait GekkoJitBus: GekkoBus {
     fn jit_dirty(&mut self, out: &mut Vec<u32>);
     /// Whether `jit_dirty` has anything
     fn jit_any_dirty(&self) -> bool;
+    /// Is the short loop from `to` to the branch at `from` one the run loop must see each
+    /// time round (an idle loop, whose wait it skips)?
+    fn jit_idle(&mut self, _to: u32, _from: u32) -> bool { true }
 }
 
 /// What a block function gets.
@@ -92,10 +107,26 @@ struct Ctx {
     from: u32,
     /// a 64-bit load's value, from its helper
     tmp: u64,
+    /// blocks go on to the next one before this cycle (0: always back to the run loop)
+    stop: u64,
+    /// an interrupt was waiting for MSR.EE when the blocks were entered (one that comes
+    /// later stops the links: `attend`)
+    pending: u32,
 }
 
+/// Where an optimised block's code is, by its key (1: empty)
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Link { key: u64, code: usize }
+
 /// A translated block: `extern "C" fn(*mut Ctx) -> u32` (cycles run).
+/// (An optimised block has Cranelift's tail-call convention instead, and is only entered
+/// through `Jit::enter` or from another.)
 type BlockFn = unsafe extern "C" fn(*mut Ctx) -> u32;
+type EnterFn = unsafe extern "C" fn(*mut Ctx, usize) -> u32;
+
+/// Loops this short (bytes from the start to the branch back) may be idle loops
+const IDLE_SPAN: u32 = 20;
 
 /// Longest block.
 const MAX_INSNS: usize = 64;
@@ -122,12 +153,14 @@ struct Block {
     /// again with optimisation (after `OPT_RUNS`)
     runs: u32,
     opt: bool,
+    /// its code has the tail-call convention
+    tail: bool,
 }
 
 impl Block {
-    const NONE: Block = Block { f: None, end: 0, runs: 0, opt: false };
+    const NONE: Block = Block { f: None, end: 0, runs: 0, opt: false, tail: false };
     /// not translated yet: interpret it (end 1: no instruction is at an odd address)
-    const WARM: Block = Block { f: None, end: 1, runs: 0, opt: false };
+    const WARM: Block = Block { f: None, end: 1, runs: 0, opt: false, tail: false };
 }
 
 pub struct Jit {
@@ -136,6 +169,11 @@ pub struct Jit {
     module_opt: Option<JITModule>,
     /// direct-mapped front for `blocks`, by (pc >> 2) & (CACHE - 1); key 1 is empty
     cache: Vec<(u64, Block)>,
+    /// the optimised blocks run lately, by the same index, for the links between them (its
+    /// address is in the code: never resized)
+    links: Vec<Link>,
+    /// into an optimised block
+    enter: Option<EnterFn>,
     blocks: HashMap<u64, Block>,
     heat: HashMap<u64, u8>,
     /// runs before translating (HOT; 1 translates at once)
@@ -169,6 +207,10 @@ pub struct Jit {
     /// blocks run, and instructions handed to the interpreter from inside blocks (counted
     /// at translation, per run)
     pub runs: u64,
+    /// those of quickly translated blocks, and instructions the run loop interpreted
+    pub quick_runs: u64,
+    pub interpreted: u64,
+    pub exits: HashMap<u32, u32>,
 }
 
 // The raw pointers are the bus's own memory, and translated code only runs on the thread
@@ -192,6 +234,13 @@ unsafe fn parts<'a, B: GekkoJitBus>(c: *mut Ctx, cyc: u32) -> (&'a mut Gekko, &'
     }
 }
 
+/// After an access that may have reached a device: with an interrupt line up or code written
+/// over, the block goes back to the run loop when it's done.
+#[inline(always)]
+unsafe fn attend<B: GekkoJitBus>(c: *mut Ctx, bus: &B) {
+    if bus.external_interrupt() || bus.jit_any_dirty() { unsafe { (*c).stop = 0; } }
+}
+
 /// A load through the interpreter's access functions: the value (zero-extended), with bit
 /// 32 set when it faulted (a DSI pending; the PC is the instruction's).
 unsafe extern "C" fn h_read<B: GekkoJitBus, const N: u32>(c: *mut Ctx, ea: u32, pc: u32, cyc: u32) -> u64 {
@@ -200,6 +249,7 @@ unsafe extern "C" fn h_read<B: GekkoJitBus, const N: u32>(c: *mut Ctx, ea: u32, 
         cpu.pc = pc;
         cpu.npc = pc.wrapping_add(4);
         let v = match N { 1 => cpu.read_u8(bus, ea) as u32, 2 => cpu.read_u16(bus, ea) as u32, _ => cpu.read_u32(bus, ea) };
+        attend(c, bus);
         v as u64 | ((cpu.exceptions & SYNC != 0) as u64) << 32
     }
 }
@@ -211,6 +261,7 @@ unsafe extern "C" fn h_write<B: GekkoJitBus, const N: u32>(c: *mut Ctx, ea: u32,
         cpu.pc = pc;
         cpu.npc = pc.wrapping_add(4);
         match N { 1 => cpu.write_u8(bus, ea, v as u8), 2 => cpu.write_u16(bus, ea, v as u16), _ => cpu.write_u32(bus, ea, v) }
+        attend(c, bus);
         (cpu.exceptions & SYNC != 0) as u32
     }
 }
@@ -226,6 +277,7 @@ unsafe extern "C" fn h_exec<B: GekkoJitBus>(c: *mut Ctx, pc: u32, inst: u32, cyc
         cpu.cycles = base + cyc as u64;
         let leave = cpu.exec_one(bus, inst);
         cpu.cycles = base;
+        attend(c, bus);
         leave as u32
     }
 }
@@ -238,6 +290,7 @@ unsafe extern "C" fn h_read64<B: GekkoJitBus>(c: *mut Ctx, ea: u32, pc: u32, cyc
         cpu.pc = pc;
         cpu.npc = pc.wrapping_add(4);
         (*c).tmp = cpu.read_u64(bus, ea);
+        attend(c, bus);
         (cpu.exceptions & SYNC != 0) as u32
     }
 }
@@ -249,6 +302,7 @@ unsafe extern "C" fn h_write64<B: GekkoJitBus>(c: *mut Ctx, ea: u32, v: u64, pc:
         cpu.pc = pc;
         cpu.npc = pc.wrapping_add(4);
         cpu.write_u64(bus, ea, v);
+        attend(c, bus);
         (cpu.exceptions & SYNC != 0) as u32
     }
 }
@@ -261,6 +315,7 @@ unsafe extern "C" fn h_psq<B: GekkoJitBus>(c: *mut Ctx, pc: u32, inst: u32, ea: 
         cpu.pc = pc;
         cpu.npc = pc.wrapping_add(4);
         cpu.psq_at(bus, Inst(inst), ea);
+        attend(c, bus);
         (cpu.exceptions & SYNC != 0) as u32
     }
 }
@@ -310,6 +365,8 @@ enum Kind {
     Fp,
     /// b / bl followed: the block goes on at its target
     Follow,
+    /// mtmsr, inline when it only turns interrupts on or off: the block ends, and links on
+    Msr,
 }
 
 /// What a block may do inline with the floating-point unit, from the MSR and HID2 it was
@@ -322,19 +379,21 @@ struct Mode {
     ps: bool,
     /// and the quantised loads / stores (HID2.LSQE)
     psq: bool,
+    /// supervisor mode (MSR.PR off), which system registers need
+    sup: bool,
 }
 
 impl Mode {
     fn of(cpu: &Gekko) -> Mode {
         let fp = cpu.msr & MSR_FP != 0 && cpu.msr & (MSR_FE0 | MSR_FE1) == 0;
         let h = cpu.spr[SPR_HID2];
-        Mode { fp, ps: fp && h & HID2_PSE != 0, psq: fp && h & HID2_PSE != 0 && h & HID2_LSQE != 0 }
+        Mode { fp, ps: fp && h & HID2_PSE != 0, psq: fp && h & HID2_PSE != 0 && h & HID2_LSQE != 0, sup: cpu.msr & MSR_PR == 0 }
     }
 }
 
 /// A block's key: its PC, and what of MSR / HID2 its translation depends on
 fn key_of(cpu: &Gekko) -> u64 {
-    let m = cpu.msr & (MSR_IR | MSR_DR | MSR_FP | MSR_FE0 | MSR_FE1);
+    let m = cpu.msr & (MSR_IR | MSR_DR | MSR_FP | MSR_FE0 | MSR_FE1 | MSR_PR);
     let h = cpu.spr[SPR_HID2] & (HID2_PSE | HID2_LSQE);
     cpu.pc as u64 | (m as u64) << 32 | ((h >> 29) as u64) << 48
 }
@@ -355,6 +414,12 @@ fn spr_of(i: Inst) -> usize {
     let f = i.0 >> 11 & 0x3FF;
     ((f & 31) << 5 | f >> 5) as usize
 }
+
+/// System registers that only hold a value: SRR0 / 1, SPRG0-3, DSISR, DAR, the GQRs
+fn plain_spr(n: usize) -> bool { matches!(n, SPR_SRR0 | SPR_SRR1 | 272..=275 | SPR_DSISR | SPR_DAR | 912..=919) }
+
+/// Quantised loads / stores: made for the GQR's value at translation
+fn is_psq(i: Inst) -> bool { matches!(i.opcd(), 56 | 57 | 60 | 61) || i.opcd() == 4 && matches!(i.subop10() & 0x3F, 6 | 7 | 38 | 39) }
 
 fn kind(i: Inst, m: Mode) -> Kind {
     if fp_kind(i, m) {
@@ -389,8 +454,10 @@ fn kind(i: Inst, m: Mode) -> Kind {
             23 | 55 | 87 | 119 | 279 | 311 | 343 | 375 | 151 | 183 | 215 | 247 | 407 | 439 | 534 | 662 | 790 | 918 => Kind::Inline,
             // sync, eieio, dcbst, dcbf, dcbtst, dcbt
             598 | 854 | 54 | 86 | 246 | 278 => Kind::Inline,
-            339 => if matches!(spr_of(i), SPR_LR | SPR_CTR) { Kind::Inline } else { Kind::Call },
-            467 => if matches!(spr_of(i), SPR_LR | SPR_CTR) { Kind::Inline } else { Kind::CallEnd },
+            339 => if matches!(spr_of(i), SPR_LR | SPR_CTR) || m.sup && plain_spr(spr_of(i)) { Kind::Inline } else { Kind::Call },
+            83 if m.sup => Kind::Inline,
+            146 if m.sup => Kind::Msr,
+            467 => if matches!(spr_of(i), SPR_LR | SPR_CTR) || m.sup && plain_spr(spr_of(i)) { Kind::Inline } else { Kind::CallEnd },
             982 => Kind::Icbi,
             // mtmsr, mtsr, mtsrin, tlbie
             146 | 210 | 242 | 306 => Kind::CallEnd,
@@ -420,6 +487,8 @@ fn off(i: usize) -> i32 {
         _ => std::mem::offset_of!(Gekko, spr) + 4 * SPR_CTR,
     }) as i32
 }
+fn off_spr(n: usize) -> i32 { (std::mem::offset_of!(Gekko, spr) + 4 * n) as i32 }
+fn off_msr() -> i32 { std::mem::offset_of!(Gekko, msr) as i32 }
 fn off_pc() -> i32 { std::mem::offset_of!(Gekko, pc) as i32 }
 
 const H_R8: usize = 0;
@@ -439,15 +508,17 @@ const NH: usize = 12;
 impl Jit {
     pub fn new() -> Self {
         Self {
-            module: None, module_opt: None, optimized: 0, fp_inline: 0, cache: vec![(1, Block::NONE); CACHE], blocks: HashMap::new(), heat: HashMap::new(), hot: HOT, opt_runs: OPT_RUNS, chain: true,
+            module: None, module_opt: None, optimized: 0, fp_inline: 0, cache: vec![(1, Block::NONE); CACHE], links: vec![Link { key: 1, code: 0 }; CACHE], enter: None, blocks: HashMap::new(), heat: HashMap::new(), hot: HOT, opt_runs: OPT_RUNS, chain: true,
             pages: HashMap::new(), ranges: HashMap::new(), mem: None, mmu_gen: 0, fctx: FunctionBuilderContext::new(), names: 0, dirty: Vec::new(),
-            icbi: Vec::new(), compiled: 0, compiled_insns: 0, flushes: 0, evicted: 0, compile_us: 0, runs: 0,
+            icbi: Vec::new(), compiled: 0, compiled_insns: 0, flushes: 0, evicted: 0, compile_us: 0, runs: 0, quick_runs: 0, interpreted: 0, exits: HashMap::new(),
         }
     }
 
     /// Forget every block (the memory layout or translation changed, or a state was loaded).
     pub fn flush(&mut self) {
         self.cache.fill((1, Block::NONE));
+        self.links.fill(Link { key: 1, code: 0 });
+        self.enter = None;
         self.blocks.clear();
         self.heat.clear();
         self.pages.clear();
@@ -489,10 +560,22 @@ impl Jit {
                 if e.runs >= self.opt_runs { b = self.optimize(cpu, bus, key, slot); }
             }
             if let Some(f) = b.f {
-                let mut ctx = Ctx { cpu, bus: bus as *mut B as *mut u8, base: cpu.cycles, icbi: &mut self.icbi, from: b.end, tmp: 0 };
-                let n = unsafe { f(&mut ctx) };
-                cpu.cycles += n as u64;
+                // (between linked blocks nothing polls the decrementer either)
+                let until = if self.chain { stop.min(cpu.dec_fire.unwrap_or(u64::MAX)) } else { 0 };
+                let pending = cpu.exceptions & (EXC_EXTERNAL | EXC_DECREMENTER);
+                let mut ctx = Ctx { cpu, bus: bus as *mut B as *mut u8, base: cpu.cycles, icbi: &mut self.icbi, from: b.end, tmp: 0, stop: until,
+                    pending };
+                let n = if b.opt && let Some(enter) = self.enter.filter(|_| b.tail) {
+                    if self.links[slot].key != key { self.links[slot] = Link { key, code: f as usize }; }
+                    unsafe { enter(&mut ctx, f as usize) }
+                } else {
+                    self.quick_runs += 1;
+                    unsafe { f(&mut ctx) }
+                };
+                cpu.cycles = ctx.base + n as u64;
                 self.runs += 1;
+                // (a sample of where linked blocks stop short, for the log)
+                if self.runs & 63 == 0 && b.opt && cpu.cycles < stop { *self.exits.entry(ctx.from).or_insert(0) += 1; }
                 if cpu.exceptions & SYNC != 0 { cpu.check_exceptions(); return ctx.from; }
                 // on to the next block, unless it's a backward branch (the caller's idle-loop
                 // check) or time's up
@@ -504,6 +587,7 @@ impl Jit {
                 let at = cpu.pc;
                 bus.set_now(cpu.cycles);
                 cpu.step(bus);
+                self.interpreted += 1;
                 if cpu.pc != at.wrapping_add(4) || cpu.cycles >= stop { return at; }
             }
         }
@@ -573,6 +657,8 @@ impl Jit {
         self.blocks.remove(&key);
         let c = &mut self.cache[(key as u32 >> 2) as usize & (CACHE - 1)];
         if c.0 == key { *c = (1, Block::NONE); }
+        let l = &mut self.links[(key as u32 >> 2) as usize & (CACHE - 1)];
+        if l.key == key { *l = Link { key: 1, code: 0 }; }
         for (a, b) in self.ranges.remove(&key).unwrap_or_default() {
             for l in a >> CODE_SHIFT..=(b - 1) >> CODE_SHIFT {
                 if let Some(w) = self.pages.get_mut(&l) {
@@ -618,14 +704,18 @@ impl Jit {
         let Some(mut pa) = Self::code_pa(cpu, bus, start) else { return Block::NONE };
         // (quick translations leave FP to the interpreter: it's cheap to call now, and inline
         // FP is the larger part of translating; hot blocks get it when optimised)
-        let mode = if opt { Mode::of(cpu) } else { Mode { fp: false, ps: false, psq: false } };
+        let mode = if opt { Mode::of(cpu) } else { Mode { fp: false, ps: false, psq: false, sup: false } };
         let mut ins: Vec<(u32, u32, Kind)> = Vec::new();
         let mut ranges: Vec<(u32, u32)> = Vec::new();
+        let mut gqr_set = false;
         let (mut pc, mut seg_pc, mut seg_pa) = (start, start, pa);
         loop {
             let at = pa.wrapping_add(pc.wrapping_sub(seg_pc));
             let w = bus.fetch(at);
+            // (the GQRs as this block sets them aren't known yet: a new block)
+            if gqr_set && is_psq(Inst(w)) { break; }
             let mut k = kind(Inst(w), mode);
+            gqr_set |= Inst(w).opcd() == 31 && Inst(w).subop10() == 467 && matches!(spr_of(Inst(w)), 912..=919);
             // b / bl: go on at the target when it's RAM, not in this block yet, and there's room
             let mut target = None;
             if k == Kind::Branch && Inst(w).opcd() == 18 && ins.len() + 1 < MAX_INSNS {
@@ -667,21 +757,57 @@ impl Jit {
         }
         let t = std::time::Instant::now();
         let fast = Self::fast_base(cpu);
-        let f = self.emit::<B>(cpu, &ins, mem, fast, opt);
+        // a short branch back may close an idle loop: those go back to the run loop
+        let &(last, w, k) = ins.last().unwrap();
+        let idle = opt && k == Kind::Branch && static_target(Inst(w), last)
+            .is_some_and(|t| t <= last && last - t <= IDLE_SPAN && bus.jit_idle(t, last));
+        let f = self.emit::<B>(cpu, &ins, mem, fast, opt, key, idle);
         self.compile_us += t.elapsed().as_micros() as u64;
-        Block { f: Some(f), end: ins.last().unwrap().0, runs: 0, opt }
+        Block { f: Some(f), end: ins.last().unwrap().0, runs: 0, opt, tail: opt }
     }
 
-    fn emit<B: GekkoJitBus>(&mut self, cpu: &Gekko, ins: &[(u32, u32, Kind)], mem: JitMem, fast: Option<u32>, opt: bool) -> BlockFn {
+    /// The way into an optimised block: calls one with its own convention
+    fn make_enter(&mut self) -> EnterFn {
+        let mut fctx = FunctionBuilderContext::new();
+        let module = self.module(true);
+        let tcfg = module.target_config();
+        let ptr = tcfg.pointer_type();
+        let mut ctx = module.make_context();
+        ctx.func.signature = ir::Signature::new(module.isa().default_call_conv());
+        ctx.func.signature.params.extend([AbiParam::new(ptr), AbiParam::new(ptr)]);
+        ctx.func.signature.returns.push(AbiParam::new(types::I32));
+        let id = module.declare_function("enter", Linkage::Local, &ctx.func.signature).expect("declare enter");
+        {
+            let mut b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+            let entry = b.create_block();
+            b.append_block_params_for_function_params(entry);
+            b.switch_to_block(entry);
+            b.seal_block(entry);
+            let (c, f) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+            let sig = b.import_signature(block_sig(ptr));
+            let call = b.ins().call_indirect(sig, f, &[c]);
+            let n = b.inst_results(call)[0];
+            b.ins().return_(&[n]);
+            b.finalize(tcfg);
+        }
+        module.define_function(id, &mut ctx).expect("translate enter");
+        module.clear_context(&mut ctx);
+        module.finalize_definitions().expect("finalize enter");
+        unsafe { std::mem::transmute::<*const u8, EnterFn>(module.get_finalized_function(id)) }
+    }
+
+    fn emit<B: GekkoJitBus>(&mut self, cpu: &Gekko, ins: &[(u32, u32, Kind)], mem: JitMem, fast: Option<u32>, opt: bool, key: u64, idle: bool) -> BlockFn {
         self.names += 1;
         let name = format!("g{}", self.names);
+        if opt && self.enter.is_none() { self.enter = Some(self.make_enter()); }
+        let links = self.links.as_ptr() as usize;
         let mut fctx = std::mem::replace(&mut self.fctx, FunctionBuilderContext::new());
         let module = self.module(opt);
         let tcfg = module.target_config();
         let ptr = tcfg.pointer_type();
         let host_cc = module.isa().default_call_conv();
         let mut ctx = module.make_context();
-        ctx.func.signature = ir::Signature::new(host_cc);
+        ctx.func.signature = ir::Signature::new(if opt { CallConv::Tail } else { host_cc });
         ctx.func.signature.params.push(AbiParam::new(ptr));
         ctx.func.signature.returns.push(AbiParam::new(types::I32));
         let id = module.declare_function(&name, Linkage::Local, &ctx.func.signature).expect("declare block");
@@ -696,6 +822,8 @@ impl Jit {
                 h_read64::<B> as *const () as usize, h_write64::<B> as *const () as usize, h_psq::<B> as *const () as usize,
                 h_align::<B> as *const () as usize,
             ];
+            if opt { e.links = Some((links, key & !0xFFFF_FFFF)); }
+            e.idle = idle;
             e.block(ins);
             e.finish();
             drop(e);
@@ -708,6 +836,24 @@ impl Jit {
         self.fctx = fctx;
         unsafe { std::mem::transmute::<*const u8, BlockFn>(code) }
     }
+}
+
+/// An optimised block's signature
+fn block_sig(ptr: ir::Type) -> ir::Signature {
+    let mut s = ir::Signature::new(CallConv::Tail);
+    s.params.push(AbiParam::new(ptr));
+    s.returns.push(AbiParam::new(types::I32));
+    s
+}
+
+/// Where a b / bc at `pc` goes when taken (None: LR / CTR)
+fn static_target(i: Inst, pc: u32) -> Option<u32> {
+    let d = match i.opcd() {
+        18 => (((i.0 & 0x03FF_FFFC) << 6) as i32 >> 6) as u32,
+        16 => (i.0 & 0xFFFC) as u16 as i16 as i32 as u32,
+        _ => return None,
+    };
+    Some(if i.0 & 2 != 0 { d } else { d.wrapping_add(pc) })
 }
 
 // ---- the emitter ----
@@ -725,6 +871,10 @@ struct Emit<'a, 'b> {
     /// (cycles, from)
     exit_blk: Option<ir::Block>,
     leave_blk: Option<ir::Block>,
+    /// linked blocks: where `Jit::links` is, and the key's upper half (this block's mode)
+    links: Option<(usize, u64)>,
+    /// the branch at the end closes an idle loop
+    idle: bool,
     helpers: [usize; NH],
     host_cc: CallConv,
     sigs: [Option<ir::SigRef>; 7],
@@ -758,7 +908,7 @@ impl<'a, 'b> Emit<'a, 'b> {
         let ni_var = b.declare_var(types::I8);
         let pk = b.declare_var(types::I32);
         let pb = b.declare_var(types::I64);
-        Self { b, ptr, mem, fast, fl, ctx, cpu, exit_blk: None, leave_blk: None, helpers: [0; NH], host_cc, sigs: [None; 7], gqr: [0; 8], ni_var, pk, pb, fp_block: false, slow_blk: None, pc: 0, cyc: 0, cyc_end: 0 }
+        Self { b, ptr, mem, fast, fl, ctx, cpu, exit_blk: None, leave_blk: None, links: None, idle: false, helpers: [0; NH], host_cc, sigs: [None; 7], gqr: [0; 8], ni_var, pk, pb, fp_block: false, slow_blk: None, pc: 0, cyc: 0, cyc_end: 0 }
     }
 
     // The registers live in the CPU's memory: each read is a load and each write a store
@@ -783,6 +933,59 @@ impl<'a, 'b> Emit<'a, 'b> {
         });
         let (n, from) = (self.c(cycles), self.c(self.pc));
         self.b.ins().jump(blk, &[next.into(), n.into(), from.into()]);
+    }
+
+    /// Leave for `next`, straight to its block if it can be linked: before the stop time, and
+    /// an optimised block in `Jit::links`
+    fn go(&mut self, next: Value, cycles: u32) {
+        let Some((links, mode)) = self.links else { return self.exit(next, cycles) };
+        self.materialize();
+        let known = self.b.func.dfg.value_def(next).inst().and_then(|i| match self.b.func.dfg.insts[i] {
+            ir::InstructionData::UnaryImm { opcode: ir::Opcode::Iconst, imm } => Some(imm.bits() as u32),
+            _ => None,
+        });
+        let back = self.b.create_block();
+        let look = self.b.create_block();
+        let jump = self.b.create_block();
+        let (o_base, o_stop) = (std::mem::offset_of!(Ctx, base) as i32, std::mem::offset_of!(Ctx, stop) as i32);
+        // (the context isn't the guest's memory or registers, but calls may change it)
+        let base = self.b.ins().load(types::I64, self.fl, self.ctx, o_base);
+        let now = self.b.ins().iadd_imm_u(base, cycles as i64);
+        let stop = self.b.ins().load(types::I64, self.fl, self.ctx, o_stop);
+        let on = self.b.ins().icmp(IntCC::UnsignedLessThan, now, stop);
+        self.b.ins().brif(on, look, &[], back, &[]);
+        self.b.switch_to_block(look);
+        self.b.seal_block(look);
+        const SIZE: i64 = std::mem::size_of::<Link>() as i64;
+        let (link, key) = match known {
+            Some(t) => {
+                let slot = (t >> 2) as i64 & (CACHE as i64 - 1);
+                (self.b.ins().iconst(self.ptr, links as i64 + slot * SIZE), self.b.ins().iconst(types::I64, (mode | t as u64) as i64))
+            }
+            None => {
+                let slot = self.b.ins().ushr_imm_u(next, 2);
+                let slot = self.b.ins().band_imm_u(slot, CACHE as i64 - 1);
+                let slot = self.b.ins().uextend(self.ptr, slot);
+                let at = self.b.ins().ishl_imm_u(slot, SIZE.trailing_zeros() as i64);
+                let t = self.b.ins().iconst(self.ptr, links as i64);
+                let n = self.b.ins().uextend(types::I64, next);
+                let m = self.b.ins().iconst(types::I64, mode as i64);
+                (self.b.ins().iadd(t, at), self.b.ins().bor(n, m))
+            }
+        };
+        let k = self.b.ins().load(types::I64, self.fl, link, std::mem::offset_of!(Link, key) as i32);
+        let same = self.b.ins().icmp(IntCC::Equal, k, key);
+        self.b.ins().brif(same, jump, &[], back, &[]);
+        self.b.switch_to_block(jump);
+        self.b.seal_block(jump);
+        self.b.ins().store(self.fl, now, self.ctx, o_base);
+        let f = self.b.ins().load(self.ptr, self.fl, link, std::mem::offset_of!(Link, code) as i32);
+        let sig = block_sig(self.ptr);
+        let sig = self.b.import_signature(sig);
+        self.b.ins().return_call_indirect(sig, f, &[self.ctx]);
+        self.b.switch_to_block(back);
+        self.b.seal_block(back);
+        self.exit(next, cycles);
     }
 
     /// Leave with the PC as a helper set it (an exception taken or pending).
@@ -870,6 +1073,22 @@ impl<'a, 'b> Emit<'a, 'b> {
         Some((o, ok))
     }
 
+    /// On to `fast` if the access is direct (`ok`) and its line isn't being written by a
+    /// device, else to `slow`
+    fn load_check(&mut self, o: Value, ok: Value, fast: cranelift_codegen::ir::Block, slow: cranelift_codegen::ir::Block) {
+        let check = self.b.create_block();
+        self.b.ins().brif(ok, check, &[], slow, &[]);
+        self.b.switch_to_block(check);
+        self.b.seal_block(check);
+        let cb = self.b.ins().iconst(self.ptr, self.mem.code as i64);
+        let l = self.b.ins().ushr_imm_u(o, CODE_SHIFT as i64);
+        let l = self.b.ins().uextend(self.ptr, l);
+        let p = self.b.ins().iadd(cb, l);
+        let m = self.b.ins().uload8(types::I32, self.fl, p, 0);
+        let m = self.b.ins().band_imm_u(m, BUSY_WRITE as i64);
+        self.b.ins().brif(m, slow, &[], fast, &[]);
+    }
+
     /// A load of 1, 2 or 4 bytes, zero-extended (big-endian)
     fn read(&mut self, size: u32, ea: Value) -> Value {
         let (pc, cyc) = (self.c(self.pc), self.c(self.cyc));
@@ -884,7 +1103,7 @@ impl<'a, 'b> Emit<'a, 'b> {
         let slow = self.b.create_block();
         let join = self.b.create_block();
         self.b.append_block_param(join, types::I32);
-        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.load_check(o, ok, fast, slow);
         self.b.switch_to_block(fast);
         self.b.seal_block(fast);
         let p = self.host(o);
@@ -1050,6 +1269,40 @@ impl<'a, 'b> Emit<'a, 'b> {
                 Kind::Inline => self.one(Inst(w)),
                 Kind::Call => self.callout(w),
                 Kind::CallEnd => { self.callout(w); let x = self.c(next); return self.exit(x, cyc); }
+                Kind::Msr => {
+                    let new = self.r(Inst(w).rs());
+                    let old = self.b.ins().load(types::I32, self.fl, self.cpu, off_msr());
+                    let diff = self.b.ins().bxor(old, new);
+                    // (only EE and RI may change here, with FP exceptions off)
+                    let diff = self.b.ins().band_imm_u(diff, !(MSR_EE | MSR_RI) as i64);
+                    let fe = self.b.ins().band_imm_u(old, (MSR_FE0 | MSR_FE1) as i64);
+                    let slow = self.b.ins().bor(diff, fe);
+                    let (fast_b, slow_b, back) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(slow, slow_b, &[], fast_b, &[]);
+                    self.b.switch_to_block(slow_b);
+                    self.b.seal_block(slow_b);
+                    self.callout(w);
+                    self.b.ins().jump(back, &[]);
+                    self.b.switch_to_block(fast_b);
+                    self.b.seal_block(fast_b);
+                    self.b.ins().store(self.fl, new, self.cpu, off_msr());
+                    // (an interrupt waiting for EE: the run loop takes it)
+                    let ee = self.b.ins().band_imm_u(new, MSR_EE as i64);
+                    let pend = self.b.ins().load(types::I32, self.fl, self.ctx, std::mem::offset_of!(Ctx, pending) as i32);
+                    let z = self.c(0);
+                    let on = self.b.ins().icmp(IntCC::NotEqual, ee, z);
+                    let take = self.b.ins().select(on, pend, z);
+                    let link = self.b.create_block();
+                    self.b.ins().brif(take, back, &[], link, &[]);
+                    self.b.switch_to_block(link);
+                    self.b.seal_block(link);
+                    let x = self.c(next);
+                    self.go(x, cyc);
+                    self.b.switch_to_block(back);
+                    self.b.seal_block(back);
+                    let x = self.c(next);
+                    return self.exit(x, cyc);
+                }
                 Kind::Isync => { let x = self.c(next); return self.exit(x, cyc); }
                 Kind::Icbi => {
                     let i = Inst(w);
@@ -1059,7 +1312,25 @@ impl<'a, 'b> Emit<'a, 'b> {
                     let x = self.c(next);
                     return self.exit(x, cyc);
                 }
-                Kind::Branch => { let to = self.branch(Inst(w)); return self.exit(to, cyc); }
+                Kind::Branch => {
+                    let (taken, dest) = self.branch(Inst(w));
+                    let Some(t) = taken else { return if self.idle { self.exit(dest, cyc) } else { self.go(dest, cyc) } };
+                    if self.links.is_none() {
+                        let fall = self.c(next);
+                        let to = self.b.ins().select(t, dest, fall);
+                        return self.exit(to, cyc);
+                    }
+                    // (each way has its own link)
+                    let (on, off) = (self.b.create_block(), self.b.create_block());
+                    self.b.ins().brif(t, on, &[], off, &[]);
+                    self.b.switch_to_block(on);
+                    self.b.seal_block(on);
+                    if self.idle { self.exit(dest, cyc) } else { self.go(dest, cyc) }
+                    self.b.switch_to_block(off);
+                    self.b.seal_block(off);
+                    let fall = self.c(next);
+                    return self.go(fall, cyc);
+                }
                 Kind::Fp => self.fp_one(Inst(w)),
                 Kind::Follow => { if w & 1 != 0 { let l = self.c(next); self.set(V_LR, l); } }
             }
@@ -1070,7 +1341,7 @@ impl<'a, 'b> Emit<'a, 'b> {
             if w & 2 != 0 { li as u32 } else { (li as u32).wrapping_add(last) }
         } else { last.wrapping_add(4) };
         let x = self.c(next);
-        self.exit(x, cyc);
+        self.go(x, cyc);
     }
 
     fn ea_d(&mut self, i: Inst) -> Value {
@@ -1083,8 +1354,8 @@ impl<'a, 'b> Emit<'a, 'b> {
         if i.ra() == 0 { b } else { let a = self.r(i.ra()); self.b.ins().iadd(a, b) }
     }
 
-    /// The branch: sets LR / CTR, returns the next PC
-    fn branch(&mut self, i: Inst) -> Value {
+    /// The branch: sets LR / CTR, returns whether it's taken (None: always) and where to
+    fn branch(&mut self, i: Inst) -> (Option<Value>, Value) {
         let pc = self.pc;
         let lk = i.0 & 1 != 0;
         let link = self.c(pc.wrapping_add(4));
@@ -1092,7 +1363,7 @@ impl<'a, 'b> Emit<'a, 'b> {
             let li = ((i.0 & 0x03FF_FFFC) << 6) as i32 >> 6;
             let dest = if i.0 & 2 != 0 { li as u32 } else { (li as u32).wrapping_add(pc) };
             if lk { self.set(V_LR, link); }
-            return self.c(dest);
+            return (None, self.c(dest));
         }
         let bo = i.rd() as u32;
         let bi = i.ra() as u32;
@@ -1127,24 +1398,14 @@ impl<'a, 'b> Emit<'a, 'b> {
             let lr = self.get(V_LR);
             self.b.ins().band_imm_u(lr, !3i64 as i32 as i64)
         };
-        match taken {
-            None => {
-                if lk { self.set(V_LR, link); }
-                dest
-            }
-            Some(t) => {
-                let fall = self.c(pc.wrapping_add(4));
-                if lk {
-                    let lr = self.get(V_LR);
-                    let nl = self.b.ins().select(t, link, lr);
-                    let next = self.b.ins().select(t, dest, fall);
-                    self.set(V_LR, nl);
-                    next
-                } else {
-                    self.b.ins().select(t, dest, fall)
-                }
-            }
+        if lk {
+            let nl = match taken {
+                None => link,
+                Some(t) => { let lr = self.get(V_LR); self.b.ins().select(t, link, lr) }
+            };
+            self.set(V_LR, nl);
         }
+        (taken, dest)
     }
 
     fn one(&mut self, i: Inst) {
@@ -1405,8 +1666,9 @@ impl<'a, 'b> Emit<'a, 'b> {
                 self.set(V_CA, ca);
                 self.logic_result(ra, v, rc);
             }
-            339 => { let v = self.get(if spr_of(i) == SPR_LR { V_LR } else { V_CTR }); self.set(rd, v); }
-            467 => { let v = self.r(rd); self.set(if spr_of(i) == SPR_LR { V_LR } else { V_CTR }, v); }
+            339 => { let v = self.b.ins().load(types::I32, self.fl, self.cpu, off_spr(spr_of(i))); self.set(rd, v); }
+            467 => { let v = self.r(rd); self.b.ins().store(self.fl, v, self.cpu, off_spr(spr_of(i))); }
+            83 => { let v = self.b.ins().load(types::I32, self.fl, self.cpu, off_msr()); self.set(rd, v); }
             598 | 854 | 54 | 86 | 246 | 278 => {}
             // loads / stores
             23 | 55 | 87 | 119 | 279 | 311 | 343 | 375 | 151 | 183 | 215 | 247 | 407 | 439 => {

@@ -260,6 +260,14 @@ impl Exi {
         }
     }
 
+    /// The RAM a DMA uses that starts by writing `v` to register `o`: address, bytes, and
+    /// whether RAM is written
+    pub fn dma_block(&self, o: u32, v: u32) -> Option<(usize, usize, bool)> {
+        let n = (o / 0x14) as usize;
+        if n >= 3 || o % 0x14 != 0x0C || v & 3 != 3 { return None; }
+        Some((self.ch[n].mar as usize & 0x01FF_FFFF, self.ch[n].len as usize, v >> 2 & 3 == 0))
+    }
+
     pub fn write32(&mut self, o: u32, v: u32, ram: &mut [u8]) {
         let n = (o / 0x14) as usize;
         if n >= 3 { return; }

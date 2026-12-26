@@ -42,6 +42,7 @@ pub fn texel_bits(fmt: u32) -> u32 {
 }
 
 /// Texel (s, t) as RGBA from the image's bytes (`img`; reads past its end are 0)
+#[inline(always)]
 pub fn decode_texel(img: &[u8], s: i32, t: i32, width_minus_1: i32, fmt: u32, tlut: &[u8], tlut_fmt: u32) -> [u8; 4] {
     let src = |o: usize| img.get(o).copied().unwrap_or(0);
     let (s, t) = (s as usize, t as usize);
@@ -103,6 +104,141 @@ pub fn decode_texel(img: &[u8], s: i32, t: i32, width_minus_1: i32, fmt: u32, tl
     }
 }
 
+#[cfg(test)]
+#[test]
+#[ignore]
+fn bench_decode() {
+    let mut ram = vec![0u8; 4 << 20];
+    for (i, b) in ram.iter_mut().enumerate() { *b = (i as u32).wrapping_mul(2654435761).rotate_right(9) as u8; }
+    let tmem = vec![0u8; TMEM_SIZE];
+    for fmt in [3u32, 4, 5, 6, 1, 0xE, 9] {
+        let u = Unit { mode0: 0, mode1: 0, image0: 639 | 479 << 10 | fmt << 20, image1: 0, image2: 0, image3: 0x1000 >> 5, tlut: 0, ram: &ram, tmem: &tmem, decoded: None };
+        let t = std::time::Instant::now();
+        let mut n = 0;
+        for _ in 0..10 { n += u.decode(1).levels[0].2.len(); }
+        println!("DECODE fmt {fmt:X}: {:.2} ns a texel", t.elapsed().as_secs_f64() * 1e9 / n as f64);
+    }
+}
+
+/// (tests: the old hash length, level 0's blocks past the last level's offset)
+pub static GENEROUS_HASH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A level's texels, row by row, for one format: block by block (each block's bytes read
+/// once), the same texels as decode_texel
+fn decode_rows<const F: u32>(img: &[u8], wm1: i32, hm1: i32, tlut: &[u8], tlut_fmt: u32, v: &mut Vec<[u8; 4]>) {
+    let (w, h) = (wm1 as usize + 1, hm1 as usize + 1);
+    if F == 0xF { v.resize(w * h, [0; 4]); return; }
+    let (bw, bh) = { let b = block_size(F); (b.0 as usize, b.1 as usize) };
+    let bb = if F == 6 { 64 } else { 32 };
+    let per_row = (wm1 as usize / bw) + 1;
+    v.resize(w * h, [0; 4]);
+    for by in 0..h.div_ceil(bh) {
+        for bx in 0..per_row {
+            let at = (by * per_row + bx) * bb;
+            let (x0, y0) = (bx * bw, by * bh);
+            let Some(blk) = img.get(at..at + bb) else {
+                // (past the end of memory: texel by texel, reading zeros)
+                for ty in 0..bh { for tx in 0..bw {
+                    let (x, y) = (x0 + tx, y0 + ty);
+                    if x < w && y < h { v[y * w + x] = decode_texel(img, x as i32, y as i32, wm1, F, tlut, tlut_fmt); }
+                } }
+                continue;
+            };
+            if F == 0xE {
+                for sub in 0..4 {
+                    let s = &blk[sub * 8..sub * 8 + 8];
+                    let col1 = u16::from_be_bytes([s[0], s[1]]) as u32;
+                    let col2 = u16::from_be_bytes([s[2], s[3]]) as u32;
+                    let (r1, g1, b1) = (c5(col1 >> 11) as i32, c6(col1 >> 5 & 0x3F) as i32, c5(col1 & 0x1F) as i32);
+                    let (r2, g2, b2) = (c5(col2 >> 11) as i32, c6(col2 >> 5 & 0x3F) as i32, c5(col2 & 0x1F) as i32);
+                    let blend = |a: i32, b: i32| ((a * 3 + b * 5) >> 3) as u8;
+                    let mid = |a: i32, b: i32| (a + (b - a) / 2) as u8;
+                    let pal = [
+                        [r1 as u8, g1 as u8, b1 as u8, 255], [r2 as u8, g2 as u8, b2 as u8, 255],
+                        [blend(r2, r1), blend(g2, g1), blend(b2, b1), 255], [blend(r1, r2), blend(g1, g2), blend(b1, b2), 255],
+                        [r1 as u8, g1 as u8, b1 as u8, 255], [r2 as u8, g2 as u8, b2 as u8, 255],
+                        [mid(r1, r2), mid(g1, g2), mid(b1, b2), 255], [mid(r1, r2), mid(g1, g2), mid(b1, b2), 0],
+                    ];
+                    let hi = if col1 > col2 { 0 } else { 4 };
+                    let (sx, sy) = (x0 + (sub & 1) * 4, y0 + (sub >> 1) * 4);
+                    for ty in 0..4 {
+                        let y = sy + ty;
+                        if y >= h { break; }
+                        let line = s[4 + ty] as u32;
+                        for tx in 0..4 {
+                            let x = sx + tx;
+                            if x >= w { break; }
+                            v[y * w + x] = pal[((line >> (6 - (tx << 1))) & 3 | hi) as usize];
+                        }
+                    }
+                }
+                continue;
+            }
+            for ty in 0..bh {
+                let y = y0 + ty;
+                if y >= h { break; }
+                let row = &mut v[y * w..y * w + w];
+                for tx in 0..bw {
+                    let x = x0 + tx;
+                    if x >= w { break; }
+                    row[x] = match F {
+                        0 | 8 => {
+                            let off = (ty << 3) + tx;
+                            let i = (blk[off >> 1] >> if off & 1 != 0 { 0 } else { 4 }) & 0xF;
+                            if F == 8 { palette(tlut, i as usize, tlut_fmt) } else { let i = c4(i as u32); [i, i, i, i] }
+                        }
+                        1 | 2 | 9 => {
+                            let b = blk[(ty << 3) + tx];
+                            match F { 1 => [b, b, b, b], 2 => { let l = c4(b as u32 & 0xF); [l, l, l, c4(b as u32 >> 4)] } _ => palette(tlut, b as usize, tlut_fmt) }
+                        }
+                        6 => { let o = ((ty << 2) + tx) << 1; [blk[o + 1], blk[o + 32], blk[o + 33], blk[o]] }
+                        _ => {
+                            let o = ((ty << 2) + tx) << 1;
+                            let (a, b) = (blk[o], blk[o + 1]);
+                            match F {
+                                3 => [b, b, b, a],
+                                4 => rgb565(u16::from_be_bytes([a, b])),
+                                5 => rgb5a3(u16::from_be_bytes([a, b])),
+                                _ => palette(tlut, (u16::from_be_bytes([a, b]) & 0x3FFF) as usize, tlut_fmt),
+                            }
+                        }
+                    };
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn block_decoding_gives_the_texels_of_decode_texel() {
+    let mut ram = vec![0u8; 1 << 16];
+    for (i, b) in ram.iter_mut().enumerate() { *b = (i as u32).wrapping_mul(2654435761).rotate_right(11) as u8; }
+    let mut tmem = vec![0u8; TMEM_SIZE];
+    for (i, b) in tmem.iter_mut().enumerate() { *b = (i as u32).wrapping_mul(40503).rotate_right(5) as u8; }
+    for fmt in [0u32, 1, 2, 3, 4, 5, 6, 8, 9, 0xA, 0xE, 7] {
+        for (w, h) in [(1, 1), (13, 7), (8, 4), (64, 33), (3, 100)] {
+            for tlut_fmt in 0..3 {
+                // (the last one runs past the end of memory)
+                // (CMPR also with its two colours equal in every sub-block: the 3-colour mode)
+                let mut same = ram.clone();
+                for c in same.chunks_exact_mut(8) { c[2] = c[0]; c[3] = c[1]; }
+                for (base, mem) in [(0x100usize, &ram), (ram.len() - 300, &ram), (0x100, &same)] {
+                    let img = &mem[base..];
+                    let tlut = &tmem[0x200 * 9..];
+                    let mut v = Vec::new();
+                    let f = match fmt { 0 => decode_rows::<0>, 1 => decode_rows::<1>, 2 => decode_rows::<2>, 3 => decode_rows::<3>, 4 => decode_rows::<4>,
+                        5 => decode_rows::<5>, 6 => decode_rows::<6>, 8 => decode_rows::<8>, 9 => decode_rows::<9>, 0xA => decode_rows::<0xA>, 0xE => decode_rows::<0xE>, _ => decode_rows::<0xF> };
+                    f(img, w - 1, h - 1, tlut, tlut_fmt, &mut v);
+                    for y in 0..h { for x in 0..w {
+                        assert_eq!(v[(y * w + x) as usize], decode_texel(img, x, y, w - 1, fmt, tlut, tlut_fmt), "fmt {fmt:X} {w}x{h} at {x},{y} base {base:X}");
+                    } }
+                }
+            }
+        }
+    }
+}
+
 fn wrap(c: i32, mode: u32, size: i32) -> i32 {
     match mode {
         0 => c.clamp(0, size - 1),
@@ -113,6 +249,7 @@ fn wrap(c: i32, mode: u32, size: i32) -> i32 {
 }
 
 /// What a sample needs: the texture unit's registers and memory
+#[derive(Clone, Copy)]
 pub struct Unit<'a> {
     pub mode0: u32,
     pub mode1: u32,
@@ -129,7 +266,8 @@ pub struct Unit<'a> {
 
 /// A texture's levels decoded to RGBA: (width, texels) each
 pub struct Decoded {
-    pub levels: Vec<(usize, Vec<[u8; 4]>)>,
+    /// (width, height, texels) of each level
+    pub levels: Vec<(usize, usize, Vec<[u8; 4]>)>,
 }
 
 impl Unit<'_> {
@@ -217,10 +355,40 @@ impl Unit<'_> {
             let (wm1, hm1, texel) = self.level(mip);
             let (w, h) = (wm1 as usize + 1, hm1 as usize + 1);
             let mut v = Vec::with_capacity(w * h);
-            for y in 0..h as i32 { for x in 0..w as i32 { v.push(texel(x, y)); } }
-            (w, v)
+            if self.image1 >> 21 & 1 != 0 {
+                for y in 0..h as i32 { for x in 0..w as i32 { v.push(texel(x, y)); } }
+            } else {
+                // (from RAM: a loop made for each format, the same texels as level()'s)
+                let (img, tlut, tlut_fmt) = self.level_source(mip);
+                let f = match self.image0 >> 20 & 0xF {
+                    0 => decode_rows::<0>, 1 => decode_rows::<1>, 2 => decode_rows::<2>, 3 => decode_rows::<3>,
+                    4 => decode_rows::<4>, 5 => decode_rows::<5>, 6 => decode_rows::<6>, 8 => decode_rows::<8>,
+                    9 => decode_rows::<9>, 0xA => decode_rows::<0xA>, 0xE => decode_rows::<0xE>, _ => decode_rows::<0xF>,
+                };
+                f(img, wm1, hm1, tlut, tlut_fmt, &mut v);
+            }
+            (w, h, v)
         }).collect();
         Decoded { levels }
+    }
+
+    /// A RAM level's bytes and the palette, as level() reads them
+    fn level_source(&self, mip: i32) -> (&[u8], &[u8], u32) {
+        let ram_base = ((self.image3 & 0xFF_FFFF) << 5) as usize & 0x01FF_FFFF;
+        let img: &[u8] = self.ram.get(ram_base + self.level_offset(mip)..).unwrap_or(&[]);
+        (img, &self.tmem[((self.tlut & 0x3FF) << 9) as usize..], self.tlut >> 10 & 3)
+    }
+
+    /// The bytes levels 0 .. n read: each level's whole blocks from its offset
+    pub fn source_len(&self, n: i32) -> usize {
+        let fmt = self.image0 >> 20 & 0xF;
+        let (bw, bh) = block_size(fmt);
+        let block = if fmt == 6 { 64 } else { 32 };
+        let (wm1, hm1) = ((self.image0 & 0x3FF) as usize, (self.image0 >> 10 & 0x3FF) as usize);
+        (0..n.max(1)).map(|l| {
+            let (w, h) = ((wm1 >> l) + 1, (hm1 >> l) + 1);
+            self.level_offset(l) + w.div_ceil(bw as usize) * h.div_ceil(bh as usize) * block
+        }).max().unwrap_or(0)
     }
 
     /// The bytes decoding reads (for the cache's check): the image's levels, its palette
@@ -229,8 +397,9 @@ impl Unit<'_> {
         let (bw, bh) = block_size(fmt);
         let (wm1, hm1) = ((self.image0 & 0x3FF) as usize, (self.image0 >> 10 & 0x3FF) as usize);
         let block = if fmt == 6 { 64 } else { 32 };
-        // (generous: whole blocks of level 0 for every level, plus the offset)
-        let len = self.level_offset(n) + ((wm1 / bw as usize) + 1) * ((hm1 / bh as usize) + 1) * block;
+        let len = if GENEROUS_HASH.load(std::sync::atomic::Ordering::Relaxed) {
+            self.level_offset(n) + ((wm1 / bw as usize) + 1) * ((hm1 / bh as usize) + 1) * block
+        } else { self.source_len(n) };
         let ram_base = ((self.image3 & 0xFF_FFFF) << 5) as usize & 0x01FF_FFFF;
         let img = self.ram.get(ram_base..(ram_base + len).min(self.ram.len())).unwrap_or(&[]);
         let tlut = ((self.tlut & 0x3FF) << 9) as usize;
@@ -248,8 +417,8 @@ impl Unit<'_> {
 
     fn sample_mip(&self, mut s: i32, mut t: i32, mip: i32, linear: bool) -> [u8; 4] {
         if mip > 0 { s >>= mip; t >>= mip; }
-        if let Some((w, v)) = self.decoded.and_then(|d| d.levels.get(mip.max(0) as usize)) {
-            let (wm1, hm1) = (*w as i32 - 1, (v.len() / w) as i32 - 1);
+        if let Some((w, h, v)) = self.decoded.and_then(|d| d.levels.get(mip.max(0) as usize)) {
+            let (wm1, hm1) = (*w as i32 - 1, *h as i32 - 1);
             return self.filter(s, t, wm1, hm1, linear, |x, y| v[y as usize * w + x as usize]);
         }
         let (wm1, hm1, texel) = self.level(mip);

@@ -4,6 +4,7 @@
 //! After Dolphin's SWEfbInterface.cpp, TextureEncoder.cpp, CopyRegion.h and BPStructs.cpp
 //! (GPL-2.0-or-later).
 
+use super::pool::Pool;
 use super::texture::{c6, TMEM_SIZE};
 
 pub const EFB_W: usize = 640;
@@ -13,6 +14,42 @@ pub struct Efb {
     /// as Dolphin keeps it: RGB8 = R<<16|G<<8|B, RGBA6 = R6<<18|G6<<12|B6<<6|A6
     pub color: Vec<u32>,
     pub depth: Vec<u32>,
+}
+
+/// XFB copy: (destination lines, y scale's source height)
+fn xfb_lines(bp: &[u32; 0x100], h: usize) -> usize {
+    let ys = bp[0x4E] & 0x1FF;
+    let y_scale = if bp[0x52] >> 10 & 1 != 0 { 256.0 / ys.max(1) as f32 } else { ys as f32 / 256.0 };
+    ((1.0 + (h as f32 - 1.0) * y_scale) as usize).max(1)
+}
+
+/// Texture copy: (block width, block height, bytes a block, blocks across, blocks down)
+fn texture_blocks(bp: &[u32; 0x100]) -> (u32, u32, usize, u32, u32) {
+    let trig = bp[0x52];
+    let tf = trig >> 3 & 0xF;
+    let half = trig >> 9 & 1;
+    let (sw, sh) = ((bp[0x4A] & 0x3FF) >> half, (bp[0x4A] >> 10 & 0x3FF) >> half);
+    let (bw, bh, bytes) = match tf / 2 + (tf & 1) * 8 {
+        0 => (8u32, 8u32, 32usize),
+        1 | 2 | 7 | 8 | 9 | 10 => (8, 4, 32),
+        6 => (4, 4, 64),
+        _ => (4, 4, 32),
+    };
+    (bw, bh, bytes, sw / bw + 1, sh / bh + 1)
+}
+
+/// The RAM a copy writes: every byte is in lo .. hi
+pub fn copy_range(bp: &[u32; 0x100], rect: (usize, usize, usize, usize), ram_len: usize) -> (usize, usize) {
+    let (l, t, r, b) = rect;
+    let dest = ((bp[0x4B] & 0x00FF_FFFF) << 5) as usize & 0x01FF_FFFF;
+    let stride = ((bp[0x4D] & 0x3FF) << 5) as usize;
+    let len = if bp[0x52] >> 14 & 1 != 0 {
+        (xfb_lines(bp, b - t) - 1) * stride + (r - l) * 2
+    } else {
+        let (_, _, bytes, across, down) = texture_blocks(bp);
+        (down as usize - 1) * stride + across as usize * bytes
+    };
+    (dest, (dest + len).min(ram_len))
 }
 
 /// pixel formats (PE control bits 0-2)
@@ -69,16 +106,25 @@ impl Efb {
         let gb = bp[0x50];
         let c = [(ar & 0xFF) as u8, (gb >> 8) as u8, gb as u8, (ar >> 8) as u8];
         let z = bp[0x51] & 0xFF_FFFF;
+        let r = r.min(EFB_W);
+        if l >= r { return; }
         for y in t..b.min(EFB_H) {
-            for x in l..r.min(EFB_W) {
-                if cu || au { self.set(x, y, c, fmt, cu, au); }
-                if zu { self.depth[y * EFB_W + x] = z; }
+            let row = y * EFB_W + l..y * EFB_W + r;
+            if cu && au {
+                // (both: every pixel gets the same value, whatever was there)
+                self.color[row.start] = 0;
+                self.set(l, y, c, fmt, true, true);
+                let v = self.color[row.start];
+                self.color[row.clone()].fill(v);
+            } else if cu || au {
+                for x in l..r { self.set(x, y, c, fmt, cu, au); }
             }
+            if zu { self.depth[row].fill(z); }
         }
     }
 
     /// EFB -> XFB: YUYV at `dest` with `stride` bytes between lines
-    pub fn copy_to_xfb(&self, ram: &mut [u8], bp: &[u32; 0x100], rect: (usize, usize, usize, usize)) {
+    pub fn copy_to_xfb(&self, ram: &mut [u8], bp: &[u32; 0x100], rect: (usize, usize, usize, usize), pool: Option<&Pool>) {
         let (l, t, r, b) = rect;
         let fmt = bp[0x43] & 7;
         let trig = bp[0x52];
@@ -87,53 +133,55 @@ impl Efb {
         let (clamp_top, clamp_bottom) = (trig & 1 != 0, trig >> 1 & 1 != 0);
         let gamma = [1.0f32, 1.7, 2.2, 2.2][(trig >> 7 & 3) as usize];
         let coef = filter_coefficients(bp);
-        let ys = bp[0x4E] & 0x1FF;
-        let y_scale = if trig >> 10 & 1 != 0 { 256.0 / ys.max(1) as f32 } else { ys as f32 / 256.0 };
         let h = b - t;
-        let lines = ((1.0 + (h as f32 - 1.0) * y_scale) as usize).max(1);
+        let lines = xfb_lines(bp, h);
         let w = r - l;
+        let gamma_table: [u8; 256] = std::array::from_fn(|v| {
+            if gamma == 1.0 { v as u8 } else { ((v as f32 / 255.0).powf(1.0 / gamma) * 255.0).clamp(0.0, 255.0) as u8 }
+        });
+        let (ca, cb, cc) = (coef[0] + coef[1], coef[2] + coef[3] + coef[4], coef[5] + coef[6]);
         // each source line filtered and converted, then scaled to the destination lines
-        let mut src_lines: Vec<Vec<u8>> = Vec::with_capacity(h);
-        let mut yuv = vec![[0i32; 3]; w + 2];
-        for y in t..b {
-            let prev = y.saturating_sub(1).max(if clamp_top { t } else { 0 });
-            let next = (y + 1).min(if clamp_bottom { b } else { EFB_H } - 1);
-            for (i, x) in (l..r).enumerate() {
-                let cs = [self.get_color(x, prev, fmt), self.get_color(x, y, fmt), self.get_color(x, next, fmt)];
-                let mut c = [0u8; 3];
-                for k in 0..3 {
-                    let sum = cs[0][k] as u32 * (coef[0] + coef[1]) + cs[1][k] as u32 * (coef[2] + coef[3] + coef[4]) + cs[2][k] as u32 * (coef[5] + coef[6]);
-                    c[k] = (sum >> 6).min(255) as u8;
+        let mut src_lines = vec![0u8; h * w * 2];
+        Pool::fill(pool, &mut src_lines, w * 2, |first, run| {
+            let mut yuv = vec![[0i32; 3]; w + 2];
+            for (k, line) in run.chunks_exact_mut(w * 2).enumerate() {
+                let y = t + first + k;
+                let prev = y.saturating_sub(1).max(if clamp_top { t } else { 0 });
+                let next = (y + 1).min(if clamp_bottom { b } else { EFB_H } - 1);
+                for (i, x) in (l..r).enumerate() {
+                    let mid = self.get_color(x, y, fmt);
+                    // (most copies don't filter: all the weight, 64, on the line itself)
+                    let c: [u8; 3] = if (ca, cb, cc) == (0, 64, 0) {
+                        std::array::from_fn(|k| gamma_table[mid[k] as usize])
+                    } else {
+                        let (up, down) = (self.get_color(x, prev, fmt), self.get_color(x, next, fmt));
+                        std::array::from_fn(|k| gamma_table[((up[k] as u32 * ca + mid[k] as u32 * cb + down[k] as u32 * cc) >> 6).min(255) as usize])
+                    };
+                    yuv[i + 1] = to_yuv(c);
                 }
-                if gamma != 1.0 {
-                    for v in c.iter_mut() { *v = ((*v as f32 / 255.0).powf(1.0 / gamma) * 255.0).clamp(0.0, 255.0) as u8; }
+                yuv[0] = yuv[1];
+                yuv[w + 1] = yuv[w];
+                let mut i = 1;
+                while i + 1 <= w {
+                    line[(i - 1) * 2] = (yuv[i][0] + 16) as u8;
+                    line[(i - 1) * 2 + 1] = (128 + ((yuv[i - 1][1] + (yuv[i][1] << 1) + yuv[i + 1][1]) >> 2)) as u8;
+                    line[i * 2] = (yuv[i + 1][0] + 16) as u8;
+                    line[i * 2 + 1] = (128 + ((yuv[i - 1][2] + (yuv[i][2] << 1) + yuv[i + 1][2]) >> 2)) as u8;
+                    i += 2;
                 }
-                yuv[i + 1] = to_yuv(c);
             }
-            yuv[0] = yuv[1];
-            yuv[w + 1] = yuv[w];
-            let mut line = vec![0u8; w * 2];
-            let mut i = 1;
-            while i + 1 <= w {
-                line[(i - 1) * 2] = (yuv[i][0] + 16) as u8;
-                line[(i - 1) * 2 + 1] = (128 + ((yuv[i - 1][1] + (yuv[i][1] << 1) + yuv[i + 1][1]) >> 2)) as u8;
-                line[i * 2] = (yuv[i + 1][0] + 16) as u8;
-                line[i * 2 + 1] = (128 + ((yuv[i - 1][2] + (yuv[i][2] << 1) + yuv[i + 1][2]) >> 2)) as u8;
-                i += 2;
-            }
-            src_lines.push(line);
-        }
+        });
         for dy in 0..lines {
             // (nearest line, as Dolphin's CopyRegion)
             let sy = (dy as f64 * h as f64 / lines as f64).round() as usize;
-            let line = &src_lines[sy.min(h - 1)];
+            let line = &src_lines[sy.min(h - 1) * w * 2..][..w * 2];
             let a = dest + dy * stride;
             if a + line.len() <= ram.len() { ram[a..a + line.len()].copy_from_slice(line); }
         }
     }
 
     /// EFB -> texture in RAM, in the copy format's tiling
-    pub fn copy_to_texture(&self, ram: &mut [u8], bp: &[u32; 0x100], rect: (usize, usize, usize, usize)) {
+    pub fn copy_to_texture(&self, ram: &mut [u8], bp: &[u32; 0x100], rect: (usize, usize, usize, usize), pool: Option<&Pool>) {
         let trig = bp[0x52];
         let fmt = bp[0x43] & 7;
         let tf = trig >> 3 & 0xF;
@@ -144,8 +192,6 @@ impl Efb {
         let dest = ((bp[0x4B] & 0x00FF_FFFF) << 5) as usize & 0x01FF_FFFF;
         let stride = ((bp[0x4D] & 0x3FF) << 5) as usize;
         let (l, t, _, _) = rect;
-        let sw = (bp[0x4A] & 0x3FF) >> half as u32;
-        let shh = (bp[0x4A] >> 10 & 0x3FF) >> half as u32;
         // the source texel as bytes [c0 c1 c2 a] = B G R A, or for depth Z low / mid / high
         let src = |x: u32, y: u32| -> [u8; 4] {
             let sc = |xx: usize, yy: usize| -> [u8; 4] {
@@ -165,19 +211,14 @@ impl Efb {
             }
         };
         let intensity = |c: [u8; 4]| -> u8 { ((4096 + 66 * c[2] as u32 + 129 * c[1] as u32 + 25 * c[0] as u32) >> 8) as u8 };
-        let (bw, bh, bytes_per_block) = match copy_fmt {
-            0 => (8u32, 8u32, 32usize),
-            1 | 2 | 7 | 8 | 9 | 10 => (8, 4, 32),
-            6 => (4, 4, 64),
-            _ => (4, 4, 32),
-        };
-        let (sblocks, tblocks) = ((sw / bw) + 1, (shh / bh) + 1);
-        for tb in 0..tblocks {
-            let row = dest + tb as usize * stride;
-            for sb in 0..sblocks {
-                let out = row + sb as usize * bytes_per_block;
-                if out + bytes_per_block > ram.len() { continue; }
-                let mut block = vec![0u8; bytes_per_block];
+        let (bw, bh, bytes_per_block, sblocks, tblocks) = texture_blocks(bp);
+        // (rows of blocks made on the drawing threads, then stored in order)
+        let row_bytes = sblocks as usize * bytes_per_block;
+        let mut rows = vec![0u8; tblocks as usize * row_bytes];
+        Pool::fill(pool, &mut rows, row_bytes, |first, run| for (k, row) in run.chunks_exact_mut(row_bytes).enumerate() {
+            let tb = (first + k) as u32;
+            for (sb, block) in row.chunks_exact_mut(bytes_per_block).enumerate() {
+                let sb = sb as u32;
                 for ty in 0..bh {
                     for sx in 0..bw {
                         let (x, y) = (sb * bw + sx, tb * bh + ty);
@@ -216,8 +257,13 @@ impl Efb {
                         }
                     }
                 }
-                ram[out..out + bytes_per_block].copy_from_slice(&block);
             }
+        });
+        for (tb, row) in rows.chunks_exact(row_bytes).enumerate() {
+            let out = dest + tb * stride;
+            // (whole blocks up to the end of memory)
+            let n = ram.len().saturating_sub(out).min(row_bytes) / bytes_per_block * bytes_per_block;
+            if n > 0 { ram[out..out + n].copy_from_slice(&row[..n]); }
         }
     }
 
@@ -370,3 +416,78 @@ fn to_yuv(c: [u8; 3]) -> [i32; 3] {
 
 /// (TMEM is shared with the palettes; nothing else needed here)
 pub const _TMEM: usize = TMEM_SIZE;
+
+#[cfg(test)]
+mod copy_tests {
+    use super::*;
+
+    /// Nothing written outside lo .. hi, and the range isn't loose
+    fn only_in(ram: &[u8], (lo, hi): (usize, usize), tight: bool, what: &str) {
+        assert!(ram[..lo].iter().chain(&ram[hi..]).all(|&b| b == 0), "written outside {lo:X}..{hi:X}");
+        assert!(!tight || ram[lo..(lo + 64).min(hi)].iter().any(|&b| b != 0) && ram[hi.saturating_sub(256).max(lo)..hi].iter().any(|&b| b != 0), "loose: {lo:X}..{hi:X} {what}");
+    }
+
+    /// Copies of a random EFB: every texture format with and without half scale and
+    /// intensity, depth, and XFB copies with filter, gamma, clamps and y scale; also clears
+    fn hash_of(pool: Option<&Pool>) -> u64 {
+        let mut e = Efb::new();
+        let mut s = 0x1234_5678u32;
+        let mut rnd = || { s ^= s << 13; s ^= s >> 17; s ^= s << 5; s };
+        for v in e.color.iter_mut().chain(e.depth.iter_mut()) { *v = rnd() & 0xFF_FFFF; }
+        let mut h = 0xcbf29ce484222325u64;
+        let mut eat = |b: &[u8]| for c in b.chunks(8) {
+            let mut w = [0u8; 8]; w[..c.len()].copy_from_slice(c);
+            h = (h ^ u64::from_le_bytes(w)).wrapping_mul(0x100000001b3).rotate_left(17);
+        };
+        let mut bp = [0u32; 0x100];
+        for fmt in [RGB8_Z24, RGBA6_Z24, Z24] {
+            bp[0x43] = fmt;
+            for k in 0..64u32 {
+                // (the last destination runs past the end of memory)
+                let mut ram = vec![0u8; 0x10_0000];
+                bp[0x4B] = if k % 16 == 5 { 0xF_F000 >> 5 } else { 0x1000 >> 5 };
+                let (l, t, r, b) = (6usize, 10usize, 6 + 201, 10 + 77 + (k as usize & 3));
+                bp[0x4A] = (r - l - 1) as u32 | ((b - t - 1) as u32) << 10;
+                bp[0x4D] = 0x90;
+                bp[0x52] = (k & 15) << 3 | (k >> 4 & 1) << 9 | if k >> 5 & 1 != 0 { 3 << 15 } else { 0 };
+                e.copy_to_texture(&mut ram, &bp, (l, t, r, b), pool);
+                eat(&ram);
+                // (formats past 12 are zeros; the end of memory cuts off whole blocks)
+                only_in(&ram, copy_range(&bp, (l, t, r, b), ram.len()), (k & 15) / 2 + (k & 1) * 8 <= 12 && k % 16 != 5, &format!("{fmt} tex {k}"));
+                if k < 16 {
+                    ram.fill(0);
+                    bp[0x4D] = 0x30;
+                    bp[0x52] = k & 3 | (k >> 2 & 3) << 7 | (k & 1) << 10;
+                    let c: [u32; 7] = if k & 4 != 0 { [0, 0, 21, 22, 21, 0, 0] } else { [4, 8, 12, 16, 12, 8, 4] };
+                    bp[0x53] = c[0] | c[1] << 6 | c[2] << 12 | c[3] << 18;
+                    bp[0x54] = c[4] | c[5] << 6 | c[6] << 12;
+                    bp[0x4E] = if k & 2 != 0 { 200 } else { 256 };
+                    let rect = if k & 8 != 0 { (0, 0, 640, 528) } else { (l, t, r - 1, b) };
+                    e.copy_to_xfb(&mut ram, &bp, rect, pool);
+                    eat(&ram);
+                    bp[0x52] |= 1 << 14;
+                    only_in(&ram, copy_range(&bp, rect, ram.len()), k % 16 != 5, &format!("{fmt} xfb {k}"));
+                }
+            }
+            for k in 0..8u32 {
+                bp[0x41] = (k & 3) << 3;
+                bp[0x40] = (k >> 2) << 4;
+                (bp[0x4F], bp[0x50], bp[0x51]) = (0xA55B, 0x37C9, 0x81_2345);
+                e.clear((3 + k as usize, 5, 400, 90 + 3 * k as usize), &bp);
+                for v in e.color.iter().chain(e.depth.iter()) { eat(&v.to_le_bytes()); }
+            }
+        }
+        h
+    }
+
+    #[test]
+    fn copies_and_clears_are_the_same_on_threads_and_as_before() {
+        let one = hash_of(None);
+        println!("COPYHASH {one:016x}");
+        for n in [1, 4, 15] { assert_eq!(hash_of(Some(&Pool::new(n))), one, "{n} workers"); }
+        // (from the code before copies went to the threads, commit 1784006)
+        assert_eq!(one, GOLDEN);
+    }
+
+    const GOLDEN: u64 = 0xd82a_d959_eecd_920b;
+}

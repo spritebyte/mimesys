@@ -196,6 +196,9 @@ impl Di {
         self.due = Some(now + delay);
     }
 
+    /// Bytes the command in flight will write to RAM
+    pub fn dma_bytes(&self) -> usize { match &self.pending { Some(Pending::Read(d)) if self.cr & 2 != 0 => d.len(), _ => 0 } }
+
     /// The command in flight finishes: DMA, then the interrupt.
     pub fn complete(&mut self, ram: &mut [u8]) {
         self.due = None;

@@ -15,6 +15,7 @@ pub mod exi;
 pub mod gpu;
 pub mod hw;
 pub mod idle;
+pub mod spin;
 pub mod memcard;
 pub mod si;
 pub mod vi;
@@ -34,7 +35,7 @@ pub const OUT_H: usize = 576;
 /// The IPL ROM's size (the optional BIOS: fonts, and later the real boot)
 pub const IPL_SIZE: usize = 2 << 20;
 /// which delivery this is (printed at load, so a log says which build made it)
-pub const CORE_REV: &str = "gamecube_030";
+pub const CORE_REV: &str = "gamecube_036";
 /// the most the CPU runs before the devices catch up
 /// Frames without a new picture (after the first) before the state is saved: 10 s
 const STUCK_FRAMES: u64 = 600;
@@ -123,6 +124,8 @@ pub struct GcSystem {
     /// idle loops found, and the CPU time skipped in them
     idle: idle::IdleCache,
     pub idle_cycles: u64,
+    /// longer waits (loops that call functions)
+    spin: spin::Spin,
     last_idle: (u64, u64),
     halt_logged: bool,
     /// CPU faults logged so far (the first FAULT_LOGS)
@@ -145,6 +148,14 @@ pub struct GcSystem {
     pub jit: Box<Jit>,
     pub jit_on: bool,
     last_jit: (u64, u64),
+    /// the drawing counts at the last report
+    last_draw: gpu::DrawStats,
+    /// host time making the output picture; it and the DSP's at the last report
+    video_time: std::time::Duration,
+    last_parts: (std::time::Duration, std::time::Duration),
+    last_waited: std::time::Duration,
+    /// the JIT's run counts at the last report: from the run loop, quick ones, interpreted
+    last_runs: [u64; 3],
     /// "save the next frame": asked for, and the option's last value
     pub dump_next: bool,
     dump_armed: bool,
@@ -181,10 +192,12 @@ impl GcSystem {
             booted: Err(String::new()),
             save_path: String::new(),
             debug: false,
-            host_time: Default::default(), idle: Default::default(), idle_cycles: 0, last_idle: (0, 0), halt_logged: false, faults_logged: 0, watch_logged: 0, watch_from: 0, watch_save: false, watch_chain: false, gpu_log: false, last_picture: (0, 0), stuck_logged: false, last_pixels: 0, idle_skip: true, dump_next: false, dump_armed: false,
-            jit: Box::new(Jit::new()), jit_on: cfg!(any(target_arch = "x86_64", target_arch = "aarch64")), last_jit: (0, 0),
+            host_time: Default::default(), idle: Default::default(), idle_cycles: 0, spin: Default::default(), last_idle: (0, 0), halt_logged: false, faults_logged: 0, watch_logged: 0, watch_from: 0, watch_save: false, watch_chain: false, gpu_log: false, last_picture: (0, 0), stuck_logged: false, last_pixels: 0, idle_skip: true, dump_next: false, dump_armed: false,
+            jit: Box::new(Jit::new()), jit_on: cfg!(any(target_arch = "x86_64", target_arch = "aarch64")), last_jit: (0, 0), last_draw: Default::default(), video_time: Default::default(), last_parts: Default::default(), last_waited: Default::default(), last_runs: [0; 3],
             last_report: (0, Default::default(), Default::default()),
         };
+        // (drawing in the background needs a few threads to be worth it; tests ask for it)
+        s.hw.gpu.background = !cfg!(test) && s.hw.gpu.threads >= 4;
         if let Ok(v) = std::env::var("MIMESYS_GC") { s.apply_settings(&v); }
         s.boot(&media);
         if let Err(e) = &s.booted { return Err(format!("GameCube boot failed: {e}")); }
@@ -208,6 +221,8 @@ impl GcSystem {
         let limit = self.cpu.cycles + hw::CPU_CLOCK / 25;
         while !self.hw.vi.field_done && self.cpu.cycles < limit {
             let stop = self.hw.next_event.min(self.cpu.cycles + SLICE).min(self.cpu.cycles.saturating_add(self.cpu.cycles_to_decrementer().max(1)));
+            // (still in a wait proven to repeat: on to the next event)
+            if self.idle_skip && self.spin.still(&self.cpu, &mut self.hw) { self.skip_spin(); }
             while self.cpu.cycles < stop {
                 // (`from`: the last instruction run, a block's branch)
                 let from = if self.jit_on {
@@ -226,12 +241,46 @@ impl GcSystem {
                     if !self.halt_logged && idle::is_halt(&self.hw, self.cpu.pc) { self.log_halt(); }
                 }
             }
+            // (the slice is over, the next event may not be here yet)
+            if self.idle_skip && self.hw.watch.is_empty() {
+                let event = self.next_event();
+                if self.spin.look(&mut self.cpu, &mut self.hw, event) { self.skip_spin(); }
+            }
             self.hw.update(self.cpu.cycles);
             if !self.hw.watch_hits.is_empty() { self.log_watch(None); }
             if self.cpu.faults != self.faults_logged && self.faults_logged < FAULT_LOGS { self.log_fault(); }
         }
         let (w, h) = (OUT_W, OUT_H);
-        self.hw.vi.render(&self.hw.ram, &mut self.frame, w, h);
+        // (while drawing is still behind, the picture is made there, and shown when it's done)
+        let Hw { gpu, vi, ram, .. } = &mut self.hw;
+        if gpu.picture(vi, ram, w, h) { self.hw.take_marks(); return; }
+        let t = std::time::Instant::now();
+        self.hw.vi.render(&self.hw.ram, &mut self.frame, w, h, self.hw.gpu.pool());
+        self.video_time += t.elapsed();
+    }
+
+    /// Where optimised blocks most often go back to the run loop: address, instruction, share
+    fn jit_exits(&mut self) -> Option<String> {
+        let mut v: Vec<(u32, u32)> = std::mem::take(&mut self.jit.exits).into_iter().collect();
+        let all: u32 = v.iter().map(|x| x.1).sum();
+        if all < 50 { return None; }
+        v.sort_unstable_by_key(|x| (std::cmp::Reverse(x.1), x.0));
+        let top: Vec<String> = v.iter().take(10).map(|&(a, n)| format!("{a:08X} {:08X} {:.0}%", self.hw.ram32(a), n as f64 * 100.0 / all as f64)).collect();
+        Some(format!("GC: blocks not linked on, by their last instruction: {} | long waits: {} skips, {} looks", top.join(", "), std::mem::take(&mut self.spin.skips), std::mem::take(&mut self.spin.probes)))
+    }
+
+    /// When something outside the CPU may next act: a device, or the decrementer
+    fn next_event(&self) -> u64 {
+        self.hw.next_event.min(self.cpu.cycles.saturating_add(self.cpu.cycles_to_decrementer().max(1)))
+    }
+
+    /// The CPU is in a wait that repeats (`spin`): on to the next event
+    fn skip_spin(&mut self) {
+        let event = self.next_event();
+        if event <= self.cpu.cycles { return; }
+        self.idle_cycles += event - self.cpu.cycles;
+        self.cpu.cycles = event;
+        self.spin.skipped_to(event);
     }
 
     /// Speed features off or on, for tracking down a problem: "threads=1,texcache=0,
@@ -246,6 +295,7 @@ impl GcSystem {
                 "defer" => self.hw.gpu.immediate = !on,
                 "idle" => self.idle_skip = on,
                 "jit" => self.jit_on = on,
+                "background" => self.hw.gpu.background = on,
                 // watch=80CEF200+80/80CCBCE0+30: log writes there (hex address + bytes,
                 // 4 if left out). The JIT's stores go straight to RAM, so this turns it off.
                 "watch" => {
@@ -277,8 +327,8 @@ impl GcSystem {
     fn settings_line(&self) -> String {
         let g = &self.hw.gpu;
         let on = |b: bool| if b { "on" } else { "off" };
-        format!("drawing on {} threads, texture cache {}, deferred drawing {}, idle skipping {}, CPU JIT {}", g.threads,
-            on(g.tex_cache_on), on(!g.immediate), on(self.idle_skip), on(self.jit_on))
+        format!("drawing on {} threads, texture cache {}, deferred drawing {}, idle skipping {}, CPU JIT {}, drawing in the background {}", g.threads,
+            on(g.tex_cache_on), on(!g.immediate), on(self.idle_skip), on(self.jit_on), on(g.background))
     }
 
     /// The SDK's PPCHalt: the game stopped for good (after OSPanic / OSFatal, often a
@@ -374,7 +424,8 @@ impl GcSystem {
     }
 
     /// The CPU state and RAM (`halt_dump`) to `<stem>_N.bin` next to the log
-    fn save_state(&self, stem: &str) {
+    fn save_state(&mut self, stem: &str) {
+        self.hw.finish_drawing();
         let Some(dir) = crate::common::debug_log::dir() else { return };
         let Some(path) = (1..10_000).map(|n| dir.join(format!("{stem}_{n}.bin"))).find(|p| !p.exists()) else { return };
         match std::fs::write(&path, self.halt_dump()) {
@@ -428,12 +479,41 @@ impl GcSystem {
         self.last_idle = (self.cpu.cycles, self.idle_cycles);
         let (j0, t0) = self.last_jit;
         let jit = if self.jit_on {
-            format!(" | JIT {} blocks (+{}, {} optimised, {:.0} ms translating)", self.jit.len(), self.jit.compiled - j0, self.jit.optimized,
-                (self.jit.compile_us - t0) as f64 / 1000.0)
+            let runs = [self.jit.runs, self.jit.quick_runs, self.jit.interpreted];
+            let old = std::mem::replace(&mut self.last_runs, runs);
+            let k = |n: usize| (runs[n] - old[n]) as f64 / frames / 1000.0;
+            format!(" | JIT {} blocks (+{}, {} optimised, {:.0} ms translating), a frame: {:.1}K entries, {:.1}K of them quick blocks, {:.1}K interpreted", self.jit.len(), self.jit.compiled - j0, self.jit.optimized,
+                (self.jit.compile_us - t0) as f64 / 1000.0, k(0), k(1), k(2))
         } else { String::new() };
+        let translating = (self.jit.compile_us - t0) as f64 / 1000.0 / frames;
         self.last_jit = (self.jit.compiled, self.jit.compile_us);
         crate::dlog!("GC: speed {ms:.1} ms a frame ({gpu_ms:.1} ms drawing), {:.0}% of full speed | CPU idle (skipped) {idle:.0}%{jit}", (16.683 / ms.max(0.001) * 100.0).min(9999.0));
+        if let Some(l) = self.jit_exits() { crate::dlog!("{l}"); }
         self.last_report = (self.current_frame, self.host_time, self.hw.gpu.draw_time);
+        let (d, l) = (self.hw.gpu.stats, std::mem::replace(&mut self.last_draw, self.hw.gpu.stats));
+        // where the whole frame's host time goes
+        let part = |a: std::time::Duration, b: std::time::Duration| (a - b).as_secs_f64() * 1000.0 / frames;
+        let (vertices, copies) = (part(d.vertices, l.vertices), part(d.copies, l.copies));
+        let (v0, s0) = std::mem::replace(&mut self.last_parts, (self.video_time, self.hw.dsp_time));
+        let (video, sound) = (part(self.video_time, v0), part(self.hw.dsp_time, s0));
+        if self.hw.gpu.background {
+            // (the frame is the CPU thread's time; rasterizing and copies go on next to it)
+            let w = self.hw.gpu.waited();
+            let waited = part(w, std::mem::replace(&mut self.last_waited, w));
+            let (triangles, raster) = (part(d.setup, l.setup) + part(d.textures, l.textures), part(d.raster, l.raster));
+            crate::dlog!("GC: time a frame: in the background: rasterizing {raster:.1} ms, EFB copies {copies:.1} ms, pictures {:.1} ms | with the game: waiting for drawing {waited:.1} ms, vertices {vertices:.1} ms, triangles and textures {triangles:.1} ms, sound DSP {sound:.1} ms, video out {video:.1} ms, translating {translating:.1} ms, game code and the rest {:.1} ms",
+                part(d.pictures, l.pictures), ms - waited - vertices - triangles - sound - video - translating);
+        } else {
+            crate::dlog!("GC: time a frame: drawing {gpu_ms:.1} ms, vertices {vertices:.1} ms, EFB copies {copies:.1} ms, sound DSP {sound:.1} ms, video out {video:.1} ms, translating {translating:.1} ms, game code and the rest {:.1} ms",
+                ms - gpu_ms - vertices - copies - sound - video - translating);
+        }
+        if d.flushes > l.flushes {
+            let ms = |a: std::time::Duration, b: std::time::Duration| (a - b).as_secs_f64() * 1000.0 / frames;
+            let (busy, all) = (ms(d.busiest, l.busiest), ms(d.all_threads, l.all_threads));
+            crate::dlog!("GC: drawing a frame: {:.1} flushes ({:.1} on one thread) | setup {:.1} ms, textures {:.1} ms ({:.1} decoded, {:.0}K texels), rasterizing {:.1} ms (busiest thread {busy:.1} ms, all threads {all:.1} ms)",
+                (d.flushes - l.flushes) as f64 / frames, (d.single - l.single) as f64 / frames, ms(d.setup, l.setup), ms(d.textures, l.textures),
+                (d.decodes - l.decodes) as f64 / frames, (d.decoded_texels - l.decoded_texels) as f64 / frames / 1000.0, ms(d.raster, l.raster));
+        }
         crate::dlog!("GC: frame {} pc {:08X} lr {:08X} msr {:08X} | PI cause {:08X} mask {:08X} | DI cmds {} | GPU prims {} verts {} pixels {} draws {} XFB copies {} texture copies {} | DSP mails {}",
             self.current_frame, self.cpu.pc, self.cpu.spr[crate::common::cpu::gekko::SPR_LR], self.cpu.msr,
             self.hw.pi.cause, self.hw.pi.mask, self.hw.di.commands,
@@ -512,7 +592,7 @@ impl System for GcSystem {
             self.save_state("gc_state");
         }
         self.run_field();
-        { let Hw { gpu, ram, .. } = &mut self.hw; gpu.flush(ram); }
+        { let Hw { gpu, ram, .. } = &mut self.hw; gpu.flush(ram); gpu.end_field(); gpu.show(&mut self.frame); }
         self.host_time += t.elapsed();
         self.current_frame += 1;
         self.hw.ai.render(self.hw.now);

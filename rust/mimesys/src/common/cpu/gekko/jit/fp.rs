@@ -351,7 +351,7 @@ impl<'a, 'b> Emit<'a, 'b> {
         let slow = self.b.create_block();
         let join = self.b.create_block();
         self.b.append_block_param(join, types::I64);
-        self.b.ins().brif(ok, fast, &[], slow, &[]);
+        self.load_check(o, ok, fast, slow);
         self.b.switch_to_block(fast);
         self.b.seal_block(fast);
         let p = self.host(o);

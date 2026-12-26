@@ -7,7 +7,8 @@
 //! (GPL-2.0-or-later).
 
 pub mod efb;
-mod pool;
+pub mod pool;
+pub mod background;
 pub mod capture;
 pub mod raster;
 pub mod texture;
@@ -85,6 +86,67 @@ pub fn triangle_areas(p: [[f32; 3]; 3], sc: [f64; 4]) -> (f64, f64) {
 }
 
 /// The first rows of `n` bands of the EFB: even, so a 2x2 block (the LOD's) is never split
+/// Draw queued batches into the EFB (its rows shared out over the threads), and count the
+/// pixels
+fn rasterize(efb: &mut Efb, pool: &mut Option<pool::Pool>, d: &background::Draw, ram: &[u8], tmem: &[u8], stats: &mut DrawStats) -> u64 {
+    let (batches, n) = (&d.batches, d.threads);
+    let t0 = std::time::Instant::now();
+    stats.flushes += 1;
+    if n == 1 { stats.single += 1; }
+    // (first, the textures that were left for later)
+    for x in batches.iter().flat_map(|b| b.tex.iter().flatten()) { x.get(ram, stats); }
+    // (more bands than threads, taken as threads come free: a busy part of the screen
+    // doesn't hold up the rest)
+    let k = if n == 1 { 1 } else { (n * BANDS_PER_THREAD).min(efb::EFB_H / 8) };
+    let starts = band_starts(k);
+    if n > 1 && pool.as_ref().is_none_or(|p| p.workers() + 1 < n) { *pool = Some(pool::Pool::new(n - 1)); }
+    let draw_band = |mut view: efb::EfbView<'_>, rows: (i32, i32)| -> u64 {
+        let mut pixels = 0;
+        for b in batches {
+            let tex: [Option<&texture::Decoded>; 8] = std::array::from_fn(|k| b.tex[k].as_ref().map(|t| t.decoded.get().unwrap()));
+            let mut ctx = raster::Ctx {
+                bp: &b.state.bp, xf: &[], efb: Some(efb::EfbView { color: &mut *view.color, depth: &mut *view.depth, y0: view.y0 }),
+                queue: None, band: rows, vp_width: b.state.vp_width,
+                ram, tmem, tev_regs: &b.state.tev_regs, konst: &b.state.konst, pixels: &mut pixels, tex, tev: None, units: None,
+            };
+            for t in &b.tris { ctx.raster(t); }
+        }
+        pixels
+    };
+    let rows: Vec<(i32, i32)> = (0..k).map(|i| (starts[i] as i32, starts.get(i + 1).map_or(efb::EFB_H, |&e| e) as i32)).collect();
+    let jobs: Vec<std::sync::Mutex<Option<(efb::EfbView<'_>, (i32, i32))>>> =
+        efb.bands(&starts).into_iter().zip(rows).map(|j| std::sync::Mutex::new(Some(j))).collect();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    // each thread: (pixels, time)
+    let work = || -> (u64, std::time::Duration) {
+        let t = std::time::Instant::now();
+        let mut pixels = 0;
+        loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(job) = jobs.get(i) else { break };
+            let (v, r) = job.lock().unwrap().take().unwrap();
+            pixels += draw_band(v, r);
+        }
+        (pixels, t.elapsed())
+    };
+    let mut results = vec![(0u64, std::time::Duration::ZERO); n];
+    if n == 1 {
+        results[0] = work();
+    } else {
+        let f = &work;
+        let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = results.iter_mut()
+            .map(|r| Box::new(move || *r = f()) as Box<dyn FnOnce() + Send + '_>).collect();
+        pool.as_ref().unwrap().run(tasks);
+    }
+    stats.raster += t0.elapsed();
+    stats.busiest += results.iter().map(|r| r.1).max().unwrap_or_default();
+    stats.all_threads += results.iter().map(|r| r.1).sum::<std::time::Duration>();
+    results.iter().map(|r| r.0).sum()
+}
+
+/// bands a flush is cut into, for each drawing thread
+pub const BANDS_PER_THREAD: usize = 3;
+
 pub fn band_starts(n: usize) -> Vec<usize> { (0..n).map(|k| (k * efb::EFB_H / n) & !1).collect() }
 
 /// (replay tool) a pixel followed through a frame's draws
@@ -115,11 +177,77 @@ struct TexKey {
 struct Batch {
     state: Box<RasterState>,
     tris: Vec<[vertex::OutVertex; 3]>,
+    /// its texture maps, decoded as it was queued (None: not used, or read from TMEM as drawn)
+    tex: [Option<std::sync::Arc<Tex>>; 8],
+}
+
+/// A texture for a batch: decoded when queued, or (its RAM still to be written by a copy in
+/// the background) by the job that first draws with it, which runs right after that copy
+struct Tex {
+    decoded: std::sync::OnceLock<texture::Decoded>,
+    later: Option<([u32; 4], i32)>,
+}
+
+impl Tex {
+    fn now(d: texture::Decoded) -> Self { Tex { decoded: d.into(), later: None } }
+    /// The texels (`ram`: only read for a texture left for later)
+    fn get(&self, ram: &[u8], stats: &mut DrawStats) -> &texture::Decoded {
+        self.decoded.get_or_init(|| {
+            let (r, n) = self.later.expect("a texture to decode");
+            let d = texture::Unit { mode0: r[0], mode1: r[1], image0: r[2], image1: 0, image2: 0, image3: r[3], tlut: 0, ram, tmem: no_tmem(), decoded: None }.decode(n);
+            stats.decodes += 1;
+            stats.decoded_texels += d.levels.iter().map(|l| l.2.len() as u64).sum::<u64>();
+            d
+        })
+    }
+}
+
+/// TMEM for draws that don't read it
+fn no_tmem() -> &'static [u8] {
+    static T: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
+    T.get_or_init(|| vec![0; TMEM_SIZE])
+}
+
+/// Where drawing time goes (for the speed line): flushes, and host time in each part
+#[derive(Clone, Copy, Default)]
+pub struct DrawStats {
+    pub flushes: u64,
+    /// flushes too small for the threads
+    pub single: u64,
+    /// setting up triangles, getting textures (decoding those not cached), rasterizing
+    pub setup: std::time::Duration,
+    pub textures: std::time::Duration,
+    pub raster: std::time::Duration,
+    /// the busiest thread's time in each flush, and every thread's time, summed
+    pub busiest: std::time::Duration,
+    pub all_threads: std::time::Duration,
+    /// reading and transforming vertices; EFB copies and clears
+    pub vertices: std::time::Duration,
+    pub copies: std::time::Duration,
+    /// output pictures made in the background
+    pub pictures: std::time::Duration,
+    /// textures decoded (not found in the cache), and their texels
+    pub decodes: u64,
+    pub decoded_texels: u64,
+}
+
+impl DrawStats {
+    fn add(&mut self, o: &DrawStats) {
+        self.flushes += o.flushes; self.single += o.single; self.decodes += o.decodes; self.decoded_texels += o.decoded_texels;
+        self.setup += o.setup; self.textures += o.textures; self.raster += o.raster; self.busiest += o.busiest;
+        self.all_threads += o.all_threads; self.vertices += o.vertices; self.copies += o.copies; self.pictures += o.pictures;
+    }
 }
 
 pub struct Gpu {
-    /// gather pipe bytes not yet sent (it bursts 32 at a time)
-    pipe: Vec<u8>,
+    /// gather pipe bytes not yet sent (it bursts 32 at a time): the first `piped` of `pipe`
+    pipe: [u8; 40],
+    piped: usize,
+    /// a spare buffer for the next output picture
+    spare: Vec<u8>,
+    /// a display list is running, and its vertices so far
+    in_list: bool,
+    pub vertex_cache: vertex::Cache,
     cp_ctrl: u16,
     cp_token: u16,
     pub fifo_base: u32,
@@ -154,7 +282,8 @@ pub struct Gpu {
     /// XF memory and registers (0x1000-0x1057)
     pub xf: Vec<u32>,
     pub bp_regs: [u32; 0x100],
-    pub efb: Efb,
+    /// (boxed: drawing in the background keeps a pointer to it)
+    pub efb: Box<Efb>,
     pub tmem: Vec<u8>,
     /// TEV colour registers (prev, c0, c1, c2) and konst colours, RGBA
     pub tev_regs: [[i16; 4]; 4],
@@ -171,8 +300,17 @@ pub struct Gpu {
     /// flush: before anything reads the EFB or changes what drawing reads)
     queue: Vec<Batch>,
     queued_area: f64,
+    /// textures looked up since the last flush or TMEM change (each hashed once)
+    seen: std::collections::HashMap<TexKey, std::sync::Arc<Tex>>,
+    /// textures left for the background, by the copy job they wait for
+    later: std::collections::HashMap<TexKey, (u64, std::sync::Arc<Tex>)>,
+    /// a queued batch reads TMEM as it's drawn: TMEM loads must draw the queue first
+    queue_reads_tmem: bool,
+    /// TMEM or RAM textures changed: the next draw starts a new batch (its textures again)
+    new_batch: bool,
+    pub stats: DrawStats,
     /// decoded textures, by their registers: (source hash, levels)
-    tex_cache: std::collections::HashMap<TexKey, (u64, std::sync::Arc<texture::Decoded>)>,
+    tex_cache: std::collections::HashMap<TexKey, (u64, std::sync::Arc<Tex>)>,
     tex_cache_texels: usize,
     /// (for tracking down problems: textures read texel by texel; each draw drawn at once)
     pub tex_cache_on: bool,
@@ -193,6 +331,11 @@ pub struct Gpu {
     /// threads drawing a flush (each its band of rows), and those kept for it
     pub threads: usize,
     pool: Option<pool::Pool>,
+    /// draw on a thread of its own while the CPU runs on (background.rs), that thread once
+    /// it's needed, and what it shares with the devices
+    pub background: bool,
+    pub bg: Option<background::Background>,
+    pub fence: std::sync::Arc<background::Shared>,
     /// counts (for the log / tests)
     pub primitives: u64,
     pub vertices: u64,
@@ -203,14 +346,14 @@ pub struct Gpu {
 impl Gpu {
     pub fn new() -> Self {
         Gpu {
-            pipe: Vec::new(), cp_ctrl: 0, cp_token: 0, fifo_base: 0, fifo_end: 0, hi_wm: 0, lo_wm: 0,
+            pipe: [0; 40], piped: 0, spare: Vec::new(), in_list: false, vertex_cache: Default::default(), cp_ctrl: 0, cp_token: 0, fifo_base: 0, fifo_end: 0, hi_wm: 0, lo_wm: 0,
             fifo_wptr: 0, fifo_rptr: 0, fifo_bp: 0, partial: Vec::new(), pe_ctrl: 0, pe_token: 0,
             pe_token_pending: false, pe_finish_pending: false, pe_token_at: None, pe_finish_at: None, now: 0, busy_until: 0, pe_events: Default::default(), live_log: false, live_logged: 0,
             cp_regs: [0; 0x100], xf: vec![0; XF_SIZE], bp_regs: { let mut b = [0; 0x100]; b[0xFE] = 0xFF_FFFF; b },
-            efb: Efb::new(), tmem: vec![0; TMEM_SIZE], tev_regs: [[0; 4]; 4], konst: [[0; 4]; 4],
+            efb: Box::new(Efb::new()), tmem: vec![0; TMEM_SIZE], tev_regs: [[0; 4]; 4], konst: [[0; 4]; 4],
             xfb_copies: 0, texture_copies: 0, pixels: 0, draw_time: Default::default(), big_draws: 0,
-            queue: Vec::new(), queued_area: 0.0, tex_cache: Default::default(), tex_cache_texels: 0, tex_cache_on: true, immediate: false, capture_wanted: false, capture: None, xfb_copied: false, keep_capture: false, captured: None, copy_shots: None, watch: None, prim_log: None,
-            threads: std::thread::available_parallelism().map_or(1, |n| n.get()).min(16), pool: None,
+            queue: Vec::new(), queued_area: 0.0, seen: Default::default(), later: Default::default(), queue_reads_tmem: false, new_batch: false, stats: Default::default(), tex_cache: Default::default(), tex_cache_texels: 0, tex_cache_on: true, immediate: false, capture_wanted: false, capture: None, xfb_copied: false, keep_capture: false, captured: None, copy_shots: None, watch: None, prim_log: None,
+            threads: std::thread::available_parallelism().map_or(1, |n| n.get()).min(16), pool: None, background: false, bg: None, fence: Default::default(),
             primitives: 0, vertices: 0, draw_done: 0, unknown_opcodes: 0,
         }
     }
@@ -277,21 +420,27 @@ impl Gpu {
     }
 
     pub fn reset_fifo(&mut self) {
-        self.pipe.clear();
+        self.piped = 0;
         self.partial.clear();
     }
 
     // ---- the CPU side ----
 
     /// The CPU's gather pipe is emptied (mtspr WPAR): bytes not yet a full 32 are dropped
-    pub fn reset_gather_pipe(&mut self) { self.pipe.clear(); }
+    pub fn reset_gather_pipe(&mut self) { self.piped = 0; }
 
-    /// Writes to the gather pipe: every 32 bytes go to the FIFO at PI's write pointer.
-    pub fn gather(&mut self, bytes: &[u8], ram: &mut [u8], pi: &mut Pi) {
-        self.pipe.extend_from_slice(bytes);
-        while self.pipe.len() >= 32 {
-            let burst: Vec<u8> = self.pipe.drain(..32).collect();
+    /// Writes to the gather pipe (at most 8 bytes): every 32 go to the FIFO at PI's write
+    /// pointer. Whether they did (nothing else about the GPU changes otherwise).
+    pub fn gather(&mut self, bytes: &[u8], ram: &mut [u8], pi: &mut Pi) -> bool {
+        self.pipe[self.piped..self.piped + bytes.len()].copy_from_slice(bytes);
+        self.piped += bytes.len();
+        if self.piped < 32 { return false; }
+        {
+            let burst: [u8; 32] = self.pipe[..32].try_into().unwrap();
+            self.pipe.copy_within(32.., 0);
+            self.piped -= 32;
             let a = (pi.fifo_wptr & 0x01FF_FFFF) as usize;
+            self.touch(a, 32, true, ram);
             if a + 32 <= ram.len() { ram[a..a + 32].copy_from_slice(&burst); }
             // (the end is the FIFO's last block)
             if pi.fifo_wptr == pi.fifo_end { pi.fifo_wptr = pi.fifo_base } else { pi.fifo_wptr += 32 }
@@ -305,6 +454,7 @@ impl Gpu {
                 self.run(ram);
             }
         }
+        true
     }
 
     // ---- CP registers ----
@@ -419,6 +569,7 @@ impl Gpu {
             // a 32-byte block at a time (the writer bursts 32)
             let a = (self.fifo_rptr & 0x01FF_FFFF) as usize;
             if a + 32 > ram.len() { break; }
+            self.touch(a, 32, false, ram);
             self.partial.extend_from_slice(&ram[a..a + 32]);
             if self.fifo_rptr == self.fifo_end { self.fifo_rptr = self.fifo_base } else { self.fifo_rptr += 32 }
             let mut buf = std::mem::take(&mut self.partial);
@@ -432,7 +583,10 @@ impl Gpu {
     #[cfg(test)]
     pub fn parse_for_test(&mut self, data: &[u8], ram: &mut [u8]) { self.parse(data, ram, 0); }
 
-    pub fn execute(&mut self, data: &[u8], ram: &mut [u8]) { self.parse(data, ram, 0); self.flush(ram); }
+    /// The drawing threads, for other work between draws (None: drawing on one)
+    pub fn pool(&self) -> Option<&pool::Pool> { if self.threads > 1 { self.pool.as_ref() } else { None } }
+
+    pub fn execute(&mut self, data: &[u8], ram: &mut [u8]) { self.parse(data, ram, 0); self.flush(ram); self.finish(); }
 
     /// Parse commands from `data`; returns the bytes used (a command cut off at the end is
     /// left for later). `depth`: display list nesting.
@@ -448,6 +602,7 @@ impl Gpu {
                 0x08 => {
                     if !need(6) { break; }
                     self.cp_regs[data[at + 1] as usize] = be32(at + 2);
+                    self.vertex_cache.forget();
                     6
                 }
                 0x10 => {
@@ -456,6 +611,7 @@ impl Gpu {
                     let n = (h >> 16) as usize + 1;
                     let addr = (h & 0xFFFF) as usize;
                     if !need(5 + 4 * n) { break; }
+                    self.vertex_cache.forget();
                     for k in 0..n {
                         let a = addr + k;
                         if a < XF_SIZE { self.xf[a] = be32(at + 5 + 4 * k); }
@@ -469,6 +625,8 @@ impl Gpu {
                     let array = 12 + ((op - 0x20) >> 3) as usize;
                     let (index, n, addr) = ((v >> 16) as usize, ((v >> 12 & 0xF) + 1) as usize, (v & 0xFFF) as usize);
                     let base = (self.cp_regs[0xA0 + array] & 0x01FF_FFFF) as usize + index * (self.cp_regs[0xB0 + array] & 0xFF) as usize;
+                    self.touch(base, 4 * n, false, ram);
+                    self.vertex_cache.forget();
                     for k in 0..n {
                         let o = (base + 4 * k) & 0x01FF_FFFC;
                         if addr + k < XF_SIZE && o + 4 <= ram.len() { self.xf[addr + k] = u32::from_be_bytes(ram[o..o + 4].try_into().unwrap()); }
@@ -479,8 +637,13 @@ impl Gpu {
                     if !need(9) { break; }
                     let (addr, size) = (be32(at + 1) as usize & 0x01FF_FFFF, be32(at + 5) as usize);
                     if depth < 8 && addr + size <= ram.len() {
+                        self.touch(addr, size, false, ram);
                         let list = ram[addr..addr + size].to_vec();
+                        // (RAM may have changed since the last list; it can't during one)
+                        self.vertex_cache.forget();
+                        self.in_list = true;
                         self.parse(&list, ram, depth + 1);
+                        self.in_list = depth > 0;
                     }
                     9
                 }
@@ -517,29 +680,60 @@ impl Gpu {
         if let Some(c) = self.capture.as_mut() { c.cmds.extend_from_slice(cmd); }
         if !std::mem::take(&mut self.xfb_copied) { return; }
         if let Some(mut c) = self.capture.take() {
+            self.finish();
             c.finish(ram);
             if self.keep_capture { self.captured = Some(c); } else { c.save(); }
         } else if self.capture_wanted {
             self.capture_wanted = false;
+            self.finish();
             self.capture = Some(capture::FrameDump::start(self, ram));
         }
     }
 
     fn draw(&mut self, prim: u32, vat: usize, data: &[u8], size: usize, ram: &[u8]) {
-        let verts: Vec<vertex::OutVertex> = {
-            let l = Loader { cp: &self.cp_regs, xf: &self.xf, ram, vat };
-            data.chunks_exact(size.max(1)).map(|d| vertex::transform(&self.xf, &self.bp_regs, &l.decode(d))).collect()
-        };
+        let t = std::time::Instant::now();
+        let mut verts: Vec<vertex::OutVertex>;
+        loop {
+            let busy = self.bg.as_ref().map_or(&[][..], |bg| &bg.ranges[..]);
+            let l = Loader { cp: &self.cp_regs, xf: &self.xf, ram, vat, busy, hit: Default::default() };
+            let plan = self.vertex_cache.plan(vat, || vertex::Plan::new(&self.cp_regs, &self.xf, &self.bp_regs, vat));
+            let make = |d: &[u8]| plan.transform(&self.xf, &plan.decode(&l, d));
+            let vertices = data.chunks_exact(size.max(1));
+            verts = if self.in_list && vertex::Cache::takes(size) {
+                let cache = &mut self.vertex_cache;
+                vertices.map(|d| cache.get(d, vat, || make(d))).collect()
+            } else {
+                vertices.map(make).collect()
+            };
+            let hit = l.hit.get();
+            self.vertex_cache.put_plan(vat, plan);
+            if !hit { break; }
+            self.vertex_cache.forget();
+            // (an array in RAM a copy is still writing: wait, and read it again)
+            self.finish();
+        }
+        self.stats.vertices += t.elapsed();
         if size == 0 { return; }
         let start = std::time::Instant::now();
         let state = RasterState { bp: self.bp_regs, tev_regs: self.tev_regs, konst: self.konst, vp_width: f32::from_bits(self.xf[0x101A]) };
-        if self.queue.last().is_none_or(|b| *b.state != state) { self.queue.push(Batch { state: Box::new(state), tris: Vec::new() }); }
+        let mut tex_time = std::time::Duration::ZERO;
+        if std::mem::take(&mut self.new_batch) || self.queue.last().is_none_or(|b| *b.state != state) {
+            // (textures as they are now: TMEM loads after this don't have to draw the queue)
+            let t = std::time::Instant::now();
+            let mut seen = std::mem::take(&mut self.seen);
+            let (tex, live) = self.textures_for(&state.bp, ram, &mut seen);
+            self.seen = seen;
+            self.queue_reads_tmem |= live;
+            tex_time = t.elapsed();
+            self.stats.textures += tex_time;
+            self.queue.push(Batch { state: Box::new(state), tris: Vec::new(), tex });
+        }
         let batch = self.queue.last_mut().unwrap();
         let first = batch.tris.len();
         let mut unused = 0;
         let mut ctx = raster::Ctx {
             bp: &self.bp_regs, xf: &self.xf, efb: None, queue: Some(&mut batch.tris), band: (0, 0), vp_width: 0.0,
-            ram, tmem: &self.tmem, tev_regs: &self.tev_regs, konst: &self.konst, pixels: &mut unused, tex: [None; 8], tev: None,
+            ram, tmem: &self.tmem, tev_regs: &self.tev_regs, konst: &self.konst, pixels: &mut unused, tex: [None; 8], tev: None, units: None,
         };
         ctx.draw(prim, &verts);
         // (screen area, for the log; the part on the EFB, for the GPU time and the flush)
@@ -553,6 +747,7 @@ impl Gpu {
         self.add_busy(on_efb, verts.len());
         self.queued_area += on_efb;
         self.draw_time += start.elapsed();
+        self.stats.setup += start.elapsed() - tex_time;
         // (a draw covering the screen many times over usually means a wrong transform)
         if area > 1_000_000.0 && self.big_draws < 4 {
             self.big_draws += 1;
@@ -602,48 +797,119 @@ impl Gpu {
         if self.queue.is_empty() { return; }
         let start = std::time::Instant::now();
         let batches = std::mem::take(&mut self.queue);
-        let decoded: Vec<[Option<std::sync::Arc<texture::Decoded>>; 8]> = {
-            let mut seen = std::collections::HashMap::new();
-            batches.iter().map(|b| self.textures_for(&b.state.bp, ram, &mut seen)).collect()
-        };
+        self.seen.clear();
         // (small jobs aren't worth the threads)
-        let n = if self.queued_area < 20_000.0 { 1 } else { self.threads.clamp(1, 64) };
+        let small = self.queued_area < 20_000.0;
         self.queued_area = 0.0;
-        let starts = band_starts(n);
-        if n > 1 && self.pool.as_ref().is_none_or(|p| p.workers() + 1 < n) { self.pool = Some(pool::Pool::new(n - 1)); }
-        let tmem = &self.tmem;
-        let bands = self.efb.bands(&starts);
-        let draw_band = |mut view: efb::EfbView<'_>, rows: (i32, i32)| -> u64 {
-            let mut pixels = 0;
-            for (b, d) in batches.iter().zip(&decoded) {
-                let tex: [Option<&texture::Decoded>; 8] = std::array::from_fn(|k| d[k].as_deref());
-                let mut ctx = raster::Ctx {
-                    bp: &b.state.bp, xf: &[], efb: Some(efb::EfbView { color: &mut *view.color, depth: &mut *view.depth, y0: view.y0 }),
-                    queue: None, band: rows, vp_width: b.state.vp_width,
-                    ram, tmem, tev_regs: &b.state.tev_regs, konst: &b.state.konst, pixels: &mut pixels, tex, tev: None,
-                };
-                for t in &b.tris { ctx.raster(t); }
-            }
-            pixels
-        };
-        let rows: Vec<(i32, i32)> = (0..n).map(|k| (starts[k] as i32, starts.get(k + 1).map_or(efb::EFB_H, |&e| e) as i32)).collect();
-        let total: u64 = if n == 1 {
-            bands.into_iter().zip(rows).map(|(v, r)| draw_band(v, r)).sum()
-        } else {
-            let mut counts = vec![0u64; n];
-            let f = &draw_band;
-            let tasks: Vec<Box<dyn FnOnce() + Send + '_>> = bands.into_iter().zip(rows).zip(counts.iter_mut())
-                .map(|((v, r), c)| Box::new(move || *c = f(v, r)) as Box<dyn FnOnce() + Send + '_>).collect();
-            self.pool.as_ref().unwrap().run(tasks);
-            counts.iter().sum()
-        };
-        self.pixels += total;
+        let live = std::mem::take(&mut self.queue_reads_tmem);
+        let threads = if small { 1 } else { self.threads.clamp(1, 64) };
+        if self.in_background() {
+            // (one thread's worth of host is the CPU's)
+            let threads = if small { 1 } else { (threads - 1).max(1) };
+            let tmem = live.then(|| self.tmem.clone());
+            let to = self.target(ram);
+            let bg = self.bg();
+            bg.submit(background::Job::Draw(background::Draw { batches, threads, tmem }), to);
+            bg.assign_queued();
+            return;
+        }
+        self.finish();
+        let d = background::Draw { batches, threads, tmem: None };
+        let mut stats = DrawStats::default();
+        self.pixels += rasterize(&mut self.efb, &mut self.pool, &d, ram, &self.tmem, &mut stats);
+        self.stats.add(&stats);
         self.draw_time += start.elapsed();
+        if let Some(bg) = self.bg.as_mut() { bg.assign_queued(); bg.clean(); }
+    }
+
+    /// Does drawing go to the background now? (not with the tools that look at each step)
+    fn in_background(&self) -> bool {
+        self.background && self.tex_cache_on && !self.immediate && self.copy_shots.is_none() && self.watch.is_none() && self.capture.is_none() && !self.capture_wanted
+    }
+
+    fn bg(&mut self) -> &mut background::Background {
+        let fence = &self.fence;
+        self.bg.get_or_insert_with(|| background::Background::new(fence.clone()))
+    }
+
+    fn target(&mut self, ram: &[u8]) -> background::Target {
+        background::Target { efb: &mut *self.efb, ram: ram.as_ptr() as *mut u8, ram_len: ram.len() }
+    }
+
+    /// Wait for the background drawing to be done (before the EFB is used here)
+    pub fn finish(&mut self) {
+        if let Some(bg) = self.bg.as_mut() { let j = bg.submitted; bg.wait(j); }
+        self.collect();
+    }
+
+    /// Time spent waiting for the background drawing, in all
+    pub fn waited(&self) -> std::time::Duration { self.bg.as_ref().map_or(Default::default(), |bg| bg.waited) }
+
+    /// What the background has counted since
+    pub fn collect(&mut self) {
+        if let Some(bg) = self.bg.as_mut() {
+            bg.clean();
+            if bg.ranges.is_empty() { self.later.clear(); }
+            let (pixels, stats) = bg.results();
+            self.pixels += pixels;
+            self.draw_time += stats.raster;
+            self.stats.add(&stats);
+        }
+    }
+
+    /// `n` bytes of RAM at `a` are about to be read or written on the CPU's side: wait for
+    /// the drawing that still writes them (or, before a write, reads them)
+    pub fn touch(&mut self, a: usize, n: usize, write: bool, ram: &[u8]) {
+        let job = |g: &Self| g.bg.as_ref().and_then(|bg| bg.ranges.iter().filter(|r| r.blocks(a, a + n, write)).map(|r| r.job).max());
+        let Some(mut j) = job(self) else { return };
+        if j == background::QUEUED {
+            self.flush(ram);
+            match job(self) { Some(k) => j = k, None => return }
+        }
+        self.bg.as_mut().unwrap().wait(j);
+    }
+
+    /// Make the output picture in the background, when drawing there is behind (`show` brings
+    /// it). False: nothing left to draw, the picture can be made here and now.
+    pub fn picture(&mut self, vi: &super::vi::Vi, ram: &[u8], w: usize, h: usize) -> bool {
+        if !self.in_background() { self.finish(); }
+        let to = self.target(ram);
+        let Some(bg) = self.bg.as_mut() else { return false };
+        if bg.shared.done() == bg.submitted {
+            if let Some(b) = bg.pictures(0, Default::default()).pop() { self.spare = b; }
+            return false;
+        }
+        let mut buf = std::mem::take(&mut self.spare);
+        buf.resize(w * h * 4, 0);
+        let job = bg.submit(background::Job::Picture(background::Picture { vi: vi.clone(), buf, w, h }), to);
+        for (a, n) in vi.picture_ram() { bg.add(a, (a + n).min(ram.len()), job, true); }
+        true
+    }
+
+    /// The newest finished background picture into `frame` (it stays as it was if there's none)
+    pub fn show(&mut self, frame: &mut Vec<u8>) {
+        let Some(bg) = self.bg.as_mut() else { return };
+        // (all but done: the last one is worth a moment)
+        let close = bg.submitted - bg.shared.done() <= 2;
+        let patience = std::time::Duration::from_micros(if close { 1000 } else { 0 });
+        if let Some(mut b) = bg.pictures(bg.submitted, patience).pop() {
+            std::mem::swap(frame, &mut b);
+            self.spare = b;
+        }
+    }
+
+    /// A field ended
+    pub fn end_field(&mut self) {
+        // (the drawing thread has its own threads; a few here for the output picture)
+        if self.background && self.pool.is_none() && self.threads >= 4 { self.pool = Some(pool::Pool::new(3)); }
+        if let Some(bg) = self.bg.as_mut() { bg.field(); }
+        self.collect();
     }
 
     /// The texture maps a state samples, decoded (from the cache when their bytes haven't
-    /// changed). TMEM-preloaded ones are left to be read texel by texel.
-    fn textures_for(&mut self, bp: &[u32; 0x100], ram: &[u8], seen: &mut std::collections::HashMap<TexKey, std::sync::Arc<texture::Decoded>>) -> [Option<std::sync::Arc<texture::Decoded>>; 8] {
+    /// changed), and whether any is left to be read from TMEM texel by texel (TMEM-preloaded
+    /// ones, or all with the cache off).
+    fn textures_for(&mut self, bp: &[u32; 0x100], ram: &[u8], seen: &mut std::collections::HashMap<TexKey, std::sync::Arc<Tex>>) -> ([Option<std::sync::Arc<Tex>>; 8], bool) {
         let mut used = [false; 8];
         let genmode = bp[0];
         for st in 0..=(genmode >> 10 & 0xF) as usize {
@@ -651,29 +917,61 @@ impl Gpu {
             if order >> 6 & 1 != 0 { used[(order & 7) as usize] = true; }
         }
         for i in 0..(genmode >> 16 & 7) as usize { used[(bp[0x27] >> (6 * i) & 7) as usize] = true; }
-        let mut out: [Option<std::sync::Arc<texture::Decoded>>; 8] = Default::default();
+        let mut out: [Option<std::sync::Arc<Tex>>; 8] = Default::default();
+        let mut live = false;
         for map in 0..8 {
-            if !used[map] || !self.tex_cache_on { continue; }
+            if !used[map] { continue; }
+            if !self.tex_cache_on { live = true; continue; }
             let b = raster::unit_base(map);
-            let unit = texture::Unit {
+            let make = |tmem| texture::Unit {
                 mode0: bp[b], mode1: bp[b + 4], image0: bp[b + 8], image1: bp[b + 0xC], image2: bp[b + 0x10], image3: bp[b + 0x14],
-                tlut: bp[b + 0x18], ram, tmem: &self.tmem, decoded: None,
+                tlut: bp[b + 0x18], ram, tmem, decoded: None,
             };
-            if unit.image1 >> 21 & 1 != 0 { continue; }
+            let unit = make(no_tmem());
+            if unit.image1 >> 21 & 1 != 0 { live = true; continue; }
             let n = unit.levels().min(11);
-            let key = TexKey { regs: [unit.image0, unit.image1, unit.image2, unit.image3, unit.tlut], levels: n };
+            // (only what decoding reads: a RAM texture's TMEM regions and a palette for non-CI
+            // formats don't change its texels, and games set them differently for the same image)
+            let ci = matches!(unit.image0 >> 20 & 0xF, 8 | 9 | 0xA);
+            let key = TexKey { regs: [unit.image0, unit.image1 & 1 << 21, 0, unit.image3, if ci { unit.tlut } else { 0 }], levels: n };
             if let Some(d) = seen.get(&key) { out[map] = Some(d.clone()); continue; }
+            // a copy still to be made there: the job that draws decodes it (a palette is TMEM's,
+            // which may change before then: wait for those)
+            let later = self.in_background() && !ci;
+            if let Some(bg) = self.bg.as_mut().filter(|bg| !bg.ranges.is_empty()) {
+                let lo = ((unit.image3 & 0xFF_FFFF) << 5) as usize & 0x01FF_FFFF;
+                let hi = lo + unit.source_len(n);
+                if let Some(job) = bg.ranges.iter().filter(|r| r.blocks(lo, hi, false)).map(|r| r.job).max() {
+                    if later {
+                        // (the same copy's texture again: decoded once)
+                        let t = match self.later.get(&key) {
+                            Some((j, t)) if *j == job => t.clone(),
+                            _ => std::sync::Arc::new(Tex { decoded: Default::default(), later: Some(([unit.mode0, unit.mode1, unit.image0, unit.image3], n)) }),
+                        };
+                        self.later.insert(key, (job, t.clone()));
+                        bg.add(lo, hi, background::QUEUED, true);
+                        seen.insert(key, t.clone());
+                        out[map] = Some(t);
+                        continue;
+                    }
+                    bg.wait(job);
+                }
+            }
+            let unit = make(&self.tmem);
             let hash = unit.source_hash(n);
             let d = match self.tex_cache.get(&key) {
                 Some((h, d)) if *h == hash => d.clone(),
                 _ => {
-                    let d = std::sync::Arc::new(unit.decode(n));
-                    let texels: usize = d.levels.iter().map(|l| l.1.len()).sum();
+                    let d = unit.decode(n);
+                    let texels: usize = d.levels.iter().map(|l| l.2.len()).sum();
+                    self.stats.decodes += 1;
+                    self.stats.decoded_texels += texels as u64;
                     // (a bound on the memory: start over past 32M texels)
+                    let d = std::sync::Arc::new(Tex::now(d));
                     if self.tex_cache_texels + texels > 32 << 20 { self.tex_cache.clear(); self.tex_cache_texels = 0; }
                     self.tex_cache_texels += texels;
                     if let Some((_, old)) = self.tex_cache.insert(key, (hash, d.clone())) {
-                        self.tex_cache_texels -= old.levels.iter().map(|l| l.1.len()).sum::<usize>();
+                        self.tex_cache_texels -= old.decoded.get().unwrap().levels.iter().map(|l| l.2.len()).sum::<usize>();
                     }
                     d
                 }
@@ -681,7 +979,7 @@ impl Gpu {
             seen.insert(key, d.clone());
             out[map] = Some(d);
         }
-        out
+        (out, live)
     }
 
     fn bp_write(&mut self, v: u32, ram: &mut [u8]) {
@@ -696,9 +994,14 @@ impl Gpu {
             self.bp_regs[0xFE] = val;
         }
         let val = self.bp_regs[reg];
+        // (vertices are made with the texture scales; a copy may write their arrays)
+        if matches!(reg, 0x30..=0x3F | 0x52) { self.vertex_cache.forget(); }
         // (what's queued is drawn before the EFB is read, TMEM changes, the texture cache
         // is invalidated (RAM textures may change next), or the CPU is told drawing is done)
-        if matches!(reg, 0x45 | 0x47 | 0x48 | 0x52 | 0x63 | 0x65 | 0x66) { self.flush(ram); }
+        // (TMEM loads and texture invalidates only matter to queued batches that read TMEM
+        // as they draw: the others got their textures when queued)
+        if matches!(reg, 0x45 | 0x47 | 0x48 | 0x52) || (matches!(reg, 0x63 | 0x65 | 0x66) && self.queue_reads_tmem) { self.flush(ram); }
+        if matches!(reg, 0x52 | 0x63 | 0x65 | 0x66) { self.seen.clear(); self.new_batch = true; }
         match reg {
             0x52 => self.efb_copy(ram),
             0x63 => {
@@ -707,6 +1010,7 @@ impl Gpu {
                 let mut even = ((self.bp_regs[0x61] & 0xFF_FFFF) << 5) as usize;
                 let mut odd = ((self.bp_regs[0x62] & 0xFF_FFFF) << 5) as usize;
                 let count = (val & 0x7FFF) as usize;
+                self.touch(src, count * 64, false, ram);
                 if val >> 15 & 3 != 3 {
                     let n = (count * 32).min(TMEM_SIZE.saturating_sub(even));
                     for k in 0..n { self.tmem[even + k] = ram.get((src + k) & 0x01FF_FFFF).copied().unwrap_or(0); }
@@ -729,6 +1033,7 @@ impl Gpu {
                 let dst = ((val & 0x3FF) << 9) as usize;
                 let n = ((val >> 10 & 0x7FF) * 32) as usize;
                 let src = ((self.bp_regs[0x64] & 0xFF_FFFF) << 5) as usize & 0x01FF_FFFF;
+                self.touch(src, n, false, ram);
                 for k in 0..n {
                     if dst + k >= TMEM_SIZE { break; }
                     self.tmem[dst + k] = ram.get((src + k) & 0x01FF_FFFF).copied().unwrap_or(0);
@@ -770,6 +1075,7 @@ impl Gpu {
             let z = at().map(|(x, y)| { let z = self.efb.get_depth(x, y); [(z >> 16) as u8, (z >> 8) as u8, z as u8, 0xFF] }).collect();
             shots.push((self.bp_regs[0x52], px, z));
         }
+        let start = std::time::Instant::now();
         let bp = &self.bp_regs;
         let (xy, wh) = (bp[0x49], bp[0x4A]);
         let (l, t) = ((xy & 0x3FF) as usize, (xy >> 10 & 0x3FF) as usize);
@@ -778,17 +1084,23 @@ impl Gpu {
         if l >= efb::EFB_W || t >= efb::EFB_H || r <= l || b <= t { return; }
         let trig = bp[0x52];
         let copied = ((r - l) * (b - t)) as f64;
-        if bp[0x4D] & 0x3FF != 0 {
-            if trig >> 14 & 1 != 0 {
-                self.efb.copy_to_xfb(ram, bp, (l, t, r, b));
-                self.xfb_copies += 1;
-                self.xfb_copied = true;
-            } else {
-                self.efb.copy_to_texture(ram, bp, (l, t, r, b));
-                self.texture_copies += 1;
-            }
+        let copy = background::Copy { bp: Box::new(*bp), rect: (l, t, r, b) };
+        let to_ram = bp[0x4D] & 0x3FF != 0;
+        if to_ram {
+            if trig >> 14 & 1 != 0 { self.xfb_copies += 1; self.xfb_copied = true; } else { self.texture_copies += 1; }
         }
-        if trig >> 11 & 1 != 0 { self.efb.clear((l, t, r, b), bp); }
+        let range = to_ram.then(|| efb::copy_range(&self.bp_regs, (l, t, r, b), ram.len()));
+        if self.in_background() {
+            let to = self.target(ram);
+            let bg = self.bg();
+            let job = bg.submit(background::Job::Copy(copy), to);
+            if let Some((lo, hi)) = range { bg.add(lo, hi, job, false); }
+        } else {
+            self.finish();
+            let pool = if self.threads > 1 { self.pool.as_ref() } else { None };
+            copy.run(&mut self.efb, ram, pool);
+            self.stats.copies += start.elapsed();
+        }
         self.add_busy(copied, 0);
     }
 

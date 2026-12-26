@@ -42,6 +42,7 @@ pub trait M68kBus {
     /// and PC-relative operands. Boards that decrypt or remap program fetches (CPS2)
     /// override this; everything else sees an ordinary read.
     fn read_program_word(&mut self, addr: u32) -> u16 { self.read_word(addr) }
+    fn default_addr_mask(&self) -> u32 { 0x00FF_FFFF }
 }
 
 pub const SR_C: u16 = 0x0001;
@@ -108,6 +109,7 @@ pub struct M68000 {
     /// the current operand is PC-relative: its reads go to program space
     #[serde(skip)]
     program_read: bool,
+    pub addr_mask: u32,
 }
 
 impl Default for M68000 {
@@ -121,6 +123,7 @@ impl M68000 {
             stopped: false, halted: false, ipl: 0, nmi_seen: false, should_trace: false,
             opcode: 0, instruction_address: 0, operand: [0; 2], ea: [0; 2],
             dynamic_length: 0, cycles: 0, program_read: false,
+            addr_mask: 0x00FF_FFFF,
         }
     }
 
@@ -163,8 +166,8 @@ impl M68000 {
     fn read_w(&mut self, bus: &mut dyn M68kBus, addr: u32) -> R<u16> {
         if addr & 1 != 0 { return Err(Fault { addr, read: true, program: false }); }
         self.cycles += 4;
-        if self.program_read { return Ok(bus.read_program_word(addr & 0xFF_FFFF)); }
-        Ok(bus.read_word(addr & 0xFF_FFFF))
+        if self.program_read { return Ok(bus.read_program_word(addr & self.addr_mask)); }
+        Ok(bus.read_word(addr & self.addr_mask))
     }
     fn read_b(&mut self, bus: &mut dyn M68kBus, addr: u32) -> u8 {
         self.cycles += 4;
@@ -172,17 +175,17 @@ impl M68000 {
             let w = bus.read_program_word(addr & 0xFF_FFFE);
             return if addr & 1 == 0 { (w >> 8) as u8 } else { w as u8 };
         }
-        bus.read_byte(addr & 0xFF_FFFF)
+        bus.read_byte(addr & self.addr_mask)
     }
     fn write_w(&mut self, bus: &mut dyn M68kBus, addr: u32, v: u16) -> R<()> {
         if addr & 1 != 0 { return Err(Fault { addr, read: false, program: false }); }
         self.cycles += 4;
-        bus.write_word(addr & 0xFF_FFFF, v);
+        bus.write_word(addr & self.addr_mask, v);
         Ok(())
     }
     fn write_b(&mut self, bus: &mut dyn M68kBus, addr: u32, v: u8) {
         self.cycles += 4;
-        bus.write_byte(addr & 0xFF_FFFF, v);
+        bus.write_byte(addr & self.addr_mask, v);
     }
 
     /// Read a byte or word operand (`size` is byte or word).
@@ -198,7 +201,7 @@ impl M68000 {
         self.prefetch[0] = self.prefetch[1];
         if self.pc & 1 != 0 { return Err(Fault { addr: self.pc, read: true, program: true }); }
         self.cycles += 4;
-        self.prefetch[1] = bus.read_program_word(self.pc & 0xFF_FFFF);
+        self.prefetch[1] = bus.read_program_word(self.pc & self.addr_mask);
         self.pc = self.pc.wrapping_add(2);
         Ok(())
     }

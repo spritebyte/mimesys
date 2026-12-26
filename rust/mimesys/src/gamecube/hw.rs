@@ -14,7 +14,7 @@ use super::exi::Exi;
 use super::gpu::Gpu;
 use super::si::Si;
 use super::vi::Vi;
-use crate::common::cpu::gekko::jit::{GekkoJitBus, JitMem, CODE_SHIFT};
+use crate::common::cpu::gekko::jit::{GekkoJitBus, JitMem, BUSY_READ, BUSY_WRITE, CODE, CODE_SHIFT};
 use crate::common::cpu::gekko::GekkoBus;
 
 pub const RAM_SIZE: usize = 24 << 20;
@@ -66,6 +66,8 @@ pub struct Hw {
     pub exi: Exi,
     pub si: Si,
     pub dsp: Dsp,
+    /// host time running it (for the log)
+    pub dsp_time: std::time::Duration,
     pub ai: Ai,
     pub gpu: Gpu,
     /// MI registers (memory protection; kept, not acted on)
@@ -81,7 +83,8 @@ pub struct Hw {
     pub mmio_trace_at: usize,
     /// unmapped accesses so far (logged, the first few)
     unmapped: u32,
-    /// one byte per RAM line (1 << CODE_SHIFT bytes): nonzero while the JIT has code from it
+    /// one byte per RAM line (1 << CODE_SHIFT bytes): CODE while the JIT has code from it, the
+    /// other bits while drawing in the background uses it
     pub code: Vec<u8>,
     /// marked lines written since the JIT last looked
     pub code_dirty: Vec<u32>,
@@ -91,9 +94,14 @@ pub struct Hw {
     pub watch_hits: Vec<(&'static str, u32, u32, Option<u64>)>,
 }
 
+/// (the drawing thread uses the RAM: it's done before the RAM goes)
+impl Drop for Hw {
+    fn drop(&mut self) { self.gpu.bg = None; }
+}
+
 impl Hw {
     pub fn new(disc: Option<Box<dyn super::disc::DiscImage>>, ipl: Option<Vec<u8>>) -> Self {
-        Hw {
+        let mut hw = Hw {
             ram: vec![0; 32 << 20],
             locked_cache: vec![0; LOCKED_CACHE_SIZE],
             pi: Pi::new(),
@@ -101,7 +109,7 @@ impl Hw {
             di: Di::new(disc),
             exi: Exi::new(ipl),
             si: Si::new(),
-            dsp: Dsp::new(),
+            dsp: Dsp::new(), dsp_time: Default::default(),
             ai: Ai::new(),
             gpu: Gpu::new(),
             mi: [0; 0x40],
@@ -115,7 +123,44 @@ impl Hw {
             code_dirty: Vec::new(),
             watch: Vec::new(),
             watch_hits: Vec::new(),
+        };
+        hw.dsp.core.fence = Some(hw.gpu.fence.clone());
+        hw
+    }
+
+    // ---- RAM the drawing in the background is still using (gpu/background.rs) ----
+
+    /// The `code` marks' other bits follow the GPU's ranges. A range's mark also covers the
+    /// line before it, so an access only has to look at the line it starts in.
+    pub fn take_marks(&mut self) {
+        let Some(bg) = self.gpu.bg.as_mut() else { return };
+        if bg.marks.is_empty() { return; }
+        for (lo, hi, read, on) in std::mem::take(&mut bg.marks) {
+            let bit = if read { BUSY_READ } else { BUSY_WRITE };
+            let end = ((hi - 1) >> CODE_SHIFT).min(self.code.len() - 1);
+            for c in &mut self.code[(lo >> CODE_SHIFT).saturating_sub(1).min(end)..=end] { if on { *c |= bit } else { *c &= !bit } }
         }
+    }
+
+    /// Before RAM is used here: wait for drawing that hasn't finished with it
+    #[inline]
+    fn busy(&mut self, i: usize, n: usize, write: bool) {
+        if self.code[i >> CODE_SHIFT] & if write { BUSY_READ | BUSY_WRITE } else { BUSY_WRITE } != 0 { self.settle(i, n, write); }
+    }
+
+    /// (for a device's block of any length)
+    pub fn settle(&mut self, a: usize, n: usize, write: bool) {
+        let Hw { gpu, ram, .. } = self;
+        gpu.touch(a & 0x01FF_FFFF, n, write, ram);
+        self.take_marks();
+    }
+
+    /// Wait for all the drawing (before RAM is looked at as a whole, or the EFB)
+    pub fn finish_drawing(&mut self) {
+        let Hw { gpu, ram, .. } = self;
+        gpu.flush(ram);
+        gpu.finish();
+        self.take_marks();
     }
 
     // ---- RAM helpers for the devices (physical addresses) ----
@@ -123,9 +168,10 @@ impl Hw {
     /// The CPU wrote `n` bytes at RAM index `i`: note a line the JIT has code from
     #[inline]
     fn code_write(&mut self, i: usize, n: usize) {
+        self.busy(i, n, true);
         let (a, b) = (i >> CODE_SHIFT, (i + n - 1) >> CODE_SHIFT);
-        if self.code.get(a).is_some_and(|&c| c != 0) { self.code_dirty.push(a as u32); }
-        if b != a && self.code.get(b).is_some_and(|&c| c != 0) { self.code_dirty.push(b as u32); }
+        if self.code.get(a).is_some_and(|&c| c & CODE != 0) { self.code_dirty.push(a as u32); }
+        if b != a && self.code.get(b).is_some_and(|&c| c & CODE != 0) { self.code_dirty.push(b as u32); }
     }
 
     /// The devices' DMA into RAM since the last look: the lines with JIT code it wrote
@@ -167,7 +213,7 @@ impl Hw {
         let a = a as usize & ((32 << 20) - 1);
         let last = (a + n as usize - 1).min((32 << 20) - 1);
         for l in a >> CODE_SHIFT..=last >> CODE_SHIFT {
-            if self.code[l] != 0 { self.code_dirty.push(l as u32); }
+            if self.code[l] & CODE != 0 { self.code_dirty.push(l as u32); }
         }
     }
 
@@ -198,6 +244,7 @@ impl Hw {
 
     /// Bring the devices' interrupt lines into PI.cause.
     pub fn sync_irqs(&mut self) {
+        self.take_marks();
         let v = self.vi.irq();
         let di = self.di.irq();
         let exi = self.exi.irq();
@@ -224,6 +271,7 @@ impl Hw {
         self.vi.update(now, &mut self.si);
         if self.di.due.is_some_and(|t| t <= now) {
             let mar = self.di.mar & 0x01FF_FFFF;
+            self.settle(mar as usize, self.di.dma_bytes(), true);
             let Hw { di, ram, .. } = self;
             di.complete(ram);
             let n = (self.di.mar & 0x01FF_FFFF).wrapping_sub(mar);
@@ -236,8 +284,16 @@ impl Hw {
             self.ai.push_stream(&s);
         }
         self.exi.update(now);
-        { let Hw { dsp, ram, .. } = self; dsp.tick(now, ram); }
+        if now >= self.dsp.next_slice {
+            let t = std::time::Instant::now();
+            { let Hw { dsp, ram, .. } = self; dsp.tick(now, ram); }
+            self.dsp_time += t.elapsed();
+        } else {
+            let Hw { dsp, ram, .. } = self;
+            dsp.tick(now, ram);
+        }
         while self.dsp.audio_due.is_some_and(|t| t <= now) {
+            self.settle(self.dsp.audio_block() as usize, 32, false);
             let Hw { dsp, ram, ai, .. } = self;
             dsp.audio_dma_step(ram, ai);
         }
@@ -273,7 +329,10 @@ impl Hw {
             0x1000..=0x1FFF => self.gpu.pe_write16(o & 0xFFF, v),
             0x2000..=0x2FFF => self.vi.write16(o & 0xFFF, v, self.now),
             0x4000..=0x4FFF => self.mi[((o & 0x7F) >> 1) as usize] = v,
-            0x5000..=0x5FFF => { let Hw { dsp, ram, ai, now, .. } = self; dsp.write16(o & 0xFFF, v, ram, ai, *now); }
+            0x5000..=0x5FFF => {
+                if o & 0xFFF == 0x2A { let (a, n, w) = self.dsp.aram_block(v); self.settle(a as usize, n as usize, w); }
+                let Hw { dsp, ram, ai, now, .. } = self;
+                dsp.write16(o & 0xFFF, v, ram, ai, *now); }
             0x3000..=0x3FFF | 0x6000..=0x6FFF => {
                 // a half of a 32-bit register: merge with the other half
                 let old = self.mmio_read32_quiet(a & !3);
@@ -338,7 +397,10 @@ impl Hw {
             },
             0x6000..=0x63FF => { let Hw { di, now, .. } = self; di.write32(o & 0x3FF, v, *now); }
             0x6400..=0x67FF => self.si.write32(o & 0x3FF, v),
-            0x6800..=0x6BFF => { let Hw { exi, ram, now, .. } = self; exi.now = *now; exi.write32(o & 0x3FF, v, ram); }
+            0x6800..=0x6BFF => {
+                if let Some((a, n, w)) = self.exi.dma_block(o & 0x3FF, v) { self.settle(a, n, w); }
+                let Hw { exi, ram, now, .. } = self;
+                exi.now = *now; exi.write32(o & 0x3FF, v, ram); }
             0x6C00..=0x6FFF => self.ai.write32(o & 0x3FF, v, self.now),
             0x0000..=0x2FFF | 0x4000..=0x5FFF => {
                 self.mmio_write16(a, (v >> 16) as u16);
@@ -380,10 +442,10 @@ impl Hw {
         if self.unmapped <= 32 { crate::dlog!("GC: write {v:08X} to unmapped {a:08X}"); }
     }
 
-    fn gather_pipe(&mut self, bytes: &[u8]) {
+    pub fn gather_pipe(&mut self, bytes: &[u8]) {
         let Hw { gpu, ram, pi, now, .. } = self;
         gpu.now = *now;
-        gpu.gather(bytes, ram, pi);
+        if !gpu.gather(bytes, ram, pi) { return; }
         self.sync_irqs();
         if let Some(t) = self.gpu.pe_due() { self.next_event = self.next_event.min(t); }
     }
@@ -398,7 +460,7 @@ fn efb_xy(a: u32) -> (usize, usize, bool) { ((a >> 2 & 0x3FF) as usize, (a >> 12
 impl GekkoBus for Hw {
     fn read8(&mut self, a: u32) -> u8 {
         match region(a) {
-            0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => self.ram[Self::ram_index(a)],
+            0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => { let i = Self::ram_index(a); self.busy(i, 1, false); self.ram[i] }
             0x0C | 0xCC => { let w = self.mmio_read16(a & !1); if a & 1 == 0 { (w >> 8) as u8 } else { w as u8 } }
             0xE0 => self.locked_cache[(a as usize) & (LOCKED_CACHE_SIZE - 1)],
             _ => self.unmapped_read(a) as u8,
@@ -406,7 +468,7 @@ impl GekkoBus for Hw {
     }
     fn read16(&mut self, a: u32) -> u16 {
         match region(a) {
-            0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => { let i = Self::ram_index(a); u16::from_be_bytes([self.ram[i], self.ram[Self::ram_index(a + 1)]]) }
+            0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => { let i = Self::ram_index(a); self.busy(i, 2, false); u16::from_be_bytes([self.ram[i], self.ram[Self::ram_index(a + 1)]]) }
             0x0C | 0xCC => { let v = self.mmio_read16(a); self.trace(a, v as u32, false); v }
             0xE0 => { let i = (a as usize) & (LOCKED_CACHE_SIZE - 1); u16::from_be_bytes([self.locked_cache[i], self.locked_cache[(i + 1) & (LOCKED_CACHE_SIZE - 1)]]) }
             _ => self.unmapped_read(a) as u16,
@@ -416,11 +478,12 @@ impl GekkoBus for Hw {
         match region(a) {
             0x00..=0x01 | 0x80..=0x81 | 0xC0..=0xC1 => {
                 let i = Self::ram_index(a);
+                self.busy(i, 4, false);
                 if i + 4 <= self.ram.len() { u32::from_be_bytes(self.ram[i..i + 4].try_into().unwrap()) } else { (self.read16(a) as u32) << 16 | self.read16(a + 2) as u32 }
             }
             0x0C | 0xCC => { let v = self.mmio_read32(a); self.trace(a, v, false); v }
             0xE0 => u32::from_be_bytes(std::array::from_fn(|k| self.locked_cache[(a as usize + k) & (LOCKED_CACHE_SIZE - 1)])),
-            0x08 | 0xC8 => { let (x, y, z) = efb_xy(a); self.gpu.flush(&self.ram); self.gpu.efb.peek(x, y, z, self.gpu.bp_regs[0x43] & 7) }
+            0x08 | 0xC8 => { let (x, y, z) = efb_xy(a); self.finish_drawing(); self.gpu.efb.peek(x, y, z, self.gpu.bp_regs[0x43] & 7) }
             _ => self.unmapped_read(a),
         }
     }
@@ -458,7 +521,7 @@ impl GekkoBus for Hw {
             0x0C | 0xCC if a & 0xFFFF >= 0x8000 => self.gather_pipe(&v.to_be_bytes()),
             0x0C | 0xCC => { self.trace(a, v, true); self.mmio_write32(a, v) }
             0xE0 => { self.watch_lc(a, 4, v as u64); self.lc_write(a, &v.to_be_bytes()); }
-            0x08 | 0xC8 => { let (x, y, z) = efb_xy(a); self.gpu.flush(&self.ram); let f = self.gpu.bp_regs[0x43] & 7; self.gpu.efb.poke(x, y, z, v, f) }
+            0x08 | 0xC8 => { let (x, y, z) = efb_xy(a); self.finish_drawing(); let f = self.gpu.bp_regs[0x43] & 7; self.gpu.efb.poke(x, y, z, v, f) }
             _ => self.unmapped_write(a, v),
         }
     }
@@ -475,12 +538,13 @@ impl GekkoBus for Hw {
 impl GekkoJitBus for Hw {
     fn jit_mem(&mut self) -> Option<JitMem> { Some(JitMem { ram: self.ram.as_mut_ptr(), code: self.code.as_ptr() }) }
     fn set_now(&mut self, now: u64) { self.now = now; }
-    fn jit_code(&mut self, line: u32) { self.code[line as usize] = 1; }
-    fn jit_uncode(&mut self, line: u32) { self.code[line as usize] = 0; }
+    fn jit_code(&mut self, line: u32) { self.code[line as usize] |= CODE; }
+    fn jit_uncode(&mut self, line: u32) { self.code[line as usize] &= !CODE; }
     fn jit_dirty(&mut self, out: &mut Vec<u32>) {
         self.take_dma_writes();
         out.append(&mut self.code_dirty);
     }
+    fn jit_idle(&mut self, to: u32, from: u32) -> bool { super::idle::is_idle_loop(self, to, from) }
     fn jit_any_dirty(&self) -> bool {
         !self.code_dirty.is_empty() || !self.exi.dma_log.is_empty() || !self.dsp.dma_log.is_empty() || !self.dsp.core.dma_log.is_empty()
     }

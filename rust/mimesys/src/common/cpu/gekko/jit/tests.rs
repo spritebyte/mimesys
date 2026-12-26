@@ -107,6 +107,11 @@ fn random_inst(x: &mut Xs) -> u32 {
         11 => 19 << 26 | x.below(32) << 21 | x.below(32) << 16 | x.below(32) << 11 | x.pick(&[0u32, 33, 129, 193, 225, 257, 289, 417, 449]) << 1,
         12 => 19 << 26 | x.below(8) << 23 | x.below(8) << 18,
         // mfspr / mtspr LR, CTR, XER
+        13 if x.below(2) == 0 => {
+            // the system registers that only hold a value, and mfmsr
+            let spr = x.pick(&[26u32, 27, 18, 19, 272, 273, 275, 912, 913, 916, 919]);
+            if x.below(5) == 0 { xo(83, d, 0, 0, 0) } else { xo(x.pick(&[339, 467]), d, spr & 31, spr >> 5, 0) }
+        }
         13 => xo(x.pick(&[339, 467]), d, x.pick(&[8, 9, 1]), 0, 0),
         // D-form loads / stores off a pointer register
         14..=17 => {
@@ -205,14 +210,14 @@ fn random_end(x: &mut Xs) -> u32 {
     let any = x.below(32);
     let bo = x.pick(&[20u32, 4, 12, 16, 18, 0, 2, 8, 10, any]);
     let bi = x.below(32);
-    match x.below(10) {
+    match x.below(11) {
         0 => 18 << 26 | (x.n() & 0x03FF_FFFC) | x.below(2) << 1 | lk,
         1..=3 => 16 << 26 | bo << 21 | bi << 16 | (x.n() & 0xFFFC) | x.below(2) << 1 | lk,
         4 | 5 => 19 << 26 | bo << 21 | bi << 16 | 16 << 1 | lk,
         6 => 19 << 26 | bo << 21 | bi << 16 | 528 << 1 | lk,
         7 => 19 << 26 | 150 << 1,
         8 => 31 << 26 | 26 << 16 | 28 << 11 | 982 << 1,
-        _ => x.pick(&[0x4400_0002u32, 0x7C00_0124 | 3 << 21]), // sc, mtmsr r3
+        _ => x.pick(&[0x4400_0002u32, 0x7C00_0124 | 3 << 21, 0x7C00_0124 | 25 << 21, 0x7C00_0124 | 25 << 21]), // sc, mtmsr r3, mtmsr r25 (setup)
     }
 }
 
@@ -242,6 +247,10 @@ fn setup(cpu: &mut Gekko, x: &mut Xs, translate: u32) {
         cpu.gpr[r] = match x.below(4) { 0 => x.below(64), 1 => x.n() | 0x8000_0000, 2 => 0x8000_0000 + x.below(0x10_0000), _ => x.n() };
     }
     let base = if translate == 1 { 0 } else { 0x8000_0000 };
+    // what a game's OSDisableInterrupts / OSRestoreInterrupts writes, or a little more
+    if x.below(16) == 0 { cpu.msr |= MSR_PR; }
+    if x.below(2) == 0 { cpu.msr |= MSR_EE; }
+    cpu.gpr[25] = cpu.msr ^ x.pick(&[MSR_EE, MSR_EE, MSR_EE | MSR_RI, 0, MSR_FP, MSR_FE0]);
     cpu.gpr[26] = x.below(64);
     cpu.gpr[27] = x.below(16) * 4;
     cpu.gpr[28] = P_RAM - 0x8000_0000 + base + x.below(0x400);
@@ -784,5 +793,42 @@ fn divides_match_the_interpreter_at_their_edges() {
             }
             assert_eq!(jit.compiled, 1);
         }
+    }
+}
+
+/// Linked blocks take a changed mode with them: an mtmsr that turns FP off, or user mode
+/// on, isn't followed by code made for the mode before
+#[test]
+fn a_mode_change_is_not_linked_past() {
+    // (what the mtmsr toggles, the instruction after it, the vector it then faults to)
+    for (bit, probe, vector) in [(MSR_FP, 0xFC21_102Au32, 0x800u32), (MSR_PR, 31 << 26 | 9 << 21 | 16 << 16 | 8 << 11 | 339 << 1, 0x700)] {
+        let run = |jit: Option<&mut Jit>, until: u64| {
+            let mut bus = TBus::new();
+            // loop: mfmsr r5 ; xor r5,r5,r6 ; mtmsr r5 ; probe ; addi r3,r3,1 ; bdnz loop ; b .
+            write_code(&mut bus, 0x3100, &[0x7CA0_00A6, 0x7CA5_3278, 0x7CA0_0124, probe, 0x3863_0001, 0x4200_FFEC, 0x4800_0000]);
+            // handler: mfsrr1 r7 ; xor r7,r7,r6 ; mtsrr1 r7 ; addi r8,r8,1 ; rfi
+            write_code(&mut bus, vector, &[0x7CFB_02A6, 0x7CE7_3278, 0x7CFB_03A6, 0x3908_0001, 0x4C00_0064]);
+            let mut cpu = gc_cpu();
+            cpu.msr |= MSR_FP;
+            let mut jit = jit;
+            // (first without a change, so the code after the mtmsr is there for the old mode)
+            for (toggle, turns, until) in [(0, 20, 0), (bit, 200, until)] {
+                (cpu.gpr[6], cpu.gpr[3], cpu.spr[SPR_CTR], cpu.pc, cpu.cycles) = (toggle, 0, turns, CODE, 0);
+                while cpu.pc != CODE + 24 || cpu.cycles < until {
+                    if let Some(jit) = &mut jit { jit.run(&mut cpu, &mut *bus, 1_000_000); } else { cpu.step(&mut *bus); }
+                    assert!(cpu.cycles < 1_000_000);
+                }
+            }
+            cpu
+        };
+        let mut jit = Jit::new();
+        (jit.hot, jit.opt_runs) = (1, 1);
+        let b = run(Some(&mut jit), 0);
+        // (the JIT may have gone round the last branch to itself already)
+        let a = run(None, b.cycles);
+        assert!(a.cycles <= run(None, 0).cycles + 1);
+        assert_eq!((a.gpr[3], a.gpr[8]), (200, 200), "every turn faults once");
+        same(&a, &b).unwrap_or_else(|e| panic!("{bit:X}: {e}"));
+        assert!(jit.optimized > 0);
     }
 }

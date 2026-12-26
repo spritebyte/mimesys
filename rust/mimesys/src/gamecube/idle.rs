@@ -96,12 +96,22 @@ impl IdleCache {
     pub fn check(&mut self, hw: &Hw, pc: u32, from: u32, gpr: &[u32; 32]) -> bool {
         if from <= pc || from - pc > 20 || !ram_ea(pc) { return false; }
         let n = ((from - pc) / 4 + 1) as usize;
-        let words: Vec<u32> = (0..n as u32).map(|k| hw.ram32(pc + 4 * k)).collect();
-        let entry = self.loops.entry(pc).or_insert_with(|| (words.clone(), decode(&words)));
-        if entry.0 != words { *entry = (words.clone(), decode(&words)); }
+        let mut buf = [0u32; 6];
+        for (k, w) in buf[..n].iter_mut().enumerate() { *w = hw.ram32(pc + 4 * k as u32); }
+        let words = &buf[..n];
+        let entry = self.loops.entry(pc).or_insert_with(|| (words.to_vec(), decode(words)));
+        if entry.0 != words { *entry = (words.to_vec(), decode(words)); }
         let Some(l) = &entry.1 else { return false };
         l.loads.iter().all(|&(a, off)| ram_ea((if a == 0 { 0 } else { gpr[a] }).wrapping_add(off as u32)))
     }
+}
+
+/// Do the instructions from `pc` to the branch back at `from` make an idle loop, whatever
+/// the registers hold? (the JIT asks: it links other loops to themselves)
+pub fn is_idle_loop(hw: &Hw, pc: u32, from: u32) -> bool {
+    if from <= pc || from - pc > 20 || !ram_ea(pc) { return false; }
+    let words: Vec<u32> = (0..(from - pc) / 4 + 1).map(|k| hw.ram32(pc + 4 * k)).collect();
+    decode(&words).is_some()
 }
 
 /// PPCHalt's loop (`sync` before it): `nop; li r3, 0; nop; b -12`

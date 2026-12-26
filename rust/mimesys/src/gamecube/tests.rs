@@ -526,6 +526,12 @@ fn the_gather_pipe_feeds_the_fifo_and_pe_finish_interrupts() {
     assert_eq!(hw.gpu.draw_done, 1);
     assert_eq!(hw.ram[0x10000..0x10005], [0x61, 0x45, 0, 0, 2]);
     assert_eq!(mmio_r32(&mut hw, 0x3014), 0x10020);
+    // (what's past 32 bytes stays in the pipe for the next burst)
+    hw.gather_pipe(&[1, 2, 3, 4]);
+    for k in 0..4u8 { hw.gather_pipe(&[0, 0, 0, 0, 0, 0, 0, 0x40 | k]); }
+    assert_eq!(mmio_r32(&mut hw, 0x3014), 0x10040);
+    hw.gather_pipe(&[0; 28]);
+    assert_eq!(hw.ram[0x1003C..0x10044], [0, 0, 0, 0, 0, 0, 0, 0x43]);
     // PE raises it a short GPU latency later (the CPU runs on meanwhile), and the bus is
     // woken then. Short: Eternal Darkness's setup does GXSetDrawDone on an idle GPU and
     // installs its draw-done callback a few thousand cycles later; the finish must come
@@ -1173,7 +1179,7 @@ fn bench_program(name: &str, elf: &[u8], times: u32, outs: u32) -> Vec<Vec<u32>>
             let t0 = std::time::Instant::now();
             // (stopping right at the end: the program's last loop isn't the work)
             while sys.hw.ram32(0x1000) != 1 {
-                if jit { sys.jit.run(&mut sys.cpu, &mut sys.hw, u64::MAX); } else { sys.hw.now = sys.cpu.cycles; sys.cpu.step(&mut sys.hw); }
+                if jit { let stop = sys.hw.next_event; sys.jit.run(&mut sys.cpu, &mut sys.hw, stop); } else { sys.hw.now = sys.cpu.cycles; sys.cpu.step(&mut sys.hw); }
                 if sys.cpu.cycles >= sys.hw.next_event { sys.hw.update(sys.cpu.cycles); }
             }
             t += t0.elapsed();
@@ -2192,6 +2198,78 @@ fn a_new_palette_redraws_a_ci_texture() {
     assert_eq!(hw.gpu.efb.get_color(30, 30, 0), [0, 0, 255, 255]);
 }
 
+/// A palette load between draws doesn't have to draw the queue: each batch got its
+/// textures as it was queued. With the texture cache off (read from TMEM as drawn) it does.
+#[test]
+fn palette_loads_between_draws_keep_the_queue_and_each_draw_its_palette() {
+    for cache in [true, false] {
+        let mut hw = Hw::new(None, None);
+        hw.gpu.tex_cache_on = cache;
+        let mut g = gx_screen();
+        gx_textured(&mut g, &mut hw);
+        hw.ram[0x20_0000..0x20_0040].fill(1); // 8x8 CI8, all index 1
+        g.bp(0x88, 7 | 7 << 10 | 9 << 20).bp(0x98, 0x200 | 1 << 10);
+        hw.ram[0x21_0002..0x21_0004].copy_from_slice(&0xF800u16.to_be_bytes());
+        hw.ram[0x21_1002..0x21_1004].copy_from_slice(&0x001Fu16.to_be_bytes());
+        g.bp(0x64, 0x21_0000 >> 5).bp(0x65, 0x200 | 1 << 10);
+        gx_quad160(&mut g, 0.0);
+        g.bp(0x64, 0x21_1000 >> 5).bp(0x65, 0x200 | 1 << 10);
+        gx_quad160(&mut g, 200.0);
+        // (a palette load before anything is queued draws nothing either way)
+        let before = hw.gpu.stats.flushes;
+        g.run(&mut hw);
+        assert_eq!(hw.gpu.efb.get_color(30, 30, 0), [255, 0, 0, 255], "cache {cache}");
+        assert_eq!(hw.gpu.efb.get_color(230, 30, 0), [0, 0, 255, 255], "cache {cache}");
+        let flushes = hw.gpu.stats.flushes - before;
+        assert_eq!(flushes, if cache { 1 } else { 2 }, "cache {cache}: only the end draws, unless TMEM is read as drawn");
+    }
+}
+
+/// The texture cache keys on what decoding reads: a RAM texture drawn with other TMEM
+/// regions or palette registers (not a CI format), or with the bytes after it changed, isn't
+/// decoded again; a change in its own bytes is
+#[test]
+fn the_texture_cache_decodes_a_texture_again_only_when_its_own_bytes_change() {
+    let mut hw = Hw::new(None, None);
+    let mut g = gx_screen();
+    gx_textured(&mut g, &mut hw);
+    gx_quad160(&mut g, 0.0);
+    g.run(&mut hw);
+    assert_eq!(hw.gpu.stats.decodes, 1);
+    let mut g = Gx::default();
+    // other TMEM regions and palette, and the bytes just after the texture
+    hw.ram[0x20_0080..0x20_0100].fill(0x55);
+    g.bp(0x8C, 0x1234 | 3 << 15).bp(0x90, 0x777).bp(0x98, 0x155).bp(0x66, 0);
+    gx_quad160(&mut g, 200.0);
+    g.run(&mut hw);
+    assert_eq!(hw.gpu.stats.decodes, 1, "the same texels");
+    assert_eq!(hw.gpu.efb.get_color(230, 30, 0), [255, 0, 0, 255]);
+    // its own last byte
+    hw.ram[0x20_007F] ^= 0xFF;
+    let mut g = Gx::default();
+    g.bp(0x66, 0);
+    gx_quad160(&mut g, 400.0);
+    g.run(&mut hw);
+    assert_eq!(hw.gpu.stats.decodes, 2);
+}
+
+/// Flushes are cut into more bands than threads; any count of threads draws the same
+#[test]
+fn a_flush_draws_the_same_on_any_number_of_threads_with_its_bands_shared_out() {
+    let mut hashes = Vec::new();
+    for threads in [1, 2, 5, 16] {
+        let mut hw = Hw::new(None, None);
+        hw.gpu.threads = threads;
+        let g = gx_scene2(&mut hw);
+        g.run(&mut hw);
+        let st = hw.gpu.stats;
+        assert!(st.flushes >= 1 && st.raster > std::time::Duration::ZERO);
+        assert!(st.all_threads >= st.busiest);
+        hashes.push(efb_hash(&hw));
+    }
+    assert!(hashes.windows(2).all(|w| w[0] == w[1]), "{hashes:x?}");
+}
+
 /// Bands start on even rows (a 2x2 block stays in one band)
 #[test]
 fn drawing_bands_start_on_even_rows() {
@@ -2565,7 +2643,7 @@ fn speed_features_can_be_turned_off() {
     let mut sys = GcSystem::from_rom(&dol, "t.dol", &[]).unwrap();
     sys.apply_settings("threads=1, texcache=0,defer=0 ,idle=0, jit=0");
     assert_eq!((sys.hw.gpu.threads, sys.hw.gpu.tex_cache_on, sys.hw.gpu.immediate, sys.idle_skip, sys.jit_on), (1, false, true, false, false));
-    assert_eq!(sys.settings_line(), "drawing on 1 threads, texture cache off, deferred drawing off, idle skipping off, CPU JIT off");
+    assert_eq!(sys.settings_line(), "drawing on 1 threads, texture cache off, deferred drawing off, idle skipping off, CPU JIT off, drawing in the background off");
     sys.run_frame(0);
     assert_eq!(sys.idle_cycles, 0, "no skipping");
     assert_eq!(sys.jit.compiled, 0, "nothing translated");
@@ -2644,7 +2722,8 @@ fn jit_game_once() {
     let mut sys = GcSystem::from_rom(include_bytes!("testdata/jit_game.elf"), "jit_game.elf", &[]).unwrap();
     sys.idle_skip = false;
     while sys.hw.ram32(0x1000) != 1 {
-        sys.jit.run(&mut sys.cpu, &mut sys.hw, u64::MAX);
+        let stop = sys.hw.next_event;
+        sys.jit.run(&mut sys.cpu, &mut sys.hw, stop);
         if sys.cpu.cycles >= sys.hw.next_event { sys.hw.update(sys.cpu.cycles); }
     }
     println!("{} blocks, {} us translating, {} cycles", sys.jit.compiled, sys.jit.compile_us, sys.cpu.cycles);
@@ -3152,4 +3231,694 @@ fn memory_cards_go_in_both_slots_and_swap_as_dolphin_does() {
     assert_eq!(sys.memory_card_in(1), None);
     assert_eq!(mmio_r32(&mut sys.hw, ch1) & 1 << 12, 0);
     assert_ne!(mmio_r32(&mut sys.hw, 0x6800) & 1 << 12, 0, "A still in");
+}
+
+/// The picture is the same however many threads make it (and black outside it)
+#[test]
+fn the_output_picture_is_the_same_on_the_drawing_threads() {
+    let mut hw = Hw::new(None, None);
+    for (i, b) in hw.ram.iter_mut().enumerate() { *b = (i as u32).wrapping_mul(2654435761).rotate_right(9) as u8; }
+    // 640 x 240 a field, interlaced, the fields a line apart at 100000
+    for (o, v) in [(0x2000u32, 0xF06u16), (0x2002, 1), (0x2048, 40 << 8 | 80), (0x201C, 0x10), (0x201E, 0), (0x2024, 0x10), (0x2026, 0x500)] {
+        mmio_w16(&mut hw, o, v);
+    }
+    let mut one = vec![0x55u8; 640 * 480 * 4];
+    hw.vi.render(&hw.ram, &mut one, 640, 480, None);
+    assert!(one.chunks_exact(4).all(|p| p[3] == 0xFF));
+    assert!(one.chunks_exact(4).filter(|p| p[..3] != [0; 3]).count() > 100_000);
+    for n in [1, 5, 15] {
+        let mut many = vec![0x55u8; 640 * 480 * 4];
+        hw.vi.render(&hw.ram, &mut many, 640, 480, Some(&gpu::pool::Pool::new(n)));
+        assert!(one == many, "{n} workers");
+    }
+}
+
+/// New code in the DSP's IRAM runs at once, also where an instruction had run before
+#[test]
+fn the_dsp_never_runs_an_old_decode_of_changed_code() {
+    let mut c = dsp::core::DspCore::new(0x1000);
+    c.control_reg = 0;
+    // lri $ac0.m, #imm at 0010; then the same word as a different op (nop, an extended op)
+    let mut run = |code: &[u16]| {
+        c.iram[0x10..0x10 + code.len()].copy_from_slice(code);
+        c.pc = 0x10;
+        c.r.ac[0].1 = 0;
+        c.step();
+        (c.pc, c.r.ac[0].1)
+    };
+    assert_eq!(run(&[0x009E, 0x1234]), (0x12, 0x1234));
+    assert_eq!(run(&[0x009E, 0x4321]), (0x12, 0x4321));
+    assert_eq!(run(&[0x0000, 0x4321]), (0x11, 0));
+    assert_eq!(run(&[0x009E, 0x0042]), (0x12, 0x0042));
+}
+
+// ---- drawing in the background ----
+
+/// A machine that draws in the background (or in step), each job starting `slow` ms late
+fn background_hw(on: bool, slow: u64) -> Hw {
+    let mut hw = Hw::new(Some(Box::new(Plain::from_vec(test_disc(0x10000)))), Some(vec![0x5A; IPL_SIZE]));
+    hw.gpu.threads = 3;
+    hw.gpu.background = on;
+    hw.gpu.fence.slow.store(slow, std::sync::atomic::Ordering::Relaxed);
+    hw
+}
+
+fn gx_parse(hw: &mut Hw, g: &Gx) {
+    { let Hw { gpu, ram, .. } = &mut *hw; gpu.parse_for_test(&g.0, ram); }
+    hw.sync_irqs();
+}
+
+fn ram_hash(hw: &Hw) -> u64 {
+    hw.ram.chunks_exact(8).fold(0xcbf29ce484222325u64, |h, c| (h ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(0x100000001b3).rotate_left(17))
+}
+
+/// The left 160x160 of the EFB (red over green) as a 160x160 RGB565 texture at `to`
+fn gx_copy_tex(g: &mut Gx, to: u32) { g.bp(0x49, 0).bp(0x4A, 159 | 159 << 10).bp(0x4B, to >> 5).bp(0x4D, 160 * 2 * 4 / 32).bp(0x52, 8 << 3); }
+
+fn gx_red_corner() -> Gx {
+    let mut g = gx_screen();
+    gx_triangle(&mut g, [(0.0, 0.0, 0.0, [255, 0, 0, 255]), (640.0, 0.0, 0.0, [255, 0, 0, 255]), (0.0, 480.0, 0.0, [255, 9, 77, 255])]);
+    g
+}
+
+/// Texture `at` (160x160 RGB565) on a quad at x0
+fn gx_use_tex(g: &mut Gx, at: u32, x0: f32) {
+    g.bp(0x30, 159).bp(0x31, 159).bp(0x88, 159 | 159 << 10 | 4 << 20).bp(0x94, at >> 5).bp(0x66, 0);
+    gx_quad160(g, x0);
+}
+
+/// Frames that draw, copy to a texture, draw with it (before and after it's copied over
+/// again), copy to the XFB and clear: the same EFB and RAM as in step, on any threads,
+/// whether the drawing keeps up or not
+#[test]
+fn drawing_in_the_background_gives_the_same_pixels_and_ram() {
+    let run = |on: bool, slow: u64, threads: usize| {
+        let mut hw = background_hw(on, slow);
+        hw.gpu.threads = threads;
+        let g = gx_scene2(&mut hw);
+        gx_parse(&mut hw, &g);
+        let mut g = gx_red_corner();
+        gx_textured(&mut g, &mut hw);
+        gx_parse(&mut hw, &g);
+        let mut late = 0;
+        for f in 0..3u32 {
+            let mut g = Gx::default();
+            gx_copy_tex(&mut g, 0x30_0000);
+            gx_use_tex(&mut g, 0x30_0000, 200.0 + 8.0 * f as f32);
+            gx_use_tex(&mut g, 0x20_0000, 20.0);
+            gx_copy_tex(&mut g, 0x30_0000 + 0x1400 * f);
+            gx_use_tex(&mut g, 0x30_0000, 400.0);
+            g.bp(0x4A, 639 | 479 << 10).bp(0x4B, 0x10_0000 >> 5).bp(0x4D, 640 * 2 / 32).bp(0x4E, 256);
+            g.bp(0x53, 21 << 12 | 22 << 18).bp(0x54, 21).bp(0x4F, 0x20 + f).bp(0x50, 0x3040).bp(0x51, 0xFF_FFFF);
+            g.bp(0x52, 1 << 14 | 1 << 11);
+            gx_use_tex(&mut g, 0x30_0000, 0.0);
+            gx_parse(&mut hw, &g);
+            let Hw { gpu, ram, .. } = &mut hw;
+            gpu.flush(ram);
+            late += gpu.bg.as_ref().map_or(0, |bg| (bg.submitted - bg.shared.done()) as usize);
+            gpu.end_field();
+        }
+        hw.finish_drawing();
+        assert!(hw.gpu.bg.as_ref().is_none_or(|bg| bg.ranges.is_empty()));
+        assert!(hw.code.iter().all(|&c| c == 0), "no marks left");
+        let s = hw.gpu.stats;
+        ((efb_hash(&hw), ram_hash(&hw), hw.gpu.pixels, s.flushes), late)
+    };
+    let (step, _) = run(false, 0, 3);
+    for (slow, threads) in [(0, 1), (0, 4), (3, 2), (10, 3)] {
+        let (r, late) = run(true, slow, threads);
+        assert_eq!(r, step, "{slow} ms, {threads} threads");
+        if slow == 10 { assert!(late > 5, "it ran behind: {late}"); }
+    }
+}
+
+/// Whatever reads or writes RAM a copy (or a texture still to be read from one) is using
+/// waits for it: each access gives the same results as drawing in step
+#[test]
+fn accesses_to_ram_wait_for_the_background_copies_that_use_it() {
+    const T: u32 = 0x30_0000; // the texture copy
+    type Access = (&'static str, fn(&mut Hw) -> u64);
+    let accesses: &[Access] = &[
+        ("read8", |hw| hw.read8(0x8000_0000 | T + 0x8001) as u64),
+        ("read16", |hw| hw.read16(0x8000_0000 | T + 0x1000) as u64),
+        ("read32", |hw| hw.read32(0xC000_0000 | T) as u64),
+        ("read32 across its start", |hw| hw.read32(0x8000_0000 | T - 2) as u64),
+        ("write8", |hw| { hw.write8(0x8000_0000 | T + 3, 0x12); 0 }),
+        ("write16", |hw| { hw.write16(0x8000_0000 | T + 160 * 160 * 2 - 2, 0x1234); 0 }),
+        ("write32", |hw| { hw.write32(0x8000_0000 | T + 0x40, 0x1234_5678); 0 }),
+        ("write32 across its start", |hw| { hw.write32(0x8000_0000 | T - 2, 0x1234_5678); 0 }),
+        ("disc", |hw| {
+            for (o, v) in [(0x6008, 0xA800_0000), (0x600C, 0x8000 >> 2), (0x6010, 0x40), (0x6014, T + 0x20), (0x6018, 0x40), (0x601C, 3)] { mmio_w32(hw, o, v); }
+            let due = hw.di.due.unwrap();
+            hw.update(due);
+            0
+        }),
+        ("EXI DMA", |hw| {
+            ipl_select(hw, true);
+            exi_imm(hw, 0x1B_0000 << 6, true);
+            for (o, v) in [(0x6804, T), (0x6808, 0x40), (0x680C, 1 | 2)] { mmio_w32(hw, o, v); }
+            0
+        }),
+        ("ARAM from RAM", |hw| {
+            for (o, v) in [(0x5020, T), (0x5024, 0x10_0000), (0x5028, 0x100)] { mmio_w32(hw, o, v); }
+            hw.dsp.core.aram[0x10_0000..0x10_0100].iter().fold(0, |h, &b| h * 31 % 0xFFFF_FFFB + b as u64)
+        }),
+        ("RAM from ARAM", |hw| { for (o, v) in [(0x5020, T), (0x5024, 0x20_0000), (0x5028, 0x8000_0100)] { mmio_w32(hw, o, v); } 0 }),
+        ("the DSP's fence", |hw| { hw.dsp.core.fence.clone().unwrap().touch(T as usize + 0x40, 0x20, false); hw.ram32(T + 0x40) as u64 }),
+        ("a display list", |hw| {
+            // (the copy's bytes as commands: they only have to be the same ones)
+            let mut g = Gx::default();
+            g.0.push(0x40);
+            g.0.extend(T.to_be_bytes());
+            g.0.extend(0x20u32.to_be_bytes());
+            gx_parse(hw, &g);
+            0
+        }),
+        ("a palette load", |hw| {
+            let mut g = Gx::default();
+            g.bp(0x64, T >> 5).bp(0x65, 0x200 | 1 << 10);
+            gx_parse(hw, &g);
+            hw.gpu.tmem[0x4_0000..0x4_0200].iter().fold(0, |h, &b| h * 31 % 0xFFFF_FFFB + b as u64)
+        }),
+        ("indexed XF", |hw| {
+            let mut g = Gx::default();
+            g.cp(0xAC, T).cp(0xBC, 64);
+            g.0.push(0x20);
+            g.0.extend((11u32 << 12 | 24).to_be_bytes());
+            gx_parse(hw, &g);
+            hw.gpu.xf[24..36].iter().fold(0, |h, &b| h * 31 % 0xFFFF_FFFB + b as u64)
+        }),
+        ("indexed vertices", |hw| {
+            let mut g = Gx::default();
+            // colours by index from the copy
+            g.cp(0x50, 1 << 9 | 2 << 13).cp(0x60, 0).cp(0xA2, T).cp(0xB2, 2).cp(0x70, 1 | 4 << 1 | 1 << 13);
+            g.bp(0x28, 0).bp(0xC0, 15 << 12 | 15 << 8 | 15 << 4 | 10 | 1 << 19);
+            g.0.extend([0x90, 0, 3]);
+            for (x, y) in [(300.0f32, 300.0f32), (400.0, 300.0), (300.0, 400.0)] {
+                for f in [x, y, 0.0] { g.0.extend(f.to_bits().to_be_bytes()); }
+                g.0.push(1);
+            }
+            gx_parse(hw, &g);
+            0
+        }),
+        ("an EFB peek", |hw| hw.read32(0xC800_0000 | 20 << 2 | 20 << 12) as u64),
+        ("an EFB poke", |hw| { hw.write32(0xC800_0000 | 20 << 2 | 20 << 12, 0xFF12_3456); 0 }),
+        ("a texture's bytes changed after its draw", |hw| {
+            let mut g = Gx::default();
+            gx_use_tex(&mut g, T, 200.0);
+            gx_parse(hw, &g);
+            hw.write32(0x8000_0000 | T, 0x07E0_07E0);
+            let mut g = Gx::default();
+            gx_use_tex(&mut g, T, 400.0);
+            gx_parse(hw, &g);
+            0
+        }),
+        ("a CI texture", |hw| {
+            let mut g = Gx::default();
+            for k in 0..256 { hw.ram[0x21_0000 + 2 * k] = k as u8; }
+            g.bp(0x64, 0x21_0000 >> 5).bp(0x65, 0x200 | 1 << 10).bp(0x98, 0x200 | 1 << 10);
+            g.bp(0x30, 159).bp(0x31, 159).bp(0x88, 159 | 159 << 10 | 9 << 20).bp(0x94, T >> 5);
+            gx_quad160(&mut g, 200.0);
+            gx_parse(hw, &g);
+            0
+        }),
+        ("a TMEM preload", |hw| {
+            let mut g = Gx::default();
+            g.bp(0x60, T >> 5).bp(0x61, 0).bp(0x62, 0).bp(0x63, 0x40);
+            gx_parse(hw, &g);
+            hw.gpu.tmem[..0x800].iter().fold(0, |h, &b| h * 31 % 0xFFFF_FFFB + b as u64)
+        }),
+        ("the state saved", |hw| { hw.finish_drawing(); ram_hash(hw) }),
+    ];
+    for (name, access) in accesses {
+        let run = |on: bool| {
+            let mut hw = background_hw(on, 0);
+            let mut g = gx_red_corner();
+            gx_textured(&mut g, &mut hw);
+            gx_parse(&mut hw, &g);
+            hw.finish_drawing();
+            hw.gpu.fence.slow.store(if on { 15 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+            let mut g = Gx::default();
+            gx_copy_tex(&mut g, T);
+            gx_parse(&mut hw, &g);
+            if on { assert_eq!(hw.ram32(T + 0x40), 0, "still to come"); }
+            let r = access(&mut hw);
+            hw.finish_drawing();
+            (r, ram_hash(&hw), efb_hash(&hw))
+        };
+        let step = run(false);
+        assert_eq!(run(true), step, "{name}");
+    }
+}
+
+/// The DSP's DMA, a game's audio block and the picture wait too
+#[test]
+fn sound_and_the_picture_wait_for_the_background_copies() {
+    let run = |on: bool| {
+        let mut hw = background_hw(on, 0);
+        let g = gx_red_corner();
+        gx_parse(&mut hw, &g);
+        hw.finish_drawing();
+        hw.gpu.fence.slow.store(if on { 15 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+        let copy = |hw: &mut Hw, to: u32| { let mut g = Gx::default(); gx_copy_tex(&mut g, to); gx_parse(hw, &g); };
+        // the DSP: 0x20 bytes of the copy to DMEM
+        copy(&mut hw, 0x30_0000);
+        let Hw { dsp, ram, .. } = &mut hw;
+        dsp.core.with_ram(ram, |c| {
+            // DSMAH, DSMAL, DSPA, DSCR, then DSBL starts it
+            for (r, v) in [(0xCEu16, 0x30), (0xCF, 0), (0xCD, 0), (0xC9, 0), (0xCB, 0x20)] { c.write_ifx(r, v); }
+        });
+        let dmem = dsp.core.dram[..16].to_vec();
+        // audio DMA
+        copy(&mut hw, 0x40_0000);
+        mmio_w16(&mut hw, 0x5030, 0x40);
+        mmio_w16(&mut hw, 0x5032, 0);
+        mmio_w16(&mut hw, 0x5036, 0x8001);
+        let due = hw.dsp.audio_due.unwrap();
+        hw.update(due);
+        let sound = hw.ai.dma.queue.iter().flatten().map(|f| f.to_bits()).collect::<Vec<u32>>();
+        (dmem, sound)
+    };
+    let step = run(false);
+    assert!(step.0.iter().any(|&v| v != 0) && step.1.iter().any(|&v| v != 0));
+    assert_eq!(run(true), step);
+}
+
+/// Translated loads and stores wait as well: integer and floating point, once the block is
+/// translated (the RAM they use first is free, then being written)
+#[test]
+fn the_jits_loads_and_stores_wait_for_the_background_copies() {
+    use crate::common::cpu::gekko::jit::Jit;
+    let ls = |op: u32, d: u32, off: u32| op << 26 | d << 21 | 4 << 16 | off;
+    // lwz, lbz, lhz, lfd, lfs and a word across the copy's start; and stores
+    for code in [ls(32, 5, 0x40), ls(34, 5, 0x81), ls(40, 5, 0x42), ls(50, 5, 0x48), ls(48, 5, 0x44), ls(32, 5, 0xFFFE), ls(36, 6, 0x40), ls(38, 6, 0x41), ls(54, 6, 0x48), ls(52, 6, 0x4C)] {
+        let run = |on: bool| {
+            let mut hw = background_hw(on, 0);
+            let g = gx_red_corner();
+            gx_parse(&mut hw, &g);
+            hw.finish_drawing();
+            for (k, w) in [code, 0x4E80_0020].iter().enumerate() { hw.set_ram32(0x8000_4000 + 4 * k as u32, *w); }
+            // (address translation as a booted game has it)
+            let mut cpu = GcSystem::from_rom(&test_dol(&[0x4800_0000]), "t.dol", &[]).unwrap().cpu.clone();
+            let mut jit = Jit::new();
+            let mut go = |hw: &mut Hw, at: u32| {
+                cpu.msr |= 0x2030;
+                cpu.gpr[4] = at;
+                cpu.gpr[6] = 0x1122_3344;
+                (cpu.fpr[6].ps0, cpu.fpr[6].ps1) = (1.75f64.to_bits(), 1.75f64.to_bits());
+                cpu.pc = 0x8000_4000;
+                cpu.spr[crate::common::cpu::gekko::SPR_LR] = 0x8000_5000;
+                for _ in 0..10 { if cpu.pc == 0x8000_5000 { break; } let c = cpu.cycles; jit.run(&mut cpu, hw, c + 1); }
+                assert_eq!(cpu.pc, 0x8000_5000);
+                (cpu.gpr[5], cpu.fpr[5])
+            };
+            for _ in 0..50 { go(&mut hw, 0x8050_0000); }
+            hw.gpu.fence.slow.store(if on { 15 } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+            let mut g = Gx::default();
+            gx_copy_tex(&mut g, 0x30_0000);
+            gx_parse(&mut hw, &g);
+            let r = go(&mut hw, 0x8030_0000);
+            hw.finish_drawing();
+            (r, ram_hash(&hw), jit.compiled > 0)
+        };
+        let step = run(false);
+        assert!(step.2);
+        assert_eq!(run(true), step, "{code:08X}");
+    }
+}
+
+/// Drawing never falls more than two fields behind, and a machine dropped with drawing
+/// still to do waits for it (it uses the machine's RAM)
+#[test]
+fn the_background_stays_close_and_ends_with_the_machine() {
+    let mut hw = background_hw(true, 4);
+    let mut at = Vec::new();
+    for f in 0..8 {
+        let mut g = if f == 0 { gx_red_corner() } else { Gx::default() };
+        gx_copy_tex(&mut g, 0x30_0000);
+        gx_copy_tex(&mut g, 0x40_0000);
+        gx_parse(&mut hw, &g);
+        at.push(hw.gpu.bg.as_ref().unwrap().submitted);
+        hw.gpu.end_field();
+        if f >= 2 { assert!(hw.gpu.bg.as_ref().unwrap().shared.done() >= at[f - 2], "field {f}"); }
+    }
+    let bg = hw.gpu.bg.as_ref().unwrap();
+    assert!(bg.waited > std::time::Duration::ZERO && bg.shared.done() < bg.submitted, "still behind");
+    let (fence, all) = (hw.gpu.fence.clone(), bg.submitted);
+    drop(hw);
+    assert_eq!(fence.done(), all);
+}
+
+/// In a whole machine: "background=1" draws there, and the frames are the same
+#[test]
+fn a_game_drawn_in_the_background_shows_the_same_frames() {
+    let run = |set: &str| {
+        let dol = test_dol(&[li(3, 0), 0x3863_0001, 0x4BFF_FFFC]);
+        let mut sys = GcSystem::from_rom(&dol, "t.dol", &[]).unwrap();
+        sys.apply_settings(set);
+        sys.hw.gpu.fence.slow.store(60, std::sync::atomic::Ordering::Relaxed);
+        // the picture: 640 x 480 at 100000
+        for (o, v) in [(0x02u32, 1u16), (0x00, 480 << 4 | 6), (0x48, 40 << 8 | 40), (0x1C, 0x10), (0x1E, 0), (0x24, 0x10), (0x26, 0)] { sys.hw.write16(0xCC00_2000 + o, v); }
+        let mut out = Vec::new();
+        for f in 0..4u8 {
+            let mut g = gx_screen();
+            let c = [40 * f + 60, 200, 10, 255];
+            gx_triangle(&mut g, [(0.0, 0.0, 0.0, c), (640.0, 0.0, 0.0, c), (0.0, 480.0, 0.0, c)]);
+            g.bp(0x49, 0).bp(0x4A, 639 | 479 << 10).bp(0x4B, 0x10_0000 >> 5).bp(0x4D, 640 * 2 / 32).bp(0x4E, 256);
+            g.bp(0x53, 21 << 12 | 22 << 18).bp(0x54, 21).bp(0x52, 1 << 14);
+            { let Hw { gpu, ram, .. } = &mut sys.hw; gpu.parse_for_test(&g.0, ram); }
+            sys.run_frame(0);
+            out.push(sys.frame.clone());
+        }
+        // (one more field, with nothing left to draw)
+        sys.hw.finish_drawing();
+        sys.run_frame(0);
+        out.push(sys.frame.clone());
+        (out, sys.hw.gpu.bg.is_some())
+    };
+    let (step, a) = run("background=0,threads=4");
+    let (bg, b) = run("background=1,threads=4");
+    assert!(!a && b);
+    assert!(step[0] != step[1] && step[1] != step[2], "the picture changes");
+    // (the pictures come in the same order, up to two fields late, and all are the right ones)
+    // (-1: nothing shown yet)
+    let at: Vec<i32> = bg.iter().map(|p| if p.iter().all(|&b| b == 0) { -1 } else { step.iter().position(|s| s == p).expect("a picture from the step run") as i32 }).collect();
+    assert!(at.windows(2).all(|w| w[0] <= w[1]) && at[..4].iter().enumerate().all(|(k, &p)| p <= k as i32 && k as i32 - p <= 2), "{at:?}");
+    assert!(at[..4].iter().enumerate().any(|(k, &p)| p < k as i32), "none was late: {at:?}");
+    assert!(bg.last() == step.last(), "once drawing has caught up it's the newest");
+}
+
+/// A finished copy's marks go, but not where a copy still to be made overlaps it
+#[test]
+fn a_finished_copys_marks_go_and_an_overlapping_ones_stay() {
+    use crate::common::cpu::gekko::jit::BUSY_WRITE;
+    let mut hw = background_hw(true, 0);
+    let mut g = gx_red_corner();
+    gx_copy_tex(&mut g, 0x30_0000);
+    gx_parse(&mut hw, &g);
+    // (its draw and copy are done, but nobody has looked yet)
+    while hw.gpu.bg.as_ref().unwrap().shared.done() < 2 { std::thread::yield_now(); }
+    hw.gpu.fence.slow.store(100, std::sync::atomic::Ordering::Relaxed);
+    let mut g = Gx::default();
+    gx_copy_tex(&mut g, 0x30_2800);
+    { let Hw { gpu, ram, .. } = &mut hw; gpu.parse_for_test(&g.0, ram); gpu.collect(); }
+    hw.sync_irqs();
+    let marked = |hw: &Hw, a: usize| hw.code[a >> 5] & BUSY_WRITE != 0;
+    assert!(!marked(&hw, 0x30_0000) && !marked(&hw, 0x30_2700));
+    assert!(marked(&hw, 0x30_27E0) && marked(&hw, 0x30_2800) && marked(&hw, 0x30_B000) && marked(&hw, 0x30_E000));
+    // the first copy's block at 302800 is red with some blue; the second's is its top left
+    hw.gpu.fence.slow.store(0, std::sync::atomic::Ordering::Relaxed);
+    let v = hw.read32(0x8030_2800);
+    assert_eq!(v, hw.ram32(0x30_0000));
+    hw.finish_drawing();
+    assert!(hw.code.iter().all(|&c| c == 0));
+}
+
+/// (GC_FRAMES) A frame's commands through the gather pipe a word at a time, as the CPU's
+/// stores bring them: what that costs next to the drawing work itself
+#[test]
+#[ignore]
+fn bench_fifo_stores() {
+    for path in std::env::var("GC_FRAMES").unwrap().split(',') {
+        let d = gpu::capture::FrameDump::decode(&std::fs::read(path).unwrap()).unwrap();
+        for _ in 0..3 {
+            let mut hw = Hw::new(None, None);
+            let (mut g, ram) = d.gpu(true);
+            std::mem::swap(&mut hw.gpu, &mut g);
+            hw.ram = ram;
+            hw.gpu.background = true;
+            for (o, v) in [(0x20u32, 0xA840u32), (0x22, 0x4F), (0x24, 0xA820), (0x26, 0x57), (0x30, 0), (0x32, 0), (0x34, 0xA840), (0x36, 0x4F), (0x38, 0xA840), (0x3A, 0x4F), (0x02, 0x11)] { hw.write16(0xCC00_0000 + o, v as u16); }
+            for (o, v) in [(0x300C, 0x4F_A840), (0x3010, 0x57_A820), (0x3014, 0x4F_A840)] { mmio_w32(&mut hw, o, v); }
+            let t = std::time::Instant::now();
+            let s0 = hw.gpu.stats;
+            for c in d.cmds.chunks_exact(4) { hw.write32(0xCC00_8000, u32::from_be_bytes(c.try_into().unwrap())); }
+            let all = t.elapsed();
+            let waited = hw.gpu.waited();
+            hw.finish_drawing();
+            let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+            let s = hw.gpu.stats;
+            let known = ms(s.vertices - s0.vertices) + ms(s.setup) + ms(s.textures) + ms(waited);
+            println!("FIFO {} KB, {} prims {} vertices ({} hits): {:.1} ms, of it vertices {:.1} setup {:.1} textures {:.1} waits {:.1}: the rest {:.1} ms ({:.0} ns a store)", d.cmds.len() / 1024, hw.gpu.primitives, hw.gpu.vertices, hw.gpu.vertex_cache.hits,
+                ms(all), ms(s.vertices), ms(s.setup), ms(s.textures), ms(waited), ms(all) - known, (ms(all) - known) * 1e6 / (d.cmds.len() / 4) as f64);
+        }
+    }
+}
+
+/// (ignored) The CPU benchmarks as a game runs them: through the frame loop (idle check and
+/// all), with little else going on. Host time less translation, per million cycles.
+#[test]
+#[ignore]
+fn bench_cpu_frames() {
+    for (name, elf) in [("jit_mix.elf", &include_bytes!("testdata/jit_mix.elf")[..]), ("jit_game.elf", &include_bytes!("testdata/jit_game.elf")[..])] {
+        let mut best = f64::MAX;
+        let mut line = String::new();
+        for _ in 0..8 {
+            let mut sys = GcSystem::from_rom(elf, name, &[]).unwrap();
+            let t = std::time::Instant::now();
+            // (run_field's loop, ending with the program)
+            while sys.hw.ram32(0x1000) != 1 {
+                let stop = sys.hw.next_event.min(sys.cpu.cycles + 1000);
+                while sys.cpu.cycles < stop && sys.hw.ram32(0x1000) != 1 {
+                    let from = sys.jit.run(&mut sys.cpu, &mut sys.hw, stop);
+                    if sys.cpu.pc < from { sys.idle.check(&sys.hw, sys.cpu.pc, from, &sys.cpu.gpr); }
+                }
+                sys.hw.update(sys.cpu.cycles);
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 - sys.jit.compile_us as f64 / 1000.0;
+            let per = ms / (sys.cpu.cycles as f64 / 1e6);
+            if per < best { best = per; line = format!("FRAMES {name}: {ms:.1} ms, {per:.2} ms per million cycles, {} block runs, {} optimised", sys.jit.runs, sys.jit.optimized); }
+        }
+        println!("{line}");
+    }
+}
+
+/// Linked blocks stop where unlinked ones do: after every field of a program full of
+/// interrupts, rewritten code and mode changes (jit_link.c), and of the other test programs,
+/// the CPU's whole state, its cycle count and RAM are the same with links as with a return
+/// to the run loop after each block
+#[test]
+fn linked_blocks_run_as_single_ones() {
+    use crate::common::cpu::gekko::jit::Jit;
+    for (name, elf) in [("jit_link.elf", &include_bytes!("testdata/jit_link.elf")[..]), ("jit_mix.elf", &include_bytes!("testdata/jit_mix.elf")[..]), ("jit_game.elf", &include_bytes!("testdata/jit_game.elf")[..])] {
+        let start = |chain: bool| {
+            let mut sys = GcSystem::from_rom(elf, name, &[]).unwrap();
+            sys.jit = Box::new(if chain { Jit::new() } else { Jit::single() });
+            // (optimised, so linked, almost at once)
+            (sys.jit.hot, sys.jit.opt_runs) = (1, 2);
+            sys
+        };
+        let (mut a, mut b) = (start(false), start(true));
+        // (the boot writes the time of day: both the same second)
+        while a.hw.ram32(0x30D8) != b.hw.ram32(0x30D8) || a.hw.ram32(0x30DC) != b.hw.ram32(0x30DC) { (a, b) = (start(false), start(true)); }
+        let mut fields = 0;
+        let mut done = 0;
+        while done < 2 {
+            a.run_field();
+            b.run_field();
+            fields += 1;
+            assert_eq!(a.cpu.cycles, b.cpu.cycles, "{name}: cycles, field {fields}");
+            assert_eq!((a.cpu.pc, a.cpu.msr, a.cpu.cr, a.cpu.gpr), (b.cpu.pc, b.cpu.msr, b.cpu.cr, b.cpu.gpr), "{name}: field {fields}");
+            assert!(a.cpu.fpr == b.cpu.fpr && a.cpu.spr == b.cpu.spr, "{name}: field {fields}");
+            assert!(a.hw.ram == b.hw.ram, "{name}: RAM, field {fields}");
+            assert!(fields < 200, "{name} never ends: pc {:08X}", a.cpu.pc);
+            done += (a.hw.ram32(0x1000) == 1) as u32;
+        }
+        if name == "jit_link.elf" {
+            let out: Vec<u32> = (0..8).map(|k| a.hw.ram32(0x1000 + 4 * k)).collect();
+            assert!(out[3] > 3000 && out[5] >= 3358 && out[7] == 3358, "decrementer, external and finish interrupts came: {out:?}");
+            assert!(a.idle_cycles > 0 && a.idle_cycles == b.idle_cycles, "the wait was skipped, in both");
+            assert!(b.jit.evicted > 300, "the rewritten code was dropped: {}", b.jit.evicted);
+        }
+        assert!(b.jit.runs * 2 < a.jit.runs, "{name}: {} runs from the run loop, {} without links", b.jit.runs, a.jit.runs);
+    }
+}
+
+/// A picture still to be made in the background is of the XFB as it was: a write there waits
+#[test]
+fn a_background_picture_is_of_the_xfb_as_it_was() {
+    let run = |on: bool| {
+        let mut hw = background_hw(on, if on { 30 } else { 0 });
+        for (o, v) in [(0x02u32, 1u16), (0x00, 480 << 4 | 6), (0x48, 40 << 8 | 40), (0x1C, 0x10), (0x1E, 0), (0x24, 0x10), (0x26, 0)] { hw.write16(0xCC00_2000 + o, v); }
+        let mut g = gx_red_corner();
+        g.bp(0x49, 0).bp(0x4A, 639 | 479 << 10).bp(0x4B, 0x10_0000 >> 5).bp(0x4D, 640 * 2 / 32).bp(0x4E, 256);
+        g.bp(0x53, 21 << 12 | 22 << 18).bp(0x54, 21).bp(0x52, 1 << 14);
+        gx_parse(&mut hw, &g);
+        let mut frame = vec![0u8; 640 * 480 * 4];
+        let later = { let Hw { gpu, vi, ram, .. } = &mut hw; gpu.picture(vi, ram, 640, 480) };
+        assert_eq!(later, on);
+        if !later { hw.vi.render(&hw.ram, &mut frame, 640, 480, None); }
+        hw.take_marks();
+        for k in 0..64 { hw.write32(0x8010_0000 + 4 * k, 0xFFFF_FFFF); }
+        hw.finish_drawing();
+        hw.gpu.show(&mut frame);
+        (frame, ram_hash(&hw))
+    };
+    let step = run(false);
+    assert!(step.0.iter().any(|&b| b != 0 && b != 0xFF));
+    assert!(run(true) == step);
+}
+
+/// A wait that saves and reloads a whole thread each turn (spin.c, as Paper Mario's) is
+/// skipped, with the JIT and without, and the game's work comes out the same
+#[test]
+fn a_wait_that_calls_functions_is_skipped() {
+    let run = |set: &str| {
+        let mut sys = GcSystem::from_rom(include_bytes!("testdata/spin.elf"), "spin.elf", &[]).unwrap();
+        sys.apply_settings(set);
+        sys.jit.opt_runs = 50;
+        // each frame's hash, by frame
+        let mut out = std::collections::BTreeMap::new();
+        for _ in 0..12 { sys.run_field(); out.insert(sys.hw.ram32(0x1000), sys.hw.ram32(0x1004)); }
+        (out, sys.idle_cycles as f64 / sys.cpu.cycles as f64, sys.spin.probes, sys.hw.ram32(0x1000))
+    };
+    let (all, idle, ..) = run("idle=0");
+    assert_eq!(idle, 0.0);
+    assert!(all.len() >= 6, "{all:?}");
+    for set in ["idle=1", "idle=1,jit=0"] {
+        let (out, idle, probes, frames) = run(set);
+        assert_eq!(out, all, "{set}");
+        assert!(idle > 0.9, "{set}: {idle} skipped");
+        assert!(probes < 60, "{set}: {probes} looks in {frames} frames");
+    }
+}
+
+/// What isn't a wait isn't skipped: a loop that counts (in a register, in RAM), reads the
+/// time or a hardware register, or runs with an interrupt line up; and a proven one is
+/// looked at again once something it reads has changed
+#[test]
+fn only_a_turn_that_changes_nothing_repeats() {
+    let start = |code: &[u32]| {
+        let mut sys = GcSystem::from_rom(&test_dol(code), "t.dol", &[]).unwrap();
+        for _ in 0..40 { sys.hw.now = sys.cpu.cycles; sys.cpu.step(&mut sys.hw); }
+        // (to a place in the loop: the branch back at its end)
+        while sys.cpu.last_inst >> 26 != 18 { sys.hw.now = sys.cpu.cycles; sys.cpu.step(&mut sys.hw); }
+        sys
+    };
+    // looks as often as it takes to be tried once
+    let look = |sys: &mut GcSystem| {
+        let pc = sys.cpu.pc;
+        (0..3).any(|_| { assert_eq!(sys.cpu.pc, pc); let stop = sys.cpu.cycles + 100_000; sys.spin.look(&mut sys.cpu, &mut sys.hw, stop) })
+    };
+    let lis_r4 = 0x3C80_8000u32; // r4 = 80000000
+    let store_same = [0x3860_0005u32, 0x9064_1000, 0x80A4_1000, 0x80C4_1004]; // r3 = 5; [1000] = r3; r5 = [1000]; r6 = [1004]
+    let wait = [&[lis_r4][..], &store_same, &[0x4BFF_FFF0]].concat();
+    let mut sys = start(&wait);
+    assert!(look(&mut sys), "writes the same, reads the same");
+    assert!(sys.spin.still(&sys.cpu, &mut sys.hw));
+    sys.cpu.cycles += 500;
+    sys.spin.skipped_to(sys.cpu.cycles);
+    assert!(sys.spin.still(&sys.cpu, &mut sys.hw), "still there after an event");
+    sys.hw.set_ram32(0x1000, 9);
+    assert!(sys.spin.still(&sys.cpu, &mut sys.hw), "(what it writes before reading doesn't matter)");
+    sys.hw.set_ram32(0x1004, 1);
+    assert!(!sys.spin.still(&sys.cpu, &mut sys.hw), "what it reads changed");
+    sys.hw.set_ram32(0x1000, 5);
+    assert!(!sys.spin.still(&sys.cpu, &mut sys.hw), "and the proof is gone");
+    assert!(look(&mut sys));
+    sys.hw.pi.mask = 0x100;
+    sys.hw.pi.cause |= 0x100;
+    assert!(!sys.spin.still(&sys.cpu, &mut sys.hw), "an interrupt is up");
+    assert!(!look(&mut sys));
+    let mut sys = start(&wait);
+    assert!(look(&mut sys));
+    sys.cpu.cycles += 1;
+    assert!(!sys.spin.still(&sys.cpu, &mut sys.hw), "the CPU ran on");
+    for (what, body) in [
+        ("counts in a register", vec![0x38A5_0001u32]),
+        ("counts in RAM", vec![0x80A4_1000, 0x38A5_0001, 0x90A4_1000, 0x38A0_0000]),
+        ("reads the time base", vec![0x7CAC_42E6, 0x38A0_0000]),
+        ("reads the decrementer", vec![0x7CB6_02A6, 0x38A0_0000]),
+        ("reads a hardware register", vec![0x3CE0_CC00, 0xA0A7_2030, 0x38A0_0000]),
+        ("writes a hardware register", vec![0x3CE0_CC00, 0x38A0_0000, 0xB0A7_4000]),
+        ("counts in an SPR", vec![0x7CB0_42A6, 0x38A5_0001, 0x7CB0_43A6, 0x38A0_0000]),
+        ("empties the gather pipe", vec![0x38A0_0000, 0x7CB9_E3A6]),
+    ] {
+        let code = [&[lis_r4][..], &body, &[0x4800_0000 | (4 * body.len() as u32).wrapping_neg() & 0x03FF_FFFC]].concat();
+        let mut sys = start(&code);
+        assert!(!look(&mut sys), "{what}");
+        assert_eq!(sys.spin.probes, 1, "{what}: it was tried");
+    }
+}
+
+/// Vertices a display list repeats are made once, but never kept past a change to what
+/// they're made from: the list draws as the same commands do outside one
+#[test]
+fn repeated_vertices_in_a_display_list_follow_every_change() {
+    const LIST: usize = 0x50_0000;
+    // positions at 400000 (and moved ones at 401000; the last three for a wider stride), texture coordinates at 402000
+    let setup = || {
+        let mut hw = Hw::new(None, None);
+        let mut g = gx_screen();
+        gx_textured(&mut g, &mut hw);
+        for (at, dx) in [(0x40_0000usize, 0.0f32), (0x40_1000, 170.0)] {
+            for (k, (x, y)) in [(0.0f32, 0.0f32), (160.0, 0.0), (160.0, 160.0), (0.0, 160.0), (160.0, 300.0), (0.0, 0.0), (0.0, 300.0)].into_iter().enumerate() {
+                for (i, f) in [x + dx, y, 0.0].into_iter().enumerate() { hw.ram[at + 12 * k + 4 * i..][..4].copy_from_slice(&f.to_be_bytes()); }
+            }
+        }
+        for (k, (s, t)) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)].into_iter().enumerate() {
+            for (i, f) in [s, t].into_iter().enumerate() { hw.ram[0x40_2000 + 8 * k + 4 * i..][..4].copy_from_slice(&f.to_be_bytes()); }
+        }
+        // a translation for an indexed XF load
+        hw.ram[0x40_3000..0x40_3004].copy_from_slice(&300.0f32.to_be_bytes());
+        g.cp(0x50, 2 << 9).cp(0x60, 2);
+        g.cp(0xA0, 0x40_0000).cp(0xB0, 12).cp(0xA4, 0x40_2000).cp(0xB4, 8).cp(0xAC, 0x40_3000).cp(0xBC, 4);
+        // format 1: the texture coordinates' first halves: 1.0 is 1.98
+        g.cp(0x71, 1 | 4 << 1 | 1 << 21 | 3 << 22 | 13 << 25);
+        g.run(&mut hw);
+        hw
+    };
+    let quad = |g: &mut Gx, vat: u8| { g.0.extend([0x80 | vat, 0, 4]); for k in 0..4u8 { g.0.extend([k, k]); } };
+    type Change = (&'static str, u8, fn(&mut Gx));
+    let changes: [Change; 8] = [
+        ("nothing", 0, |_| ()),
+        ("the matrix", 0, |g| { g.xff(3, &[200.0]); }),
+        ("an indexed matrix load", 0, |g| { g.0.push(0x20); g.0.extend(3u32.to_be_bytes()); }),
+        ("the array", 0, |g| { g.cp(0xA0, 0x40_1000); }),
+        ("the stride", 0, |g| { g.cp(0xB0, 24); }),
+        ("the texture scale", 0, |g| { g.bp(0x30, 3); }),
+        ("the format", 0, |g| { g.cp(0x70, 1 | 4 << 1 | 1 << 13 | 5 << 14 | 1 << 21 | 2 << 22); }),
+        ("another format", 1, |_| ()),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for (what, vat, change) in changes {
+        let draw = |list: bool| {
+            let mut hw = setup();
+            let mut g = Gx::default();
+            quad(&mut g, 0);
+            quad(&mut g, 0);
+            change(&mut g);
+            quad(&mut g, vat);
+            if list {
+                g.0.resize(g.0.len().next_multiple_of(32), 0);
+                hw.ram[LIST..LIST + g.0.len()].copy_from_slice(&g.0);
+                let mut c = Gx::default();
+                c.0.push(0x40);
+                c.0.extend((LIST as u32).to_be_bytes());
+                c.0.extend((g.0.len() as u32).to_be_bytes());
+                c.run(&mut hw);
+                assert!(hw.gpu.vertex_cache.hits >= 4, "{what}: {} hits", hw.gpu.vertex_cache.hits);
+            } else {
+                g.run(&mut hw);
+                assert_eq!(hw.gpu.vertex_cache.hits, 0);
+            }
+            efb_hash(&hw)
+        };
+        let direct = draw(false);
+        assert_eq!(draw(true), direct, "{what}");
+        assert!(seen.insert(direct), "{what} shows");
+    }
+    // RAM changed between two runs of a list
+    let mut hw = setup();
+    let mut g = Gx::default();
+    quad(&mut g, 0);
+    g.0.resize(32, 0);
+    hw.ram[LIST..LIST + 32].copy_from_slice(&g.0);
+    let mut c = Gx::default();
+    c.0.push(0x40);
+    c.0.extend((LIST as u32).to_be_bytes());
+    c.0.extend(32u32.to_be_bytes());
+    c.run(&mut hw);
+    hw.ram.copy_within(0x40_1000..0x40_1030, 0x40_0000);
+    c.run(&mut hw);
+    assert_eq!(hw.gpu.efb.get_color(200, 30, 0), [255, 0, 0, 255], "the moved quad");
 }

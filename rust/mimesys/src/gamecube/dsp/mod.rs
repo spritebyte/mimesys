@@ -250,6 +250,15 @@ impl Dsp {
         self.finish_aram(now);
     }
 
+    /// The next block of audio DMA's address
+    pub fn audio_block(&self) -> u32 { self.audio_addr & 0x01FF_FFE0 }
+
+    /// The RAM an ARAM DMA uses when the low half of its count is written as `v`: address,
+    /// bytes, and whether RAM is written
+    pub fn aram_block(&self, v: u16) -> (u32, u32, bool) {
+        (self.ar_mm & 0x01FF_FFFF, (self.ar_cnt & 0x7FFF_0000) | v as u32, self.ar_cnt & 0x8000_0000 != 0)
+    }
+
     pub fn aram_due(&self) -> u64 { self.ar_due.unwrap_or(u64::MAX) }
 
     /// One 32-byte block of audio DMA out to the AI; the AID interrupt when the blocks
